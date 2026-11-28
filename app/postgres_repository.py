@@ -11357,7 +11357,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
     def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id: int, campaign_run_id: int) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s AND status='processing'", (int(campaign_run_id), int(scheduled_launch_id)))
+                cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s AND status='processing' AND campaign_run_id IS NULL", (int(campaign_run_id), int(scheduled_launch_id)))
                 ok=cur.rowcount>0
             conn.commit(); return ok
 
@@ -12115,8 +12115,9 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 return cur.rowcount == 1
 
     def mark_campaign_run_message_sending(self, message_id: int, *, render_mode: str | None = None,
-                                         canonical_target_id: int | None = None) -> bool:
-        """Claim exactly once; unresolved placements fence subsequent launches."""
+                                         canonical_target_id: int | None = None,
+                                         require_clean_channel: bool = False) -> bool:
+        """Claim exactly once; serialize basic campaign placement checks per destination."""
         with self.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT rule_id,saved_post_id,target_id,target_thread_id FROM campaign_run_messages WHERE id=%s", (int(message_id),))
@@ -12129,6 +12130,10 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 target = str(canonical_target_id) if canonical_target_id is not None else original_target
                 if canonical_target_id is not None and (type(canonical_target_id) is not int or canonical_target_id == 0):
                     return False
+                # Keep the original publication idempotency lock; serialize the
+                # additional clean-channel check across different rules and posts.
+                destination_lock = f"campaign-destination:{target}:{row['target_thread_id']}"
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (destination_lock,))
                 lock_key = f"campaign:{row['rule_id']}:{row['saved_post_id']}:{target}:{row['target_thread_id']}"
                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (lock_key,))
                 cur.execute("""
@@ -12150,7 +12155,20 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                             OR (p.send_status='sent' AND p.sent_at >=
                                 (SELECT started_at FROM campaign_runs WHERE id=m.run_id)))
                       )
-                    """, (render_mode,target,int(message_id),original_target,target,target,original_target))
+                      AND (NOT %s OR NOT EXISTS (
+                        SELECT 1 FROM campaign_run_messages p
+                        JOIN campaign_runs r ON r.id=p.run_id
+                        WHERE p.id<>m.id AND p.run_id<>m.run_id
+                          AND r.scheduled_post_id IS NULL AND r.run_type IN ('manual','scheduled')
+                          AND p.target_id IN (%s,%s)
+                          AND p.target_thread_id IS NOT DISTINCT FROM m.target_thread_id
+                          AND (p.send_status='sending' OR p.publication_review_required
+                            OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
+                                AND p.publication_manual_review IS NULL)
+                            OR (p.send_status='sent' AND p.delete_status IN ('pending','processing','failed')))
+                      ))
+                    """, (render_mode,target,int(message_id),original_target,target,target,original_target,
+                          bool(require_clean_channel),target,original_target))
                 if cur.rowcount == 1:
                     return True
                 cur.execute("""
