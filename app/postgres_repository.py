@@ -11276,9 +11276,23 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         )
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("""SELECT id FROM campaign_scheduled_launches WHERE rule_id=%s AND saved_post_id=%s AND scheduled_at=%s AND created_by IS NOT DISTINCT FROM %s AND status='scheduled' ORDER BY id DESC LIMIT 1""", (int(rule_id), int(saved_post_id), scheduled_at, created_by))
+                # Serialize confirmations for the rule, including equal timestamps in different formats.
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"campaign-schedule:{rule_id}",))
+                cur.execute("""SELECT id,show_seconds,preview_json,top_time_enabled_snapshot,top_time_seconds_snapshot
+                    FROM campaign_scheduled_launches WHERE rule_id=%s AND saved_post_id=%s AND scheduled_at=%s
+                    AND created_by IS NOT DISTINCT FROM %s AND status IN ('scheduled','waiting_clean_channel','processing')
+                    ORDER BY id DESC LIMIT 1""", (int(rule_id), int(saved_post_id), scheduled_at, created_by))
                 row = cur.fetchone()
                 if row:
+                    previous = _safe_json_loads(row["preview_json"], {}) or {}
+                    requested = preview or {}
+                    if (int(row["show_seconds"]) != int(show_seconds)
+                            or bool(row["top_time_enabled_snapshot"]) != bool(top_time["enabled"])
+                            or int(row["top_time_seconds_snapshot"] or 0) != int(top_time["seconds"])
+                            or previous.get("launch_snapshot") != requested.get("launch_snapshot")
+                            or previous.get("content_sha256") != requested.get("content_sha256")
+                            or (not requested.get("launch_snapshot") and previous != requested)):
+                        return None
                     return int(row['id'])
                 cur.execute("""INSERT INTO campaign_scheduled_launches(tenant_id,rule_id,saved_post_id,show_seconds,scheduled_at,timezone_offset_minutes,timezone_label,status,created_by,preview_json,top_time_enabled_snapshot,top_time_seconds_snapshot) VALUES (1,%s,%s,%s,%s,%s,%s,'scheduled',%s,%s::jsonb,%s,%s) RETURNING id""", (int(rule_id), int(saved_post_id), int(show_seconds), scheduled_at, int(timezone_offset_minutes), str(timezone_label), created_by, _json_dumps(preview), bool(top_time["enabled"]), int(top_time["seconds"])))
                 row = cur.fetchone()
@@ -11462,6 +11476,23 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 ok=cur.rowcount>0
             conn.commit(); return ok
 
+    @staticmethod
+    def _finish_unsent_campaign_recoveries(cur) -> None:
+        """Close history only where every placement is proven never sent."""
+        cur.execute("""
+            UPDATE campaign_runs r
+            SET status='failed',targets_success=0,targets_failed=r.targets_total,
+                finished_at=clock_timestamp(),updated_at=clock_timestamp(),
+                error_text='Запуск прерван до отправки'
+            WHERE r.status='sending'
+              AND (EXISTS (SELECT 1 FROM campaign_scheduled_launches s WHERE s.campaign_run_id=r.id AND s.status='needs_review')
+                   OR EXISTS (SELECT 1 FROM repost_campaign_launch_jobs j WHERE j.campaign_run_id=r.id AND j.status='needs_review'))
+              AND EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id AND m.render_mode='reservation_cancelled')
+              AND NOT EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id
+                   AND (m.send_status IS DISTINCT FROM 'failed' OR m.render_mode IS DISTINCT FROM 'reservation_cancelled'
+                        OR m.publication_review_required OR m.sent_message_id IS NOT NULL OR m.publication_receipt IS NOT NULL))
+            """)
+
     def reset_stuck_campaign_scheduled_launches(self, *, stuck_seconds: int = 300) -> dict[str, int]:
         with self.connect() as conn:
             with conn.cursor() as cur:
@@ -11477,6 +11508,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                       AND EXISTS (SELECT 1 FROM campaign_scheduled_launches s
                                   WHERE s.campaign_run_id=m.run_id AND s.status='needs_review')
                     """)
+                self._finish_unsent_campaign_recoveries(cur)
             conn.commit()
         if requeued: logger.info("CAMPAIGN_SCHEDULE_STUCK_RESET count=%s", requeued)
         if needs_review: logger.warning("CAMPAIGN_SCHEDULE_NEEDS_REVIEW | reason=stale_processing_with_campaign_run | count=%s", needs_review)
@@ -12032,6 +12064,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                       AND EXISTS (SELECT 1 FROM repost_campaign_launch_jobs j
                                   WHERE j.campaign_run_id=m.run_id AND j.status='needs_review')
                     """)
+                self._finish_unsent_campaign_recoveries(cur)
                 cur.execute(
                     """
                     UPDATE repost_campaign_launch_jobs
@@ -12223,18 +12256,20 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         with self.connect() as conn:
             with conn.cursor() as cur:
                 if run_type == "manual":
+                    cur.execute("SELECT id FROM repost_campaign_launch_jobs WHERE id=%s FOR UPDATE", (launch_owner["id"],))
                     cur.execute("""
                         UPDATE repost_campaign_launch_jobs
-                        SET locked_until=NOW()+(%s * INTERVAL '1 second'),updated_at=NOW()
+                        SET locked_until=clock_timestamp()+(%s * INTERVAL '1 second'),updated_at=clock_timestamp()
                         WHERE id=%s AND campaign_run_id=%s AND status='processing'
-                          AND locked_by=%s AND attempts=%s AND locked_until>NOW()
+                          AND locked_by=%s AND attempts=%s AND locked_until>clock_timestamp()
                         """, (int(launch_owner.get("ttl_seconds",900)),launch_owner["id"],
                               run_id,launch_owner["worker_id"],launch_owner["attempts"]))
                 elif run_type == "scheduled":
+                    cur.execute("SELECT id FROM campaign_scheduled_launches WHERE id=%s FOR UPDATE", (launch_owner["id"],))
                     cur.execute("""
-                        UPDATE campaign_scheduled_launches SET locked_at=NOW(),updated_at=NOW()
+                        UPDATE campaign_scheduled_launches SET locked_at=clock_timestamp(),updated_at=clock_timestamp()
                         WHERE id=%s AND campaign_run_id=%s AND status='processing'
-                          AND locked_by=%s AND locked_at>NOW()-(%s * INTERVAL '1 second')
+                          AND locked_by=%s AND locked_at>clock_timestamp()-(%s * INTERVAL '1 second')
                         """, (launch_owner["id"],run_id,launch_owner["worker_id"],
                               int(launch_owner.get("ttl_seconds",300))))
                 else:
@@ -12290,13 +12325,13 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     return False
                 if row["render_mode"] == "reserved":
                     # Owner rows are locked before the destination, matching batch reservation.
-                    cur.execute("SELECT status,locked_until>NOW() AS live FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE",
+                    cur.execute("SELECT status,locked_until FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE",
                                 (row["run_id"],))
                     manual = cur.fetchone()
-                    cur.execute("SELECT status FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
+                    cur.execute("SELECT status,locked_at FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
                                 (row["run_id"],))
                     scheduled = cur.fetchone()
-                    if ((manual and (manual["status"] != "processing" or not manual["live"]))
+                    if ((manual and (manual["status"] != "processing" or manual["locked_until"] is None))
                             or (scheduled and scheduled["status"] != "processing")):
                         return False
                 # Canonicalize aliases before the first write; subsequent delete and
@@ -12311,10 +12346,17 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (destination_lock,))
                 lock_key = f"campaign:{row['rule_id']}:{row['saved_post_id']}:{target}:{row['target_thread_id']}"
                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (lock_key,))
+                if row["render_mode"] == "reserved":
+                    cur.execute("SELECT clock_timestamp() AS current_time")
+                    current_time = cur.fetchone()["current_time"]
+                    if ((manual and manual["locked_until"] <= current_time)
+                            or (scheduled and (scheduled["locked_at"] is None
+                                or scheduled["locked_at"] + timedelta(seconds=300) <= current_time))):
+                        return False
                 cur.execute("""
                     UPDATE campaign_run_messages m SET send_status='sending',render_mode=%s,target_id=%s,
                         delete_after_at=CASE WHEN m.render_mode='reserved' AND m.show_seconds>0
-                            THEN NOW()+make_interval(secs=>m.show_seconds::double precision) ELSE m.delete_after_at END,
+                            THEN clock_timestamp()+make_interval(secs=>m.show_seconds::double precision) ELSE m.delete_after_at END,
                         delete_status=CASE WHEN m.render_mode='reserved' AND m.show_seconds>0 THEN 'pending' ELSE m.delete_status END,
                         updated_at=NOW()
                     WHERE m.id=%s AND m.send_status='pending' AND m.target_id=%s
