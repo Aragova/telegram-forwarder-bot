@@ -11499,7 +11499,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 SELECT m.run_id,COUNT(*) AS total,
                     COUNT(*) FILTER (WHERE m.send_status='sent') AS sent,
                     COUNT(*) FILTER (WHERE m.send_status='failed'
-                        AND COALESCE(m.render_mode,'') NOT LIKE '%_unverified'
+                        AND COALESCE(m.render_mode,'') NOT LIKE '%%_unverified'
                         AND NOT COALESCE(m.publication_review_required,FALSE)
                         AND m.publication_manual_review IS NULL
                         AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL) AS cancelled,
