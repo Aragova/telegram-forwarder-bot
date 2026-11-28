@@ -585,8 +585,12 @@ class RepostCampaignScheduleService:
                      "locked_at": row.get("locked_at"), "ttl_seconds": CAMPAIGN_SCHEDULE_STUCK_SECONDS}
             scheduled_at_utc = _coerce_schedule_datetime_utc(row.get("scheduled_at"))
             try:
-                policy_state = await run_db(self.build_scheduled_launch_policy_state,
-                    rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, expected_schedule=row)
+                if row.get("campaign_run_id"):
+                    # Already approved and reserved; resume validates the durable plan and owner.
+                    policy_state = {"ok":True,"action":"allow","can_schedule":True,"can_launch_if_due_now":True}
+                else:
+                    policy_state = await run_db(self.build_scheduled_launch_policy_state,
+                        rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, expected_schedule=row)
             except Exception:
                 self.logger.exception("CAMPAIGN_SCHEDULE_POLICY_FAILED | id=%s", scheduled_launch_id)
                 await self._retry_policy_check(row, owner)
@@ -677,7 +681,7 @@ class RepostCampaignScheduleService:
                 "enabled": bool(row.get("top_time_enabled_snapshot") or False),
                 "seconds": int(row.get("top_time_seconds_snapshot") or 0),
             }
-            captured_run_id: int | None = None
+            captured_run_id: int | None = int(row["campaign_run_id"]) if row.get("campaign_run_id") else None
 
             def _remember_campaign_run(campaign_run_id: int) -> None:
                 nonlocal captured_run_id
@@ -698,6 +702,7 @@ class RepostCampaignScheduleService:
                     top_time_snapshot=top_time_snapshot,
                     expected_schedule=row,
                     launch_owner=owner,
+                    **({"resume_run_id":captured_run_id} if captured_run_id is not None else {}),
                 )
             except Exception as exc:
                 current = await run_db(self.repo.get_campaign_scheduled_launch, scheduled_launch_id) or {}

@@ -155,6 +155,7 @@ class RepostCampaignLaunchJobService:
                 force_ignore_clean_channel=force_ignore_clean_channel,
                 launch_owner={"id": job_id, "worker_id": worker_id, "attempts": owned["attempts"],
                               "ttl_seconds": self.lock_ttl_seconds},
+                **({"resume_run_id":int(owned["campaign_run_id"])} if owned.get("campaign_run_id") else {}),
             )
             result_json = result.to_dict() if hasattr(result, "to_dict") else dict(result or {})
             result_extra = result_json.get("extra") or {}

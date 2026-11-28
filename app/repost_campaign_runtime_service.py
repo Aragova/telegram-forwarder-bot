@@ -152,7 +152,7 @@ class RepostCampaignRuntimeService:
             raise ValueError("Invalid resolved Telegram peer")
         return canonical
 
-    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False, owner_lost_event=None, before_publish=None):
+    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False, owner_lost_event=None, before_publish=None, launch_owner=None):
         claim_kwargs = {"render_mode": None}
         if require_clean_channel:
             claim_kwargs["require_clean_channel"] = True
@@ -182,6 +182,8 @@ class RepostCampaignRuntimeService:
             target_id = canonical
         if distinguish_owner_loss:
             claim_kwargs["distinguish_owner_loss"] = True
+        if launch_owner is not None:
+            claim_kwargs["launch_owner"] = launch_owner
         claim = await run_db(self.repo.mark_campaign_run_message_sending,message_id,**claim_kwargs)
         if claim == "owner_lost":
             return SavedPostRenderResult(False,"owner_lost",str(content.get("kind") or "text"),
@@ -1056,7 +1058,11 @@ class RepostCampaignRuntimeService:
         top_time_snapshot: dict[str, Any] | None = None,
         expected_schedule: dict[str, Any] | None = None,
         launch_owner: dict[str, Any] | None = None,
+        resume_run_id: int | None = None,
     ) -> RepostCampaignActionResult:
+        if resume_run_id is not None:
+            return await self._resume_basic_campaign_run(rule_id=rule_id, run_type=run_type,
+                run_id=resume_run_id, launch_owner=launch_owner)
         manual_launch_policy: dict[str, Any] | None = None
         preview = parse_campaign_schedule_preview((expected_schedule or {}).get("preview_json"))
         if run_type == "scheduled" and expected_schedule is not None and preview is None:
@@ -1296,6 +1302,9 @@ class RepostCampaignRuntimeService:
             top_time_enabled_snapshot=bool(top_time_snapshot["enabled"]),
             top_time_seconds_snapshot=int(top_time_snapshot["seconds"]),
             launch_owner=launch_owner,
+            execution_snapshot={"version": 1, "content": content,
+                "content_sha256": campaign_content_fingerprint(saved_post),
+                "targets": targets},
         )
         blocker = reservation.get("blocker")
         if blocker:
@@ -1317,15 +1326,76 @@ class RepostCampaignRuntimeService:
         if on_campaign_run_created:
             await run_db(on_campaign_run_created,int(run_id))
 
+        return await self._execute_reserved_campaign_run(rule_id=rule_id, saved_post_id=saved_post_id,
+            run_id=run_id, run_type=run_type, show_seconds=show_seconds, targets=targets, message_ids=message_ids,
+            content=content, top_time_snapshot=top_time_snapshot, readiness=readiness,
+            manual_launch_policy=manual_launch_policy, launch_owner=launch_owner)
+
+    async def _resume_basic_campaign_run(self, *, rule_id, run_type, run_id, launch_owner):
+        def review(error_text):
+            return RepostCampaignActionResult(ok=False, action="launch_campaign", rule_id=rule_id,
+                error_text=error_text, extra={"campaign_run_id": run_id})
+        if launch_owner is None or not await self._renew_campaign_owner(
+                run_id=run_id, run_type=run_type, launch_owner=launch_owner):
+            return RepostCampaignActionResult(ok=False, action="launch_campaign", rule_id=rule_id,
+                error_text="Владение восстановленным запуском потеряно", extra={"owner_lost": True,"campaign_run_id": run_id})
+        run = await run_db(self.repo.get_campaign_run, run_id)
+        if not run or int(run.get("rule_id") or 0)!=rule_id or run.get("run_type")!=run_type or run.get("status")!="sending":
+            return review("Невозможно подтвердить состояние восстановленного запуска")
+        rule = await run_db(self.repo.get_rule, rule_id)
+        post_id = int(run["saved_post_id"])
+        if not rule or str(getattr(rule,"mode","")).lower()!="repost" or not await run_db(self.repo.get_saved_post,post_id):
+            return review("Правило или рекламный пост недоступны")
+        snapshot = (parse_campaign_schedule_preview(run.get("report_json")) or {}).get("execution_snapshot")
+        rows = await run_db(self.repo.list_campaign_run_messages, run_id)
+        try:
+            if not isinstance(snapshot,dict) or snapshot.get("version")!=1 or not isinstance(snapshot["content"],dict):
+                raise ValueError("snapshot")
+            content = snapshot["content"]
+            targets = snapshot["targets"]
+            if campaign_content_fingerprint({"content_json":content})!=snapshot["content_sha256"]:
+                raise ValueError("content")
+            if len(rows)!=len(targets) or len(rows)!=int(run["targets_total"]):
+                raise ValueError("targets")
+            for target,row in zip(targets,rows,strict=True):
+                if (str(target["target_id"]),target.get("target_thread_id"),target["target_kind"]) != (
+                        str(row["target_id"]),row.get("target_thread_id"),row["target_kind"]):
+                    raise ValueError("destination")
+                if row.get("publication_review_required"):
+                    raise ValueError("unverified")
+                status = row.get("send_status")
+                if status=="pending" and row.get("render_mode")=="reserved" and not row.get("sent_message_id") and not row.get("publication_receipt"):
+                    continue
+                if status=="sent" and self._extract_sent_message_ids(row):
+                    continue
+                if (status=="failed" and not str(row.get("render_mode") or "").endswith("_unverified")
+                        and not row.get("sent_message_id") and not row.get("publication_receipt")):
+                    continue
+                raise ValueError("unknown publication outcome")
+        except (KeyError,TypeError,ValueError,AttributeError):
+            return review("Состояние публикации не подтверждено; требуется сверка")
+        top_time_snapshot = {"enabled":bool(run.get("top_time_enabled_snapshot")),
+                             "seconds":int(run.get("top_time_seconds_snapshot") or 0)}
+        readiness = {"will_send_total":len(targets),"will_skip_total":0,"extra_ready":len(targets)-1}
+        return await self._execute_reserved_campaign_run(rule_id=rule_id,saved_post_id=post_id,
+            run_id=run_id,run_type=run_type,show_seconds=int(run["show_seconds"]),targets=targets,
+            message_ids=[int(row["id"]) for row in rows],content=content,top_time_snapshot=top_time_snapshot,
+            readiness=readiness,manual_launch_policy=None,launch_owner=launch_owner,
+            prior_rows={int(row["id"]):row for row in rows})
+
+    async def _execute_reserved_campaign_run(self, *, rule_id, saved_post_id, run_id, run_type,
+            show_seconds, targets, message_ids, content, top_time_snapshot, readiness,
+            manual_launch_policy, launch_owner, prior_rows=None):
         self.logger.info(
             "REPOST_CAMPAIGN_LAUNCH_STARTED | rule_id=%s | saved_post_id=%s | targets=%s | run_id=%s | run_type=%s | top_time_enabled=%s | top_time_seconds=%s",
             rule_id, saved_post_id, len(targets), run_id, run_type, bool(top_time_snapshot["enabled"]), int(top_time_snapshot["seconds"])
         )
-        content = saved_post.get("content_json") or saved_post.get("content") or {}
-        methods: set[str] = set()
-        success_count = 0
-        failed_count = 0
-        first_error_text = None
+        prior_rows = prior_rows or {}
+        completed = [row for row in prior_rows.values() if row.get("send_status") in {"sent","failed"}]
+        methods = {str(row["render_mode"]) for row in completed if row.get("render_mode")}
+        success_count = sum(row["send_status"] == "sent" for row in completed)
+        failed_count = sum(row["send_status"] == "failed" for row in completed)
+        first_error_text = next((row.get("send_error_text") for row in completed if row["send_status"] == "failed"), None)
         any_premium_required = False
         top_time_pauses_created: list[dict[str, Any]] = []
         stop_heartbeat = asyncio.Event()
@@ -1347,6 +1417,8 @@ class RepostCampaignRuntimeService:
 
         try:
             for target, run_message_id in zip(targets, message_ids, strict=True):
+                if prior_rows.get(run_message_id, {}).get("send_status") in {"sent","failed"}:
+                    continue
                 if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
                         run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
                     return owner_lost_result
@@ -1358,7 +1430,8 @@ class RepostCampaignRuntimeService:
                 # A second check here could reject part of an already reserved run.
                 render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content,
                                                          distinguish_owner_loss=launch_owner is not None, owner_lost_event=lost,
-                                                         before_publish=check_publication_owner if launch_owner is not None else None)
+                                                         before_publish=check_publication_owner if launch_owner is not None else None,
+                                                         launch_owner=launch_owner)
                 if render_result.method == "owner_lost":
                     return owner_lost_result
                 any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))

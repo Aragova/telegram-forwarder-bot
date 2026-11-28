@@ -11505,11 +11505,66 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
               AND o.sent+o.cancelled=o.total AND NOT o.unresolved
             """)
 
+    @staticmethod
+    def _requeue_resumable_basic_campaigns_conn(cur, *, run_type: str, stuck_seconds: int = 300) -> int:
+        """Lock each expired owner before inspecting its immutable run and placement outcomes.
+
+        A sending or unverified placement is never replayed. Legacy runs without a
+        durable execution snapshot remain on the conservative review path.
+        """
+        if run_type == "scheduled":
+            cur.execute("""SELECT id,campaign_run_id FROM campaign_scheduled_launches
+                WHERE status='processing' AND campaign_run_id IS NOT NULL
+                  AND locked_at < clock_timestamp()-(%s * INTERVAL '1 second')
+                FOR UPDATE SKIP LOCKED""", (int(stuck_seconds),))
+        elif run_type == "manual":
+            cur.execute("""SELECT id,campaign_run_id FROM repost_campaign_launch_jobs
+                WHERE status='processing' AND campaign_run_id IS NOT NULL
+                  AND locked_until < clock_timestamp() AND attempts<max_attempts
+                FOR UPDATE SKIP LOCKED""")
+        else:
+            raise ValueError("Invalid campaign run type")
+        owners = cur.fetchall()
+        count = 0
+        for owner in owners:
+            run_id = int(owner["campaign_run_id"])
+            # A fresh statement after taking the owner lock observes any committed claim.
+            cur.execute("""SELECT r.id FROM campaign_runs r WHERE r.id=%s AND r.run_type=%s
+                  AND r.status='sending'
+                  AND r.report_json->'execution_snapshot'->>'version'='1'
+                  AND COALESCE((r.report_json->>'recovery_attempts')::int,0)<5
+                  AND r.targets_total=(SELECT COUNT(*) FROM campaign_run_messages m WHERE m.run_id=r.id)
+                  AND NOT EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id AND NOT (
+                      (m.send_status='pending' AND m.render_mode='reserved'
+                          AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL
+                          AND NOT COALESCE(m.publication_review_required,FALSE))
+                      OR (m.send_status='sent' AND m.sent_message_id>0
+                          AND NOT COALESCE(m.publication_review_required,FALSE))
+                      OR (m.send_status='failed' AND COALESCE(m.render_mode,'') NOT LIKE '%%_unverified'
+                          AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL
+                          AND NOT COALESCE(m.publication_review_required,FALSE))
+                  ) IS TRUE)
+                """, (run_id,run_type))
+            if cur.fetchone() is None:
+                continue
+            cur.execute("""UPDATE campaign_runs SET report_json=jsonb_set(report_json,'{recovery_attempts}',
+                    to_jsonb(COALESCE((report_json->>'recovery_attempts')::int,0)+1)),updated_at=clock_timestamp()
+                    WHERE id=%s""", (run_id,))
+            if run_type == "scheduled":
+                cur.execute("""UPDATE campaign_scheduled_launches SET status='scheduled',
+                    locked_by=NULL,locked_at=NULL,updated_at=clock_timestamp(),error_text=NULL WHERE id=%s""", (owner["id"],))
+            else:
+                cur.execute("""UPDATE repost_campaign_launch_jobs SET status='pending',
+                    locked_by=NULL,locked_until=NULL,updated_at=clock_timestamp(),last_error=NULL WHERE id=%s""", (owner["id"],))
+            count += cur.rowcount
+        return count
+
     def reset_stuck_campaign_scheduled_launches(self, *, stuck_seconds: int = 300) -> dict[str, int]:
         with self.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("UPDATE campaign_scheduled_launches SET status='scheduled', locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE status='processing' AND campaign_run_id IS NULL AND locked_at < NOW() - (%s * INTERVAL '1 second')", (int(stuck_seconds),))
                 requeued=int(cur.rowcount)
+                requeued += self._requeue_resumable_basic_campaigns_conn(cur, run_type="scheduled", stuck_seconds=stuck_seconds)
                 cur.execute("UPDATE campaign_scheduled_launches SET status='needs_review', error_text=COALESCE(error_text, 'Запуск завис после создания campaign_run'), locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE status='processing' AND campaign_run_id IS NOT NULL AND locked_at < NOW() - (%s * INTERVAL '1 second')", (int(stuck_seconds),))
                 needs_review=int(cur.rowcount)
                 cur.execute("""
@@ -12052,6 +12107,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
     def recover_stale_repost_campaign_launch_jobs(self, *, worker_id: str | None = None) -> dict[str, int]:
         with self.connect() as conn:
             with conn.cursor() as cur:
+                resumed = self._requeue_resumable_basic_campaigns_conn(cur, run_type="manual")
                 cur.execute(
                     """
                     UPDATE repost_campaign_launch_jobs
@@ -12108,7 +12164,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                       AND attempts < max_attempts
                     """
                 )
-                requeued = int(cur.rowcount or 0)
+                requeued = int(cur.rowcount or 0) + resumed
             conn.commit()
         return {"requeued": requeued, "needs_review": needs_review, "failed": failed}
 
@@ -12192,6 +12248,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         started_by: int | None, targets: list[dict[str, Any]], require_clean_channel: bool,
         top_time_enabled_snapshot: bool, top_time_seconds_snapshot: int,
         launch_owner: dict[str, Any] | None = None,
+        execution_snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Commit the complete basic run and its unsent reservations, or commit nothing.
 
@@ -12248,10 +12305,11 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     return {"blocker": blockers[0], "clean_channel_blocked": require_clean_channel}
                 cur.execute("""
                     INSERT INTO campaign_runs(tenant_id,rule_id,saved_post_id,run_type,status,
-                        show_seconds,targets_total,started_by,top_time_enabled_snapshot,top_time_seconds_snapshot)
-                    VALUES (1,%s,%s,%s,'sending',%s,%s,%s,%s,%s) RETURNING id
+                        show_seconds,targets_total,started_by,top_time_enabled_snapshot,top_time_seconds_snapshot,report_json)
+                    VALUES (1,%s,%s,%s,'sending',%s,%s,%s,%s,%s,%s::jsonb) RETURNING id
                     """, (rule_id,saved_post_id,run_type,show_seconds,len(targets),started_by,
-                          top_time["enabled"],top_time["seconds"]))
+                          top_time["enabled"],top_time["seconds"],
+                          _json_dumps({"execution_snapshot": execution_snapshot}) if execution_snapshot is not None else None))
                 run_id = int(cur.fetchone()["id"])
                 message_ids = []
                 for t in targets:
@@ -12366,7 +12424,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
     def mark_campaign_run_message_sending(self, message_id: int, *, render_mode: str | None = None,
                                          canonical_target_id: int | None = None,
                                          require_clean_channel: bool = False,
-                                         distinguish_owner_loss: bool = False) -> bool | str:
+                                         distinguish_owner_loss: bool = False,
+                                         launch_owner: dict[str, Any] | None = None) -> bool | str:
         """Claim exactly once; serialize basic campaign placement checks per destination."""
         with self.connect() as conn:
             with conn.cursor() as cur:
@@ -12376,14 +12435,25 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     return False
                 if row["render_mode"] == "reserved":
                     # Owner rows are locked before the destination, matching batch reservation.
-                    cur.execute("SELECT id,status,locked_until FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE",
+                    cur.execute("SELECT id,status,locked_until,locked_by,attempts FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE",
                                 (row["run_id"],))
                     manual = cur.fetchone()
-                    cur.execute("SELECT id,status,locked_at FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
+                    cur.execute("SELECT id,status,locked_at,locked_by FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
                                 (row["run_id"],))
                     scheduled = cur.fetchone()
-                    if ((manual and (manual["status"] != "processing" or manual["locked_until"] is None))
-                            or (scheduled and scheduled["status"] != "processing")):
+                    if ((manual and (manual["status"] != "processing" or manual["locked_until"] is None
+                                    or (launch_owner is not None and (
+                                        manual["id"] != launch_owner["id"]
+                                        or manual["locked_by"] != launch_owner["worker_id"]
+                                        or manual["attempts"] != launch_owner.get("attempts")))))
+                            or (scheduled and (scheduled["status"] != "processing"
+                                    or (launch_owner is not None and (
+                                        scheduled["id"] != launch_owner["id"]
+                                        or scheduled["locked_by"] != launch_owner["worker_id"])))):
+                        return "owner_lost" if distinguish_owner_loss else False
+                    if (manual or scheduled) and launch_owner is None:
+                        return "owner_lost" if distinguish_owner_loss else False
+                    if launch_owner is not None and not (manual or scheduled):
                         return "owner_lost" if distinguish_owner_loss else False
                 # Canonicalize aliases before the first write; subsequent delete and
                 # receipt reconciliation must not resolve a mutable username again.
