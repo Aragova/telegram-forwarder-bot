@@ -78,6 +78,9 @@ class FakeRepo:
         self.active_campaign_placements_summary_calls.append({"rule_id": rule_id, "basic_only": basic_only})
         return dict(self.placement_summary)
 
+    def list_basic_campaign_destination_blockers(self, **kwargs):
+        return []
+
     def reserve_basic_campaign_run(self, *, targets, require_clean_channel, launch_owner=None, **kwargs):
         run_id = self.create_campaign_run(status="sending", targets_total=len(targets), **kwargs)
         ids = [self.create_campaign_run_message(run_id=run_id, rule_id=kwargs["rule_id"],
