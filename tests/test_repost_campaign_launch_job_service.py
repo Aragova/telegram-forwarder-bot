@@ -558,3 +558,21 @@ def test_stale_campaign_worker_cannot_mutate_reclaimed_launch_job():
         assert repo.jobs[job["id"]]["locked_by"] == "new-worker"
 
     asyncio.run(scenario())
+
+
+
+def test_exception_must_not_adopt_an_unrelated_campaign_run():
+    class ConcurrentRuntime(FakeRuntime):
+        async def launch_campaign_now(self, **kwargs):
+            self.repo.runs.append({"id": 999, "rule_id": int(kwargs["rule_id"])})
+            raise RuntimeError("failure before this job created a run")
+
+    async def run():
+        repo, _, service = make_service(ConcurrentRuntime())
+        job = service.enqueue_manual_launch(rule_id=4, admin_id=10, progress_chat_id=None, progress_message_id=None).job
+        leased = repo.lease_repost_campaign_launch_job(job["id"], "w1", 60)
+        await service.run_once(job=leased, worker_id="w1")
+        assert repo.jobs[job["id"]]["campaign_run_id"] is None
+        assert repo.jobs[job["id"]]["status"] == "pending"
+
+    asyncio.run(run())
