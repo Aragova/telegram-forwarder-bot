@@ -132,7 +132,8 @@ class _FakeRepo:
 
     def list_campaign_analytics_snapshot(self, rule_id, *, limit=500):
         runs = [r for r in self._runs if not (r.get("report_json") or {}).get("preview_only")][:limit]
-        return runs, {int(r["id"]): [m for m in self._messages if m.get("run_id", r["id"]) == r["id"]]
+        return runs, {int(r["id"]): [m for m in self.list_campaign_run_messages(int(r["id"]))
+                                      if m.get("run_id", r["id"]) == r["id"]]
                       for r in runs if r.get("id")}
 
     def list_campaign_run_messages(self, run_id):
@@ -2351,3 +2352,32 @@ def test_preview_runs_excluded_from_library_analytics():
     assert result["ok"]
     assert result["summary"]["runs_total"] == 1
     assert result["summary"]["placements_total"] == 1
+
+
+def test_durable_resume_skips_confirmed_target_and_uses_approved_content():
+    from app.repost_campaign_runtime_service import campaign_content_fingerprint
+
+    content = {"kind":"text","text":"approved"}
+    targets = [{"target_id":"-1001","target_kind":"main","target_thread_id":None},
+               {"target_id":"-1002","target_kind":"extra","target_thread_id":42}]
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost",repost_campaign_saved_post_id=999),
+                     saved_post={"content_json":{"kind":"text","text":"edited"}})
+    repo._run = {"id":101,"rule_id":1,"saved_post_id":55,"run_type":"scheduled","status":"sending",
+                 "show_seconds":60,"targets_total":2,"report_json":{"execution_snapshot":{
+                     "version":1,"content":content,"content_sha256":campaign_content_fingerprint({"content_json":content}),
+                     "targets":targets}}}
+    repo._messages = [{"id":12,**targets[0],"send_status":"sent","sent_message_id":123,"render_mode":"bot_api"},
+                      {"id":13,**targets[1],"send_status":"pending","render_mode":"reserved"}]
+    repo.renew_basic_campaign_run_owner = lambda **kw: True
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True,method="bot_api",kind="text",message_id=124))
+    runtime = RepostCampaignRuntimeService(repo=repo,renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1,run_type="scheduled",resume_run_id=101,
+        launch_owner={"id":1,"worker_id":"new","locked_at":None}))
+    assert result.ok and result.extra["campaign_run_id"]==101
+    assert result.extra["targets_success"]==2
+    assert not repo.create_campaign_run_calls
+    assert len(renderer.calls)==1
+    assert str(renderer.calls[0]["chat_id"])=="-1002"
+    assert renderer.calls[0]["content"]==content
+    assert [call[0] for call in repo.mark_campaign_run_message_sending_calls]==[13]
+    assert repo.update_campaign_run_status_calls[-1][1]["status"]=="sent"

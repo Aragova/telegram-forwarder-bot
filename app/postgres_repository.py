@@ -11534,7 +11534,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                   AND r.report_json->'execution_snapshot'->>'version'='1'
                   AND COALESCE((r.report_json->>'recovery_attempts')::int,0)<5
                   AND r.targets_total=(SELECT COUNT(*) FROM campaign_run_messages m WHERE m.run_id=r.id)
-                  AND NOT EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id AND NOT (
+                  AND NOT EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id AND (
                       (m.send_status='pending' AND m.render_mode='reserved'
                           AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL
                           AND NOT COALESCE(m.publication_review_required,FALSE))
@@ -11543,7 +11543,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                       OR (m.send_status='failed' AND COALESCE(m.render_mode,'') NOT LIKE '%%_unverified'
                           AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL
                           AND NOT COALESCE(m.publication_review_required,FALSE))
-                  ) IS TRUE)
+                  ) IS NOT TRUE)
                 """, (run_id,run_type))
             if cur.fetchone() is None:
                 continue

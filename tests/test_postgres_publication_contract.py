@@ -2917,3 +2917,27 @@ def test_campaign_durable_resume_vector_and_generation_fence(repo,count):
         assert repo.mark_campaign_run_message_sent(mid,sent_message_id=123)
     assert len(repo.list_campaign_run_messages(rid))==count
     assert all(row["send_status"]=="sent" for row in repo.list_campaign_run_messages(rid))
+
+
+def test_durable_resume_does_not_requeue_unknown_publication(repo):
+    _, rule_id, _, _, _, target = seed(repo,uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id,saved_post_id=456,show_seconds=60,
+        scheduled_at="2000-01-01T00:00:00+00:00",created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW() WHERE id=%s RETURNING locked_at",(sid,))
+            owner = {"id":sid,"worker_id":"old","locked_at":cur.fetchone()["locked_at"]}
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id,saved_post_id=456,run_type="scheduled",
+        show_seconds=60,started_by=1,targets=[{"target_kind":"main","target_id":target},
+            {"target_kind":"extra","target_id":target,"target_thread_id":42}],
+        require_clean_channel=True,top_time_enabled_snapshot=False,top_time_seconds_snapshot=0,launch_owner=owner,
+        execution_snapshot={"version":1,"content":{"kind":"text"}})
+    first,second = batch["message_ids"]
+    assert repo.mark_campaign_run_message_sending(first,launch_owner=owner)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s",(sid,))
+    repo.reset_stuck_campaign_scheduled_launches()
+    assert repo.get_campaign_scheduled_launch(sid)["status"]=="needs_review"
+    assert repo.get_campaign_run_message(first)["send_status"]=="sending"
+    assert repo.get_campaign_run_message(second)["render_mode"]=="reservation_cancelled"
