@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.repost_campaign_placement_service import RepostCampaignPlacementService
-from app.repost_campaign_runtime_service import RepostCampaignActionResult
+from app.repost_campaign_runtime_service import RepostCampaignActionResult, campaign_content_fingerprint
 from app.repost_campaign_top_time import normalize_repost_campaign_top_time_settings
 
 CAMPAIGN_SCHEDULE_TIMEZONE_OFFSET_MINUTES = 180
@@ -398,6 +398,12 @@ class RepostCampaignScheduleService:
         )
         preview = {**readiness, "scheduled_policy": scheduled_policy} if scheduled_policy is not None else dict(readiness)
         preview["top_time_snapshot"] = top_time_snapshot
+        saved_post = self.repo.get_saved_post(int(readiness.get("saved_post_id")))
+        if not saved_post:
+            return RepostCampaignActionResult(ok=False, action="schedule_campaign_launch", rule_id=rule_id,
+                                              error_text="Рекламный пост не найден")
+        preview["main_target_thread_id"] = getattr(rule, "target_thread_id", None)
+        preview["content_sha256"] = campaign_content_fingerprint(saved_post)
         scheduled_launch_id = self.repo.create_campaign_scheduled_launch(
             rule_id=rule_id,
             saved_post_id=int(readiness.get("saved_post_id")),
@@ -452,7 +458,7 @@ class RepostCampaignScheduleService:
             scheduled_launch_id = int(row["id"])
             created_by = row.get("created_by")
             scheduled_at_utc = _coerce_schedule_datetime_utc(row.get("scheduled_at"))
-            policy_state = self.build_scheduled_launch_policy_state(
+            policy_state = await run_db(self.build_scheduled_launch_policy_state,
                 rule_id=rule_id,
                 scheduled_at_utc=scheduled_at_utc,
             )
@@ -545,10 +551,11 @@ class RepostCampaignScheduleService:
             def _remember_campaign_run(campaign_run_id: int) -> None:
                 nonlocal captured_run_id
                 captured_run_id = int(campaign_run_id)
-                self.repo.set_campaign_scheduled_launch_campaign_run_id(
+                if not self.repo.set_campaign_scheduled_launch_campaign_run_id(
                     scheduled_launch_id,
                     int(campaign_run_id),
-                )
+                ):
+                    raise RuntimeError("Не удалось привязать запуск к расписанию")
 
             try:
                 result = await self.campaign_runtime.launch_campaign_now(
@@ -558,6 +565,7 @@ class RepostCampaignScheduleService:
                     on_campaign_run_created=_remember_campaign_run,
                     ignore_active_placement_block=(action == "schedule_with_overlap_warning"),
                     top_time_snapshot=top_time_snapshot,
+                    expected_schedule=row,
                 )
             except Exception as exc:
                 current = await run_db(self.repo.get_campaign_scheduled_launch, scheduled_launch_id) or {}
@@ -583,6 +591,9 @@ class RepostCampaignScheduleService:
             run_id = int(((result.extra or {}) if result else {}).get("campaign_run_id") or captured_run_id or 0)
             if result and result.ok and run_id:
                 await run_db(self.repo.mark_campaign_scheduled_launch_launched, scheduled_launch_id, campaign_run_id=run_id)
+            elif result and (result.extra or {}).get("scheduled_snapshot_changed") and not run_id:
+                await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
+                    scheduled_launch_id, error_text=result.error_text or "Параметры кампании изменились")
             elif result and _is_scheduled_launch_blocked_by_clean_channel_result(result) and not run_id:
                 next_retry_at = _campaign_schedule_clean_channel_next_retry_at()
                 await run_db(self.repo.mark_campaign_scheduled_launch_waiting_clean_channel,
