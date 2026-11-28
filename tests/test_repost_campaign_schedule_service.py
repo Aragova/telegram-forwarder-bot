@@ -53,7 +53,9 @@ class FR:
         return self.reset_result
 
     def claim_due_campaign_scheduled_launches(self, **kw):
-        return self.claim
+        batch = self.claim[:kw.get("limit", 5)]
+        self.claim = self.claim[len(batch):]
+        return batch
 
     def get_campaign_scheduled_launch(self, scheduled_launch_id):
         return self.launches.get(int(scheduled_launch_id), {})

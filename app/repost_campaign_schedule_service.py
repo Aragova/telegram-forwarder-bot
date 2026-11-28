@@ -456,6 +456,11 @@ class RepostCampaignScheduleService:
                 ok=False, action="schedule_campaign_launch", rule_id=rule_id,
                 error_text="Для расписания нужны точные ID получателей. Проверьте каналы и группы.",
             )
+        preview["main_target_id"] = targets[0]["target_id"]
+        preview["ready_extra_targets"] = [
+            {**original, "target_id": canonical["target_id"], "target_thread_id": canonical["target_thread_id"]}
+            for original, canonical in zip(preview["ready_extra_targets"], targets[1:], strict=True)
+        ]
         preview["launch_snapshot"] = {"version": 1, "content": content, "targets": targets}
         scheduled_launch_id = self.repo.create_campaign_scheduled_launch(
             rule_id=rule_id,
@@ -509,21 +514,32 @@ class RepostCampaignScheduleService:
             )
         if stop_event is not None and stop_event.is_set():
             return {"claimed": 0}
-        claim_worker = f"{worker_id}:{uuid4().hex}"
-        claimed = await run_db(self.repo.claim_due_campaign_scheduled_launches, now_iso=campaign_schedule_now_utc().isoformat(), worker_id=claim_worker, limit=limit)
-
-        for row in claimed:
+        claimed_count = 0
+        for _ in range(max(0, int(limit))):
+            if stop_event is not None and stop_event.is_set():
+                break
+            claim_worker = f"{worker_id}:{uuid4().hex}"
+            claimed = await run_db(self.repo.claim_due_campaign_scheduled_launches,
+                now_iso=campaign_schedule_now_utc().isoformat(), worker_id=claim_worker, limit=1)
+            if not claimed:
+                break
+            row = claimed[0]
+            claimed_count += 1
             rule_id = int(row["rule_id"])
             scheduled_launch_id = int(row["id"])
             created_by = row.get("created_by")
             owner = {"id": scheduled_launch_id, "worker_id": claim_worker,
                      "locked_at": row.get("locked_at"), "ttl_seconds": CAMPAIGN_SCHEDULE_STUCK_SECONDS}
             scheduled_at_utc = _coerce_schedule_datetime_utc(row.get("scheduled_at"))
-            policy_state = await run_db(self.build_scheduled_launch_policy_state,
-                rule_id=rule_id,
-                scheduled_at_utc=scheduled_at_utc,
-                expected_schedule=row,
-            )
+            try:
+                policy_state = await run_db(self.build_scheduled_launch_policy_state,
+                    rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, expected_schedule=row)
+            except Exception:
+                self.logger.exception("CAMPAIGN_SCHEDULE_POLICY_FAILED | id=%s", scheduled_launch_id)
+                await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
+                    scheduled_launch_id, owner=owner,
+                    error_text="Не удалось проверить параметры запланированной кампании")
+                continue
             action = str(policy_state.get("action") or "")
             self.logger.info(
                 "REPOST_CAMPAIGN_SCHEDULE_DUE_POLICY | scheduled_launch_id=%s | rule_id=%s | action=%s | can_schedule=%s | can_launch_if_due_now=%s",
@@ -705,7 +721,7 @@ class RepostCampaignScheduleService:
             else:
                 await run_db(self.repo.mark_campaign_scheduled_launch_failed, scheduled_launch_id, owner=owner, error_text=result.error_text if result else "Ошибка запуска")
 
-        return {"claimed": len(claimed)}
+        return {"claimed": claimed_count}
 
 
 async def run_repost_campaign_scheduled_launch_loop(

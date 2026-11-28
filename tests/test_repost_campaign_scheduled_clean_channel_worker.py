@@ -37,6 +37,9 @@ class FakeRepo:
 
     def claim_due_campaign_scheduled_launches(self, *, now_iso: str, worker_id: str, limit: int = 5):
         self.events.append(("claim", worker_id, limit))
+        if getattr(self, "_claimed", False):
+            return []
+        self._claimed = True
         return [dict(self.row)]
 
     def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id: int, *, error_text: str, owner=None):
@@ -403,3 +406,27 @@ def test_source_guards_keep_clean_channel_worker_enforcement_scoped():
     assert "waiting_clean_channel" not in scheduled_post_service
     assert "clean_channel_next_retry_at" not in scheduled_post_service
     assert "mark_campaign_scheduled_launch_waiting_clean_channel" not in ui
+
+
+def test_policy_exception_does_not_claim_next_schedule_early():
+    repo = FakeRepo()
+    rows = [_row(id=1), _row(id=2)]
+    repo.launches[2] = dict(rows[1])
+    runtime = FakeRuntime()
+    def claim(**kw):
+        assert kw["limit"] == 1
+        if len(rows) == 1:
+            assert repo.launches[1]["status"] == "needs_review"
+        return [rows.pop(0)] if rows else []
+    repo.claim_due_campaign_scheduled_launches = claim
+    service = _service(repo, runtime)
+    original = service.build_scheduled_launch_policy_state
+    def policy(**kw):
+        if kw["expected_schedule"]["id"] == 1:
+            raise RuntimeError("temporary policy failure")
+        return original(**kw)
+    service.build_scheduled_launch_policy_state = policy
+    result = asyncio.run(service.process_due_scheduled_launches(worker_id="worker"))
+    assert result["claimed"] == 2
+    assert repo.launches[1]["status"] == "needs_review"
+    assert repo.launches[2]["status"] == "launched"

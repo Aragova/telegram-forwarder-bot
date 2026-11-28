@@ -2822,3 +2822,20 @@ def test_campaign_reservation_and_renewal_are_visible_from_another_connection(re
         observed_run, renewed, mode = pool.submit(inspect).result(timeout=10)
         assert observed_run == rid and mode == "reserved"
         assert renewed > stamp
+
+
+def test_expired_schedule_never_binds_run(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id, saved_post_id=123,
+        show_seconds=60, scheduled_at="2000-01-01T00:00:00+00:00", created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s RETURNING locked_at", (sid,))
+            owner = {"id": sid, "worker_id": "old", "locked_at": cur.fetchone()["locked_at"]}
+    result = repo.reserve_basic_campaign_run(rule_id=rule_id, saved_post_id=123, run_type="scheduled",
+        show_seconds=60, started_by=1, targets=[{"target_kind":"main","target_id":target}],
+        require_clean_channel=True, top_time_enabled_snapshot=False, top_time_seconds_snapshot=0, launch_owner=owner)
+    assert result == {"owner_lost": True}
+    assert repo.get_campaign_scheduled_launch(sid)["campaign_run_id"] is None
+    repo.reset_stuck_campaign_scheduled_launches()
+    assert repo.get_campaign_scheduled_launch(sid)["status"] == "scheduled"

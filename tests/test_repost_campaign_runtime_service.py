@@ -2283,3 +2283,35 @@ def test_legacy_schedule_preview_accepts_json_string():
     assert _scheduled_snapshot_matches(expected, saved_post_id=55, show_seconds=300,
         saved_post={"content_json": {"kind": "text"}},
         targets=[{"target_id": "-1001", "target_thread_id": None}])
+
+
+def test_legacy_missing_topic_is_not_equivalent_to_explicit_null():
+    from app.repost_campaign_runtime_service import _scheduled_snapshot_matches
+
+    expected = {"saved_post_id": 55, "show_seconds": 60, "preview_json": {
+        "main_target_id": "-1001", "ready_extra_targets": [],
+    }}
+    kwargs = dict(saved_post_id=55, show_seconds=60, saved_post={"content_json": {"kind": "text"}},
+                  targets=[{"target_id": "-1001", "target_thread_id": None}])
+    assert not _scheduled_snapshot_matches(expected, **kwargs)
+    expected["preview_json"]["main_target_thread_id"] = None
+    assert _scheduled_snapshot_matches(expected, **kwargs)
+
+
+def test_owner_lost_during_claim_prevents_renderer():
+    async def scenario():
+        repo = _FakeRepo()
+        event = asyncio.Event()
+        cancelled = []
+        def claim(*args, **kwargs):
+            event.set()
+            return True
+        repo.mark_campaign_run_message_sending = claim
+        repo.cancel_claimed_campaign_before_rpc = lambda mid: cancelled.append(mid) or True
+        renderer = _FakeRenderer(None)
+        runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+        result = await runtime._send_claimed(12, "-1001", None, {"kind": "text"}, owner_lost_event=event)
+        assert result.method == "owner_lost"
+        assert cancelled == [12]
+        assert not renderer.calls
+    asyncio.run(scenario())

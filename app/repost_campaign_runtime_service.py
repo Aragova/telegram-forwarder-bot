@@ -48,12 +48,8 @@ def _scheduled_snapshot_matches(expected: dict[str, Any], *, saved_post_id: int,
     try:
         if int(expected["saved_post_id"]) != saved_post_id or int(expected["show_seconds"]) != show_seconds:
             return False
-        # A legacy preview did not record the main topic. It cannot authorize a
-        # non-null topic retrospectively. An explicit null in a new row is strict.
-        if "main_target_thread_id" not in preview and any(
-            t.get("target_thread_id") is not None
-            for t in targets if t.get("target_kind") == "main" or str(t["target_id"]) == str(preview["main_target_id"])
-        ):
+        # Missing historical topic is not evidence of an approved non-topic send.
+        if "main_target_thread_id" not in preview:
             return False
         planned = {(str(preview["main_target_id"]), preview.get("main_target_thread_id"))}
         planned.update((str(row["target_id"]), row.get("target_thread_id")) for row in extras)
@@ -156,7 +152,7 @@ class RepostCampaignRuntimeService:
             raise ValueError("Invalid resolved Telegram peer")
         return canonical
 
-    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False):
+    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False, owner_lost_event=None):
         claim_kwargs = {"render_mode": None}
         if require_clean_channel:
             claim_kwargs["require_clean_channel"] = True
@@ -193,6 +189,10 @@ class RepostCampaignRuntimeService:
         if not claim:
             return SavedPostRenderResult(False,"blocked",str(content.get("kind") or "text"),
                 error_text="Предыдущая публикация не подтверждена или уже обрабатывается")
+        if owner_lost_event is not None and owner_lost_event.is_set():
+            await run_db(self.repo.cancel_claimed_campaign_before_rpc, message_id)
+            return SavedPostRenderResult(False,"owner_lost",str(content.get("kind") or "text"),
+                error_text="Владение запуском потеряно до отправки")
         intent = PublicationIntent(self.repo,str(message_id),kind="campaign",target_thread_id=thread_id)
         with publication_scope(intent):
             result = await self.renderer.send(chat_id=target_id,content=content)
@@ -1254,7 +1254,6 @@ class RepostCampaignRuntimeService:
         ):
             legacy_topic = (
                 preview is not None and "main_target_thread_id" not in preview
-                and main_key[1] is not None
             )
             return RepostCampaignActionResult(
                 ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
@@ -1347,7 +1346,7 @@ class RepostCampaignRuntimeService:
                 # Clean-channel policy was checked under all destination locks.
                 # A second check here could reject part of an already reserved run.
                 render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content,
-                                                         distinguish_owner_loss=launch_owner is not None)
+                                                         distinguish_owner_loss=launch_owner is not None, owner_lost_event=lost)
                 if render_result.method == "owner_lost":
                     return owner_lost_result
                 any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))

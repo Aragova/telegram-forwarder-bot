@@ -11480,19 +11480,27 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
 
     @staticmethod
     def _finish_unsent_campaign_recoveries(cur) -> None:
-        """Close history only where every placement is proven never sent."""
+        """Finalize recovered runs only when every placement has a known outcome."""
         cur.execute("""
+            WITH outcomes AS (
+                SELECT m.run_id,COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE m.send_status='sent') AS sent,
+                    COUNT(*) FILTER (WHERE m.send_status='failed' AND m.render_mode='reservation_cancelled'
+                        AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL) AS cancelled,
+                    BOOL_OR(COALESCE(m.publication_review_required,FALSE)) AS unresolved
+                FROM campaign_run_messages m JOIN campaign_runs r ON r.id=m.run_id
+                WHERE r.status='sending'
+                  AND (EXISTS (SELECT 1 FROM campaign_scheduled_launches s WHERE s.campaign_run_id=r.id AND s.status='needs_review')
+                       OR EXISTS (SELECT 1 FROM repost_campaign_launch_jobs j WHERE j.campaign_run_id=r.id AND j.status='needs_review'))
+                GROUP BY m.run_id
+            )
             UPDATE campaign_runs r
-            SET status='failed',targets_success=0,targets_failed=r.targets_total,
+            SET status=CASE WHEN o.sent=0 THEN 'failed' WHEN o.cancelled=0 THEN 'sent' ELSE 'partial' END,
+                targets_success=o.sent,targets_failed=o.cancelled,
                 finished_at=clock_timestamp(),updated_at=clock_timestamp(),
-                error_text='Запуск прерван до отправки'
-            WHERE r.status='sending'
-              AND (EXISTS (SELECT 1 FROM campaign_scheduled_launches s WHERE s.campaign_run_id=r.id AND s.status='needs_review')
-                   OR EXISTS (SELECT 1 FROM repost_campaign_launch_jobs j WHERE j.campaign_run_id=r.id AND j.status='needs_review'))
-              AND EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id AND m.render_mode='reservation_cancelled')
-              AND NOT EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id
-                   AND (m.send_status IS DISTINCT FROM 'failed' OR m.render_mode IS DISTINCT FROM 'reservation_cancelled'
-                        OR m.publication_review_required OR m.sent_message_id IS NOT NULL OR m.publication_receipt IS NOT NULL))
+                error_text=CASE WHEN o.cancelled>0 THEN 'Запуск прерван до отправки части получателей' ELSE NULL END
+            FROM outcomes o WHERE r.id=o.run_id AND r.targets_total=o.total
+              AND o.sent+o.cancelled=o.total AND NOT o.unresolved
             """)
 
     def reset_stuck_campaign_scheduled_launches(self, *, stuck_seconds: int = 300) -> dict[str, int]:
@@ -12220,6 +12228,16 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 for target, thread in sorted(keys, key=lambda key: (key[0], str(key[1]))):
                     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                                 (f"campaign-destination:{target}:{thread}",))
+                if launch_owner is not None:
+                    if run_type == "scheduled":
+                        cur.execute("SELECT locked_at > clock_timestamp()-(%s * INTERVAL '1 second') AS live FROM campaign_scheduled_launches WHERE id=%s",
+                                    (int(launch_owner.get("ttl_seconds",300)), launch_owner["id"]))
+                    else:
+                        cur.execute("SELECT locked_until > clock_timestamp() AS live FROM repost_campaign_launch_jobs WHERE id=%s",
+                                    (launch_owner["id"],))
+                    lease = cur.fetchone()
+                    if not lease or not lease["live"]:
+                        return {"owner_lost": True}
                 blockers = self._basic_campaign_destination_blockers_conn(
                     cur, rule_id=rule_id, saved_post_id=saved_post_id, targets=targets,
                     require_clean_channel=require_clean_channel,
@@ -12320,6 +12338,21 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     """, (error_text, int(message_id)))
                 return cur.rowcount == 1
 
+    def cancel_claimed_campaign_before_rpc(self, message_id: int) -> bool:
+        """Only the caller that won the claim may report it never entered the renderer."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE campaign_run_messages SET send_status='failed',render_mode='reservation_cancelled',
+                        send_error_text='Владение запуском потеряно до отправки',delete_status='none',
+                        delete_after_at=NULL,updated_at=clock_timestamp()
+                    WHERE id=%s AND send_status='sending' AND render_mode IS NULL
+                      AND sent_message_id IS NULL AND publication_receipt IS NULL AND NOT publication_review_required
+                    """, (int(message_id),))
+                ok = cur.rowcount == 1
+            conn.commit()
+            return ok
+
     def mark_campaign_run_message_sending(self, message_id: int, *, render_mode: str | None = None,
                                          canonical_target_id: int | None = None,
                                          require_clean_channel: bool = False,
@@ -12333,10 +12366,10 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     return False
                 if row["render_mode"] == "reserved":
                     # Owner rows are locked before the destination, matching batch reservation.
-                    cur.execute("SELECT status,locked_until FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE",
+                    cur.execute("SELECT id,status,locked_until FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE",
                                 (row["run_id"],))
                     manual = cur.fetchone()
-                    cur.execute("SELECT status,locked_at FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
+                    cur.execute("SELECT id,status,locked_at FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
                                 (row["run_id"],))
                     scheduled = cur.fetchone()
                     if ((manual and (manual["status"] != "processing" or manual["locked_until"] is None))
@@ -12355,12 +12388,14 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 lock_key = f"campaign:{row['rule_id']}:{row['saved_post_id']}:{target}:{row['target_thread_id']}"
                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (lock_key,))
                 if row["render_mode"] == "reserved":
-                    cur.execute("SELECT clock_timestamp() AS current_time")
-                    current_time = cur.fetchone()["current_time"]
-                    if ((manual and manual["locked_until"] <= current_time)
-                            or (scheduled and (scheduled["locked_at"] is None
-                                or scheduled["locked_at"] + timedelta(seconds=300) <= current_time))):
-                        return "owner_lost" if distinguish_owner_loss else False
+                    if manual:
+                        cur.execute("SELECT locked_until>clock_timestamp() AS live FROM repost_campaign_launch_jobs WHERE id=%s", (manual["id"],))
+                        if not cur.fetchone()["live"]:
+                            return "owner_lost" if distinguish_owner_loss else False
+                    if scheduled:
+                        cur.execute("SELECT locked_at>clock_timestamp()-INTERVAL '300 seconds' AS live FROM campaign_scheduled_launches WHERE id=%s", (scheduled["id"],))
+                        if not cur.fetchone()["live"]:
+                            return "owner_lost" if distinguish_owner_loss else False
                 cur.execute("""
                     UPDATE campaign_run_messages m SET send_status='sending',render_mode=%s,target_id=%s,
                         delete_after_at=CASE WHEN m.render_mode='reserved' AND m.show_seconds>0
