@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -585,67 +585,44 @@ class RepostCampaignRuntimeService:
         )
 
     async def preview_saved_post_in_main_target(
-        self,
-        *,
-        rule_id: int,
-        admin_chat_id: int | str,
-        reply_markup: Any | None = None,
+        self, *, rule_id: int, admin_chat_id: int | str, reply_markup: Any | None = None,
     ) -> RepostCampaignActionResult:
-        _ = admin_chat_id, reply_markup
-        loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="preview_saved_post_in_main_target")
-        if isinstance(loaded, RepostCampaignActionResult):
-            return loaded
+        """A real channel preview is a durable test placement, not UI state."""
+        _ = reply_markup
+        result = await self.test_send_saved_post_to_main_target(rule_id=rule_id, admin_id=int(admin_chat_id))
+        return replace(result, action="preview_saved_post_in_main_target")
 
-        rule, saved_post = loaded
-        saved_post_id = int(getattr(rule, "repost_campaign_saved_post_id"))
-        target_id = getattr(rule, "target_id", None)
-        if not target_id:
-            return RepostCampaignActionResult(
-                ok=False,
-                action="preview_saved_post_in_main_target",
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                error_text="У правила не задан основной канал получателя",
-            )
-        content = saved_post.get("content_json") or saved_post.get("content") or {}
-        render_result = await self.renderer.send(chat_id=target_id, content=content, reply_markup=None)
-        if not render_result.ok:
-            return RepostCampaignActionResult(
-                ok=False,
-                action="preview_saved_post_in_main_target",
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                target_id=str(target_id),
-                method=render_result.method,
-                kind=render_result.kind,
-                error_text=render_result.error_text,
-                premium_required=render_result.premium_required,
-            )
-        message_ids = getattr(render_result, "message_ids", None)
-        preview_url = build_telegram_message_url(target_id=target_id, message_id=render_result.message_id, username=getattr(rule, "target_username", None))
-        return RepostCampaignActionResult(
-            ok=True,
-            action="preview_saved_post_in_main_target",
-            rule_id=rule_id,
-            saved_post_id=saved_post_id,
-            target_id=str(target_id),
-            message_id=render_result.message_id,
-            method=render_result.method,
-            kind=render_result.kind,
-            premium_required=render_result.premium_required,
-            extra={
-                "rule_id": rule_id,
-                "saved_post_id": saved_post.get("id"),
-                "target_id": str(target_id),
-                "target_title": getattr(rule, "target_title", None) or str(target_id),
-                "kind": content.get("kind"),
-                "method": render_result.method,
-                "message_id": render_result.message_id,
-                "message_ids": message_ids,
-                "preview_url": preview_url,
-                "render_result": render_result.to_dict(),
-            },
+    async def delete_persisted_preview(
+        self, *, rule_id: int, run_message_id: int, admin_id: int,
+    ) -> RepostCampaignActionResult:
+        action = "delete_preview_messages"
+        message = await run_db(self.repo.get_campaign_run_message, run_message_id)
+        run = await run_db(self.repo.get_campaign_run, int(message["run_id"])) if message else None
+        if (not message or not run or int(run.get("rule_id") or 0) != rule_id
+                or int(message.get("rule_id") or 0) != rule_id
+                or run.get("run_type") != "test" or int(run.get("started_by") or 0) != admin_id):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Предпросмотр не найден или не относится к этому запуску")
+        if message.get("send_status") != "sent" or message.get("publication_review_required"):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="ID предпросмотра не подтверждены, требуется сверка")
+        ids = self._extract_sent_message_ids(message)
+        if not publication_pairs(ids, ids):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Нет подтверждённых ID предпросмотра")
+        if message.get("delete_status") == "deleted":
+            return RepostCampaignActionResult(ok=True, action=action, rule_id=rule_id,
+                                               extra={"message_ids": ids, "already_deleted": True})
+        if len(ids) > 1 and not hasattr(self.deleter, "delete_messages"):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Сервис удаления альбомов недоступен")
+        result = await self.delete_preview_messages(
+            target_id=message["target_id"], message_ids=ids, render_mode=message.get("render_mode"),
         )
+        if result.ok and not await run_db(self.repo.mark_campaign_run_message_deleted, run_message_id):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Статус предпросмотра изменился, требуется сверка")
+        return replace(result, rule_id=rule_id)
 
     async def delete_preview_messages(
         self,
@@ -863,7 +840,18 @@ class RepostCampaignRuntimeService:
             method=render_result.method,
             kind=render_result.kind,
             premium_required=render_result.premium_required,
-            extra={"campaign_run_id": run_id, "campaign_run_message_id": run_message_id},
+            extra={
+                "campaign_run_id": run_id, "campaign_run_message_id": run_message_id,
+                "rule_id": rule_id, "saved_post_id": saved_post_id, "target_id": str(target_id),
+                "target_title": getattr(rule, "target_title", None) or str(target_id),
+                "kind": render_result.kind, "method": render_result.method,
+                "message_id": render_result.message_id,
+                "message_ids": getattr(render_result, "message_ids", None) or [render_result.message_id],
+                "preview_url": build_telegram_message_url(
+                    target_id=target_id, message_id=render_result.message_id,
+                    username=getattr(rule, "target_username", None),
+                ),
+            },
         )
 
     def _normalize_snapshot_targets(self, *, rule, targets_snapshot: list[dict[str, Any]]) -> list[dict[str, Any]]:
