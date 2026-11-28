@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -16,6 +17,35 @@ from app.runtime_utils import run_db
 from app.telegram_publication import publication_pairs, verified_published_message
 from app.telethon_authoritative_resolver import TelethonAuthoritativeMessageResolver
 from app.saved_posts_service import get_saved_post_short_description
+
+
+def campaign_content_fingerprint(saved_post: dict[str, Any]) -> str:
+    content = saved_post.get("content_json") or saved_post.get("content") or {}
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _scheduled_snapshot_matches(expected: dict[str, Any], *, saved_post_id: int, show_seconds: int,
+                                saved_post: dict[str, Any], targets: list[dict[str, Any]]) -> bool:
+    """Never silently substitute another post, duration or target in a due launch."""
+    preview = expected.get("preview_json")
+    if not isinstance(preview, dict) or not preview.get("main_target_id"):
+        return False
+    extras = preview.get("ready_extra_targets")
+    if not isinstance(extras, list):
+        return False
+    try:
+        if int(expected["saved_post_id"]) != saved_post_id or int(expected["show_seconds"]) != show_seconds:
+            return False
+        planned = {(str(preview["main_target_id"]), preview.get("main_target_thread_id"))}
+        planned.update((str(row["target_id"]), row.get("target_thread_id")) for row in extras)
+        current = {(str(row["target_id"]), row.get("target_thread_id")) for row in targets}
+        if planned != current:
+            return False
+        digest = preview.get("content_sha256")
+        return digest is None or digest == campaign_content_fingerprint(saved_post)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def _build_failed_campaign_message_delete_fields(render_method: str | None) -> tuple[str, str | None]:
@@ -899,6 +929,7 @@ class RepostCampaignRuntimeService:
         force_ignore_clean_channel: bool = False,
         ignore_active_placement_block: bool = False,
         top_time_snapshot: dict[str, Any] | None = None,
+        expected_schedule: dict[str, Any] | None = None,
     ) -> RepostCampaignActionResult:
         manual_launch_policy: dict[str, Any] | None = None
         if run_type == "manual":
@@ -990,7 +1021,14 @@ class RepostCampaignRuntimeService:
                     delete_problem_total,
                 )
         else:
-            readiness = await run_db(self.build_campaign_launch_readiness,rule_id=rule_id)
+            if ignore_active_placement_block:
+                settings = await run_db(self.repo.get_rule_repost_campaign_clean_channel_settings, rule_id)
+                ignore_active_placement_block = (
+                    run_type == "scheduled" and bool(settings and settings.get("ok"))
+                    and settings.get("enabled") is False
+                )
+            readiness = await run_db(self.build_campaign_launch_readiness, rule_id=rule_id,
+                                     include_active_placement_block=not ignore_active_placement_block)
 
         if run_type != "manual" and not ignore_active_placement_block and (readiness.get("active_placement") or int(readiness.get("delete_failed") or 0) > 0):
             return RepostCampaignActionResult(
@@ -1065,6 +1103,15 @@ class RepostCampaignRuntimeService:
                 "target_title": row.get("title") or row.get("target_id"),
             })
 
+        if expected_schedule is not None and not _scheduled_snapshot_matches(
+            expected_schedule, saved_post_id=saved_post_id, show_seconds=show_seconds,
+            saved_post=saved_post, targets=targets,
+        ):
+            return RepostCampaignActionResult(
+                ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                error_text="Параметры запланированной кампании изменились. Проверьте расписание.",
+                extra={"scheduled_snapshot_changed": True},
+            )
         run_id = await run_db(self.repo.create_campaign_run,
             rule_id=rule_id,
             saved_post_id=saved_post_id,
