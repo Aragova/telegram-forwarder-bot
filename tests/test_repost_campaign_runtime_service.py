@@ -1607,7 +1607,7 @@ def test_collect_final_views_for_album_uses_max_value():
     assert result["views_count"] == 856
     assert repo.mark_campaign_run_message_views_collected_calls[-1][1] == 856
 
-def test_launch_campaign_now_calls_on_campaign_run_created_before_targets():
+def test_launch_campaign_now_calls_on_campaign_run_created_after_reservation_before_rpc():
     events = []
 
     class _Repo(_FakeRepo):
@@ -1634,7 +1634,7 @@ def test_launch_campaign_now_calls_on_campaign_run_created_before_targets():
 
     assert result.ok is True
     assert seen_run_ids == [repo.next_run_id]
-    assert events[:4] == ["create_run", "callback", "create_message", "send"]
+    assert events[:4] == ["create_run", "create_message", "callback", "send"]
 
 
 def test_launch_campaign_from_snapshot_calls_run_created_callback_before_messages():
