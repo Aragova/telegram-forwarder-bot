@@ -72,6 +72,16 @@ class _FakeRepo:
             "delete_failed_total": 0,
         }
 
+    def reserve_basic_campaign_run(self, *, targets, require_clean_channel, launch_owner=None, **kwargs):
+        self.last_reservation_requires_clean = require_clean_channel
+        run_id = self.create_campaign_run(status="sending", targets_total=len(targets), **kwargs)
+        if run_id is None:
+            return {}
+        ids = [self.create_campaign_run_message(run_id=run_id, rule_id=kwargs["rule_id"],
+                   saved_post_id=kwargs["saved_post_id"], show_seconds=kwargs["show_seconds"], **t)
+               for t in targets]
+        return {"run_id": run_id, "message_ids": ids}
+
     def create_campaign_run(self, **kwargs):
         self.create_campaign_run_calls.append(kwargs)
         return self.next_run_id
@@ -1969,14 +1979,20 @@ def test_unresolvable_campaign_username_fails_placement_before_rpc(method, entry
 
     error_text = "Не удалось установить точный ID получателя до отправки"
     assert not result.ok
-    assert repo.mark_campaign_run_message_failed_before_send_calls == [
-        (1001, {"error_text": error_text})
-    ]
+    if entrypoint == "manual":
+        assert result.error_text == error_text
+        assert not repo.create_campaign_run_calls
+        assert not repo.mark_campaign_run_message_failed_before_send_calls
+        assert not repo.update_campaign_run_status_calls
+    else:
+        assert repo.mark_campaign_run_message_failed_before_send_calls == [
+            (1001, {"error_text": error_text})
+        ]
+        assert repo.update_campaign_run_status_calls[-1][1]["status"] == "failed"
     assert not repo.mark_campaign_run_message_sending_calls
     assert not repo.mark_campaign_run_message_failed_calls
     assert not repo.mark_campaign_run_message_sent_calls
     assert renderer.calls == []
-    assert repo.update_campaign_run_status_calls[-1][1]["status"] == "failed"
 
 
 @pytest.mark.parametrize("bad_id", [0, True, "123"])
@@ -2052,3 +2068,39 @@ def test_scheduled_snapshot_detects_changed_content_duration_and_topic():
     assert not matches(show_seconds=61)
     assert not matches(saved_post={"content_json": {"kind": "text", "text": "edited"}})
     assert not matches(targets=[{"target_id": "-1001", "target_thread_id": 43}])
+
+
+
+@pytest.mark.parametrize("run_type", ["manual", "scheduled"])
+def test_clean_channel_off_is_used_even_when_own_placements_are_clean(run_type):
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001"),
+                     saved_post={"content_json": {"kind": "text"}})
+    repo.get_rule_repost_campaign_clean_channel_settings = lambda _: {"ok": True, "enabled": False}
+    renderer = _FakeRenderer(SavedPostRenderResult(True, "bot_api", "text", message_id=1))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type=run_type))
+    assert result.ok
+    assert repo.last_reservation_requires_clean is False
+
+
+def test_atomic_batch_blocker_does_not_send_to_free_main_target():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001"),
+                     saved_post={"content_json": {"kind": "text"}})
+    repo._targets = [{"target_id": "-1002", "title": "Extra"}]
+    def reserve(**kwargs):
+        assert len(kwargs["targets"]) == 2
+        assert kwargs["require_clean_channel"]
+        return {"blocker": {"target_id": "-1002", "rule_id": 9, "run_id": 77},
+                "clean_channel_blocked": True}
+    repo.reserve_basic_campaign_run = reserve
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type="scheduled"))
+    assert not result.ok
+    assert result.extra["clean_channel_blocked"]
+    assert result.extra["blocking_placement"]["run_id"] == 77
+    assert "№9" in result.error_text and "№77" in result.error_text
+    assert not renderer.calls
+    assert not repo.create_campaign_run_calls
