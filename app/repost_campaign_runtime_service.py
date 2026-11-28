@@ -37,6 +37,13 @@ def _scheduled_snapshot_matches(expected: dict[str, Any], *, saved_post_id: int,
     try:
         if int(expected["saved_post_id"]) != saved_post_id or int(expected["show_seconds"]) != show_seconds:
             return False
+        # A legacy preview did not record the main topic. It cannot authorize a
+        # non-null topic retrospectively. An explicit null in a new row is strict.
+        if "main_target_thread_id" not in preview and any(
+            t.get("target_thread_id") is not None
+            for t in targets if t.get("target_kind") == "main" or str(t["target_id"]) == str(preview["main_target_id"])
+        ):
+            return False
         planned = {(str(preview["main_target_id"]), preview.get("main_target_thread_id"))}
         planned.update((str(row["target_id"]), row.get("target_thread_id")) for row in extras)
         current = {(str(row["target_id"]), row.get("target_thread_id")) for row in targets}
@@ -46,6 +53,12 @@ def _scheduled_snapshot_matches(expected: dict[str, Any], *, saved_post_id: int,
         return digest is None or digest == campaign_content_fingerprint(saved_post)
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
+
+
+def campaign_destination_blocker_text(blocker: dict[str, Any]) -> str:
+    topic = f", тема №{blocker['target_thread_id']}" if blocker.get("target_thread_id") is not None else ""
+    return (f"Получатель {blocker['target_id']}{topic} занят: правило №{blocker['rule_id']}, "
+            f"кампания №{blocker['run_id']}. Проверьте активное размещение.")
 
 
 def _build_failed_campaign_message_delete_fields(render_method: str | None) -> tuple[str, str | None]:
@@ -1116,10 +1129,16 @@ class RepostCampaignRuntimeService:
             expected_schedule, saved_post_id=saved_post_id, show_seconds=show_seconds,
             saved_post=saved_post, targets=targets,
         ):
+            preview = expected_schedule.get("preview_json") or {}
+            legacy_topic = (
+                isinstance(preview, dict) and "main_target_thread_id" not in preview
+                and main_key[1] is not None
+            )
             return RepostCampaignActionResult(
                 ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
-                error_text="Параметры запланированной кампании изменились. Проверьте расписание.",
-                extra={"scheduled_snapshot_changed": True},
+                error_text=("Старое расписание не содержит ID темы. Проверьте и создайте расписание заново."
+                            if legacy_topic else "Параметры запланированной кампании изменились. Проверьте расписание."),
+                extra={"scheduled_snapshot_changed": True, "legacy_topic_missing": legacy_topic},
             )
         require_clean_channel = (
             manual_launch_policy.get("clean_channel_enabled") is not False
@@ -1154,10 +1173,7 @@ class RepostCampaignRuntimeService:
         )
         blocker = reservation.get("blocker")
         if blocker:
-            reason = (
-                f"Получатель {blocker['target_id']} занят: правило №{blocker['rule_id']}, "
-                f"кампания №{blocker['run_id']}. Проверьте активное размещение."
-            )
+            reason = campaign_destination_blocker_text(blocker)
             self.logger.warning("CAMPAIGN_DESTINATION_BLOCKED | rule_id=%s | blocker=%s", rule_id, blocker)
             return RepostCampaignActionResult(
                 ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
@@ -1375,7 +1391,14 @@ class RepostCampaignRuntimeService:
         blocking_text = policy.get("blocking_text")
         warning_text = policy.get("warning_text")
 
-        if policy_action == "allow":
+        blockers = base_readiness.get("destination_blockers") or []
+        if enabled and blockers:
+            action = "block"
+            can_launch = False
+            requires_confirmation = False
+            blocking_text = campaign_destination_blocker_text(blockers[0])
+            warning_text = None
+        elif policy_action == "allow":
             action = "allow"
             can_launch = True
             requires_confirmation = False
@@ -1517,6 +1540,14 @@ class RepostCampaignRuntimeService:
         if will_send_total <= 0:
             block_reasons.append("Нет получателей для запуска кампании.")
         has_skipped = will_skip_total > 0
+        destination_blockers = []
+        if saved_post_id and main_target_id:
+            destination_blockers = self.repo.list_basic_campaign_destination_blockers(
+                rule_id=rule_id, saved_post_id=int(saved_post_id),
+                targets=[{"target_id": str(main_target_id), "target_thread_id": getattr(rule, "target_thread_id", None)},
+                         *unique_ready_extra_targets],
+                require_clean_channel=True,
+            )
         last_run = self.repo.list_campaign_runs_for_rule(rule_id, limit=1)[0] if self.repo.list_campaign_runs_for_rule(rule_id, limit=1) else None
         last_run_details = self.get_campaign_run_details(rule_id=rule_id, run_id=int(last_run.get("id"))) if last_run else {}
         active_messages = (last_run_details or {}).get("messages") or []
@@ -1570,7 +1601,8 @@ class RepostCampaignRuntimeService:
             "can_launch": can_launch,
             "can_launch_ready_only": can_launch_ready_only,
             "block_reasons": block_reasons,
-            "warnings": [],
+            "warnings": [campaign_destination_blocker_text(row) for row in destination_blockers],
+            "destination_blockers": destination_blockers,
             "saved_post_id": int(saved_post_id) if saved_post_id else None,
             "saved_post_exists": saved_post_exists,
             "show_seconds": show_seconds,
