@@ -1246,7 +1246,7 @@ class RepostCampaignRuntimeService:
             )
         run_id = reservation.get("run_id")
         message_ids = reservation.get("message_ids") or []
-        if run_id is None or len(message_ids) != len(targets):
+        if run_id is None or len(message_ids) != len(targets) or any(type(mid) is not int or mid <= 0 for mid in message_ids):
             return RepostCampaignActionResult(
                 ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
                 error_text="Не удалось зарезервировать всех получателей рекламной кампании",
