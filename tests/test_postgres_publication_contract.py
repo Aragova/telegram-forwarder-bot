@@ -2638,3 +2638,30 @@ def test_expired_rescan_selection_skips_locked_first_route(repo):
                 assert ids == [second]
                 assert claimed is not None
         assert repo.list_expired_rule_rescans(1, phase="scanning") == [first]
+
+
+
+def test_clean_channel_claim_serializes_different_rules_and_posts(repo):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _, rule_a, _, _, _, target = seed(repo, uuid4().int % 10**12)
+    _, rule_b, _, _, _, _ = seed(repo, uuid4().int % 10**12)
+    def placement(rule_id, post_id):
+        run = repo.create_campaign_run(rule_id=rule_id, saved_post_id=post_id,
+            run_type="manual", status="sending", show_seconds=60, targets_total=1, started_by=None)
+        return repo.create_campaign_run_message(run_id=run, rule_id=rule_id, saved_post_id=post_id,
+            target_kind="main", target_id=str(target), show_seconds=60,
+            delete_after_at="2030-01-01T00:00:00+00:00")
+    a, b = placement(rule_a, 123), placement(rule_b, 456)
+    barrier = Barrier(2)
+    def claim(mid):
+        barrier.wait(timeout=10)
+        return repo.mark_campaign_run_message_sending(mid, require_clean_channel=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, (a, b)))
+    assert results.count(True) == 1
+    assert results.count(False) == 1
+    winner = a if results[0] else b
+    assert repo.mark_campaign_run_message_failed(winner, error_text="unknown", accepted_unverified=True)
+    assert not repo.mark_campaign_run_message_sending(placement(rule_b, 789), require_clean_channel=True)
