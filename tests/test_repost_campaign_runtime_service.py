@@ -2192,10 +2192,12 @@ def test_persisted_preview_deletion_is_bound_to_owner_and_message_ids():
     deleted = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
     assert deleted.ok
     assert repo.mark_campaign_run_message_deleted_calls == [12]
-    assert len(deleter.delete_messages_calls) + len(deleter.delete_message_calls) == 1
+    assert deleter.delete_messages_calls == [{"target_id": "-1001", "message_ids": [123, 124], "render_mode": "bot_api"}]
+    assert not deleter.delete_message_calls
     repeated = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
     assert repeated.ok and repeated.extra["already_deleted"]
-    assert len(deleter.delete_messages_calls) + len(deleter.delete_message_calls) == 1
+    assert deleter.delete_messages_calls == [{"target_id": "-1001", "message_ids": [123, 124], "render_mode": "bot_api"}]
+    assert not deleter.delete_message_calls
 
 
 def test_lost_launch_lease_stops_before_rpc():
@@ -2209,6 +2211,46 @@ def test_lost_launch_lease_stops_before_rpc():
     result = asyncio.run(runtime.launch_campaign_now(rule_id=1, launch_owner={
         "id": 1, "worker_id": "worker", "attempts": 1,
     }))
+    assert not result.ok and result.extra["owner_lost"]
+    assert not renderer.calls
+    assert not repo.update_campaign_run_status_calls
+
+
+def test_persisted_preview_retry_checks_each_album_id_before_marking_deleted():
+    repo = _FakeRepo()
+    repo._run = {"id": 101, "rule_id": 7, "run_type": "test", "started_by": 99}
+    repo._messages = [{"id": 12, "run_id": 101, "rule_id": 7, "target_id": "-1001",
+                       "send_status": "sent", "delete_status": "none",
+                       "sent_message_ids_json": [123, 124], "render_mode": "bot_api"}]
+
+    class RetryDeleter(_FakeDeleter):
+        async def delete_messages(self, **kwargs):
+            self.delete_messages_calls.append(kwargs)
+            return SimpleNamespace(ok=False, error_text="message to delete not found")
+
+        async def delete_message(self, **kwargs):
+            self.delete_message_calls.append(kwargs)
+            return SimpleNamespace(ok=False, error_text=(
+                "message to delete not found" if kwargs["message_id"] == 123 else "not enough rights"
+            ))
+
+    deleter = RetryDeleter()
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None), deleter=deleter)
+    result = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
+    assert not result.ok
+    assert [call["message_id"] for call in deleter.delete_message_calls] == [123, 124]
+    assert not repo.mark_campaign_run_message_deleted_calls
+
+
+def test_owner_lost_at_final_claim_never_calls_renderer():
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55, target_id="-1001",
+                           repost_campaign_show_seconds=300)
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text"}})
+    repo.renew_basic_campaign_run_owner = lambda **kw: True
+    repo.mark_campaign_run_message_sending = lambda *args, **kw: "owner_lost"
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, launch_owner={"id": 1, "worker_id": "worker", "attempts": 1}))
     assert not result.ok and result.extra["owner_lost"]
     assert not renderer.calls
     assert not repo.update_campaign_run_status_calls
