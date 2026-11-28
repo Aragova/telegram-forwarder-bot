@@ -153,6 +153,7 @@ class RepostCampaignLaunchJobService:
                 run_type="manual",
                 on_campaign_run_created=_remember_campaign_run_id,
                 force_ignore_clean_channel=force_ignore_clean_channel,
+                launch_owner={"id": job_id, "worker_id": worker_id, "attempts": owned["attempts"]},
             )
             result_json = result.to_dict() if hasattr(result, "to_dict") else dict(result or {})
             result_extra = result_json.get("extra") or {}
