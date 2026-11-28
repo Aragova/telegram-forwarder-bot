@@ -12441,15 +12441,22 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     cur.execute("SELECT id,status,locked_at,locked_by FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
                                 (row["run_id"],))
                     scheduled = cur.fetchone()
-                    if ((manual and (manual["status"] != "processing" or manual["locked_until"] is None
-                                    or (launch_owner is not None and (
-                                        manual["id"] != launch_owner["id"]
-                                        or manual["locked_by"] != launch_owner["worker_id"]
-                                        or manual["attempts"] != launch_owner.get("attempts")))))
-                            or (scheduled and (scheduled["status"] != "processing"
-                                    or (launch_owner is not None and (
-                                        scheduled["id"] != launch_owner["id"]
-                                        or scheduled["locked_by"] != launch_owner["worker_id"])))):
+                    manual_invalid = manual and (
+                        manual["status"] != "processing" or manual["locked_until"] is None
+                        or (launch_owner is not None and (
+                            manual["id"] != launch_owner["id"]
+                            or manual["locked_by"] != launch_owner["worker_id"]
+                            or manual["attempts"] != launch_owner.get("attempts")
+                        ))
+                    )
+                    scheduled_invalid = scheduled and (
+                        scheduled["status"] != "processing"
+                        or (launch_owner is not None and (
+                            scheduled["id"] != launch_owner["id"]
+                            or scheduled["locked_by"] != launch_owner["worker_id"]
+                        ))
+                    )
+                    if manual_invalid or scheduled_invalid:
                         return "owner_lost" if distinguish_owner_loss else False
                     if (manual or scheduled) and launch_owner is None:
                         return "owner_lost" if distinguish_owner_loss else False
