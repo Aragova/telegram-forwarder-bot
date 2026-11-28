@@ -2298,8 +2298,10 @@ def build_repost_campaign_target_preview_result_view(*, rule_id: int, result: di
     rows = []
     if preview_url:
         rows.append([InlineKeyboardButton(text="👁 Открыть предпросмотр", url=preview_url)])
+    run_message_id = extra.get("campaign_run_message_id")
+    if run_message_id:
+        rows.append([InlineKeyboardButton(text="🗑 Удалить предпросмотр", callback_data=f"campaign_preview_delete:{rule_id}:{int(run_message_id)}")])
     rows.extend([
-        [InlineKeyboardButton(text="🗑 Удалить предпросмотр", callback_data=f"rule_repost_campaign_preview_delete:{rule_id}")],
         [InlineKeyboardButton(text="💰 К кампании", callback_data=f"rule_repost_campaign_menu:{rule_id}")],
         [InlineKeyboardButton(text="⬅️ К рекламному посту", callback_data=f"rule_repost_campaign_post_menu:{rule_id}")],
     ])
