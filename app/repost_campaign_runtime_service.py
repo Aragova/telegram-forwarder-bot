@@ -62,10 +62,18 @@ def _scheduled_snapshot_matches(expected: dict[str, Any], *, saved_post_id: int,
         return False
 
 
+def _public_campaign_blocker(blocker: dict[str, Any], *, rule_id: int) -> dict[str, Any]:
+    if blocker.get("rule_id") == rule_id:
+        return dict(blocker)
+    return {"target_id": blocker["target_id"], "target_thread_id": blocker.get("target_thread_id")}
+
+
 def campaign_destination_blocker_text(blocker: dict[str, Any]) -> str:
     topic = f", тема №{blocker['target_thread_id']}" if blocker.get("target_thread_id") is not None else ""
-    return (f"Получатель {blocker['target_id']}{topic} занят: правило №{blocker['rule_id']}, "
-            f"кампания №{blocker['run_id']}. Проверьте активное размещение.")
+    detail = ""
+    if blocker.get("rule_id") is not None and blocker.get("run_id") is not None:
+        detail = f": правило №{blocker['rule_id']}, кампания №{blocker['run_id']}"
+    return f"Получатель {blocker['target_id']}{topic} занят{detail}. Проверьте активное размещение."
 
 
 def _build_failed_campaign_message_delete_fields(render_method: str | None) -> tuple[str, str | None]:
@@ -1015,6 +1023,7 @@ class RepostCampaignRuntimeService:
         blockers = self.repo.list_basic_campaign_destination_blockers(
             rule_id=rule_id, saved_post_id=post_id, targets=targets, require_clean_channel=True,
         )
+        blockers = [_public_campaign_blocker(b, rule_id=rule_id) for b in blockers]
         return {
             "ok": True, "can_launch": True, "saved_post_id": post_id, "show_seconds": show_seconds,
             "main_target_id": targets[0]["target_id"], "main_target_thread_id": targets[0]["target_thread_id"],
@@ -1308,8 +1317,9 @@ class RepostCampaignRuntimeService:
         )
         blocker = reservation.get("blocker")
         if blocker:
-            reason = campaign_destination_blocker_text(blocker)
             self.logger.warning("CAMPAIGN_DESTINATION_BLOCKED | rule_id=%s | blocker=%s", rule_id, blocker)
+            blocker = _public_campaign_blocker(blocker, rule_id=rule_id)
+            reason = campaign_destination_blocker_text(blocker)
             return RepostCampaignActionResult(
                 ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
                 error_text=reason, extra={"clean_channel_blocked": bool(reservation.get("clean_channel_blocked")),
@@ -1364,7 +1374,7 @@ class RepostCampaignRuntimeService:
                 if (str(target["target_id"]),target.get("target_thread_id"),target["target_kind"]) != (
                         str(row["target_id"]),row.get("target_thread_id"),row["target_kind"]):
                     raise ValueError("destination")
-                if row.get("publication_review_required"):
+                if row.get("publication_review_required") or row.get("publication_manual_review") is not None:
                     raise ValueError("unverified")
                 status = row.get("send_status")
                 if status=="pending" and row.get("render_mode")=="reserved" and not row.get("sent_message_id") and not row.get("publication_receipt"):
@@ -1792,7 +1802,9 @@ class RepostCampaignRuntimeService:
                          *unique_ready_extra_targets],
                 require_clean_channel=True,
             )
-        last_run = self.repo.list_campaign_runs_for_rule(rule_id, limit=1)[0] if self.repo.list_campaign_runs_for_rule(rule_id, limit=1) else None
+        destination_blockers = [_public_campaign_blocker(b, rule_id=rule_id) for b in destination_blockers]
+        last_runs = self.repo.list_campaign_runs_for_rule(rule_id, limit=1)
+        last_run = last_runs[0] if last_runs else None
         last_run_details = self.get_campaign_run_details(rule_id=rule_id, run_id=int(last_run.get("id"))) if last_run else {}
         active_messages = (last_run_details or {}).get("messages") or []
         sent_active_messages = [

@@ -385,6 +385,18 @@ class RepostCampaignScheduleService:
         if not policy.get("can_schedule"):
             return policy
         readiness = policy["base_readiness"]
+        # A mutable @username cannot authorize a future publication. Explain
+        # the existing numeric-peer requirement before rendering confirmation.
+        peer_ids = [readiness.get("main_target_id"), *(
+            t.get("target_id") for t in readiness.get("ready_extra_targets") or []
+        )]
+        try:
+            if not all(int(peer) != 0 for peer in peer_ids):
+                raise ValueError("zero peer")
+        except (TypeError, ValueError):
+            policy.update(ok=False, can_schedule=False, action="policy_error",
+                          blocking_text="Для расписания нужны числовые ID получателей, а не @username. Выберите канал или группу заново по числовому ID.")
+            return policy
         post = self.repo.get_saved_post(int(readiness["saved_post_id"]))
         rule = self.repo.get_rule(rule_id)
         if post and rule:
@@ -541,7 +553,7 @@ class RepostCampaignScheduleService:
         row = self.repo.get_campaign_scheduled_launch(scheduled_launch_id)
         if not row:
             return RepostCampaignActionResult(ok=False, action="cancel_scheduled_launch", rule_id=0, error_text="Запланированный запуск не найден")
-        if row.get("status") != "scheduled":
+        if row.get("status") not in {"scheduled", "waiting_clean_channel"}:
             return RepostCampaignActionResult(ok=False, action="cancel_scheduled_launch", rule_id=int(row.get("rule_id") or 0), error_text="Запуск уже нельзя отменить")
 
         ok = self.repo.cancel_campaign_scheduled_launch(scheduled_launch_id, cancelled_by=cancelled_by)

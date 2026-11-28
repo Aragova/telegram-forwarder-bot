@@ -11474,12 +11474,25 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
     def cancel_campaign_scheduled_launch(self, scheduled_launch_id: int, *, cancelled_by: int | None = None) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE campaign_scheduled_launches SET status='cancelled', cancelled_at=NOW(), cancelled_by=%s, updated_at=NOW() WHERE id=%s AND status IN ('scheduled','waiting_clean_channel')", (cancelled_by, int(scheduled_launch_id)))
-                ok=cur.rowcount>0
-            conn.commit(); return ok
+                cur.execute("UPDATE campaign_scheduled_launches SET status='cancelled', cancelled_at=NOW(), cancelled_by=%s, updated_at=NOW() WHERE id=%s AND status IN ('scheduled','waiting_clean_channel') RETURNING campaign_run_id", (cancelled_by, int(scheduled_launch_id)))
+                row = cur.fetchone()
+                if row and row["campaign_run_id"] is not None:
+                    run_id = int(row["campaign_run_id"])
+                    cur.execute("""
+                        UPDATE campaign_run_messages
+                        SET send_status='failed',render_mode='reservation_cancelled',delete_status='none',
+                            delete_after_at=NULL,send_error_text='Расписание отменено до отправки',
+                            updated_at=clock_timestamp()
+                        WHERE run_id=%s AND send_status='pending' AND render_mode='reserved'
+                          AND sent_message_id IS NULL AND publication_receipt IS NULL
+                          AND NOT publication_review_required AND publication_manual_review IS NULL
+                        """, (run_id,))
+                    self._finish_unsent_campaign_recoveries(cur, run_id=run_id)
+            conn.commit()
+            return row is not None
 
     @staticmethod
-    def _finish_unsent_campaign_recoveries(cur) -> None:
+    def _finish_unsent_campaign_recoveries(cur, *, run_id: int | None = None) -> None:
         """Finalize recovered runs only when every placement has a known outcome."""
         cur.execute("""
             WITH outcomes AS (
@@ -11488,11 +11501,13 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     COUNT(*) FILTER (WHERE m.send_status='failed'
                         AND COALESCE(m.render_mode,'') NOT LIKE '%_unverified'
                         AND NOT COALESCE(m.publication_review_required,FALSE)
+                        AND m.publication_manual_review IS NULL
                         AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL) AS cancelled,
-                    BOOL_OR(COALESCE(m.publication_review_required,FALSE)) AS unresolved
+                    BOOL_OR(COALESCE(m.publication_review_required,FALSE)
+                        OR m.publication_manual_review IS NOT NULL) AS unresolved
                 FROM campaign_run_messages m JOIN campaign_runs r ON r.id=m.run_id
-                WHERE r.status='sending'
-                  AND (EXISTS (SELECT 1 FROM campaign_scheduled_launches s WHERE s.campaign_run_id=r.id AND s.status='needs_review')
+                WHERE r.status='sending' AND (%s::bigint IS NULL OR r.id=%s)
+                  AND (EXISTS (SELECT 1 FROM campaign_scheduled_launches s WHERE s.campaign_run_id=r.id AND s.status IN ('needs_review','cancelled'))
                        OR EXISTS (SELECT 1 FROM repost_campaign_launch_jobs j WHERE j.campaign_run_id=r.id AND j.status='needs_review'))
                 GROUP BY m.run_id
             )
@@ -11503,7 +11518,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 error_text=CASE WHEN o.cancelled>0 THEN 'Запуск прерван до отправки части получателей' ELSE NULL END
             FROM outcomes o WHERE r.id=o.run_id AND r.targets_total=o.total
               AND o.sent+o.cancelled=o.total AND NOT o.unresolved
-            """)
+            """, (run_id, run_id))
 
     @staticmethod
     def _requeue_resumable_basic_campaigns_conn(cur, *, run_type: str, stuck_seconds: int = 300) -> int:
@@ -11537,11 +11552,13 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                   AND NOT EXISTS (SELECT 1 FROM campaign_run_messages m WHERE m.run_id=r.id AND (
                       (m.send_status='pending' AND m.render_mode='reserved'
                           AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL
+                          AND m.publication_manual_review IS NULL
                           AND NOT COALESCE(m.publication_review_required,FALSE))
                       OR (m.send_status='sent' AND m.sent_message_id>0
                           AND NOT COALESCE(m.publication_review_required,FALSE))
                       OR (m.send_status='failed' AND COALESCE(m.render_mode,'') NOT LIKE '%%_unverified'
                           AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL
+                          AND m.publication_manual_review IS NULL
                           AND NOT COALESCE(m.publication_review_required,FALSE))
                   ) IS NOT TRUE)
                 """, (run_id,run_type))
@@ -12407,17 +12424,38 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 return cur.rowcount == 1
 
     def cancel_claimed_campaign_before_rpc(self, message_id: int) -> bool:
-        """Only the caller that won the claim may report it never entered the renderer."""
+        """Release a claim with a proven no-RPC outcome, preserving resumable reservations."""
         with self.connect() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT run_id FROM campaign_run_messages WHERE id=%s", (int(message_id),))
+                row = cur.fetchone()
+                if not row:
+                    return False
+                run_id = int(row["run_id"])
+                # Same lock order as the claim path. A concurrent recovery or
+                # cancellation must not leave a new reservation on a terminal run.
+                cur.execute("SELECT status FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE", (run_id,))
+                manual = cur.fetchone()
+                cur.execute("SELECT status FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE", (run_id,))
+                scheduled = cur.fetchone()
+                resumable = bool(
+                    (manual and manual["status"] in {"pending", "processing"})
+                    or (scheduled and scheduled["status"] in {"scheduled", "processing", "waiting_clean_channel"})
+                )
                 cur.execute("""
-                    UPDATE campaign_run_messages SET send_status='failed',render_mode='reservation_cancelled',
-                        send_error_text='Владение запуском потеряно до отправки',delete_status='none',
-                        delete_after_at=NULL,updated_at=clock_timestamp()
+                    UPDATE campaign_run_messages SET send_status=%s,render_mode=%s,
+                        send_error_text=%s,delete_status='none',delete_after_at=NULL,
+                        delete_error_text=NULL,updated_at=clock_timestamp()
                     WHERE id=%s AND send_status='sending' AND render_mode IS NULL
-                      AND sent_message_id IS NULL AND publication_receipt IS NULL AND NOT publication_review_required
-                    """, (int(message_id),))
+                      AND sent_message_id IS NULL AND publication_receipt IS NULL
+                      AND COALESCE(sent_message_ids_json,'[]'::jsonb) IN ('[]'::jsonb,'null'::jsonb)
+                      AND NOT publication_review_required AND publication_manual_review IS NULL
+                    """, ("pending" if resumable else "failed",
+                          "reserved" if resumable else "reservation_cancelled",
+                          None if resumable else "Владение запуском потеряно до отправки", int(message_id)))
                 ok = cur.rowcount == 1
+                if ok and not resumable:
+                    self._finish_unsent_campaign_recoveries(cur, run_id=run_id)
             conn.commit()
             return ok
 

@@ -2110,8 +2110,8 @@ def test_atomic_batch_blocker_does_not_send_to_free_main_target():
     result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type="scheduled"))
     assert not result.ok
     assert result.extra["clean_channel_blocked"]
-    assert result.extra["blocking_placement"]["run_id"] == 77
-    assert "№9" in result.error_text and "№77" in result.error_text
+    assert result.extra["blocking_placement"] == {"target_id": "-1002", "target_thread_id": None}
+    assert "№9" not in result.error_text and "№77" not in result.error_text
     assert not renderer.calls
     assert not repo.create_campaign_run_calls
 
@@ -2147,7 +2147,10 @@ def test_manual_policy_reports_foreign_run_before_reservation():
     result = asyncio.run(runtime.launch_campaign_now(rule_id=1))
     assert not result.ok
     assert result.extra["clean_channel_blocked"]
-    assert "№9" in result.error_text and "№77" in result.error_text
+    assert "№9" not in result.error_text and "№77" not in result.error_text
+    assert result.extra["manual_launch_policy"]["base_readiness"]["destination_blockers"] == [
+        {"target_id": "-1001", "target_thread_id": None}
+    ]
     assert not repo.create_campaign_run_calls
     assert not renderer.calls
 

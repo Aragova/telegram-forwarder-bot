@@ -423,7 +423,7 @@ async def handle_repost_campaign_stateful_private_input(ctx: RepostCampaignHandl
         )
         return True
     runtime = build_repost_campaign_runtime(ctx)
-    readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+    readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
     if int(readiness.get("show_seconds") or 0) <= 0:
         text_step3, kb_step3 = build_repost_campaign_schedule_wizard_step3_view(rule_id=rule_id, readiness=readiness)
         ctx.reset_user_state(message.from_user.id if message.from_user else None)

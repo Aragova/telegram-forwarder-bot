@@ -430,3 +430,17 @@ def test_confirmation_digest_changes_when_post_or_recipient_changes():
     digest = schedule_confirmation_digest(**kwargs)
     assert digest != schedule_confirmation_digest(**{**kwargs,"saved_post":{"content_json":{"kind":"text","text":"changed"}}})
     assert digest != schedule_confirmation_digest(**{**kwargs,"readiness":{**readiness,"main_target_thread_id":42}})
+
+
+def test_schedule_alias_rejected_with_actionable_reason_before_confirmation():
+    repo = FR()
+    runtime = RT(readiness={"can_launch": True, "saved_post_id": 10,
+        "show_seconds": 3600, "main_target_id": "@channel",
+        "ready_extra_targets": []})
+    service = RepostCampaignScheduleService(repo=repo, campaign_runtime=runtime)
+    policy = service.build_confirmable_schedule_policy(
+        rule_id=1, scheduled_at_utc=datetime.now(timezone.utc) + timedelta(hours=1))
+    assert not policy["can_schedule"]
+    assert "@username" in policy["blocking_text"]
+    assert "числов" in policy["blocking_text"]
+    assert not policy.get("confirmation_digest")
