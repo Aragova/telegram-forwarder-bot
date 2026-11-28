@@ -2665,3 +2665,69 @@ def test_clean_channel_claim_serializes_different_rules_and_posts(repo):
     winner = a if results[0] else b
     assert repo.mark_campaign_run_message_failed(winner, error_text="unknown", accepted_unverified=True)
     assert not repo.mark_campaign_run_message_sending(placement(rule_b, 789), require_clean_channel=True)
+
+
+
+def test_atomic_basic_campaign_reservation_all_or_nothing_and_overlap_policy(repo):
+    _, rule_a, _, _, _, occupied = seed(repo, uuid4().int % 10**10)
+    _, rule_b, _, _, _, free = seed(repo, uuid4().int % 10**10)
+    targets = [{"target_kind": "main", "target_id": free, "target_thread_id": None},
+               {"target_kind": "extra", "target_id": occupied, "target_thread_id": 42}]
+
+    def reserve(rule, post, vector, clean):
+        return repo.reserve_basic_campaign_run(
+            rule_id=rule, saved_post_id=post, run_type="manual", started_by=None,
+            show_seconds=60, targets=vector, require_clean_channel=clean,
+            top_time_enabled_snapshot=False, top_time_seconds_snapshot=0,
+        )
+
+    owner = reserve(rule_a, 123, [targets[1]], True)
+    assert owner["run_id"]
+    assert repo.get_campaign_run_message(owner["message_ids"][0])["send_status"] == "pending"
+    before = repo.list_campaign_runs_for_rule(rule_b, limit=10)
+    blocked = reserve(rule_b, 456, targets, True)
+    assert blocked["clean_channel_blocked"]
+    assert blocked["blocker"]["run_id"] == owner["run_id"]
+    assert blocked["blocker"]["rule_id"] == rule_a
+    assert repo.list_campaign_runs_for_rule(rule_b, limit=10) == before
+    assert repo.list_basic_campaign_destination_blockers(
+        rule_id=rule_b, saved_post_id=456, targets=targets,
+    )[0]["run_id"] == owner["run_id"]
+
+    allowed = reserve(rule_b, 456, targets, False)
+    assert len(allowed["message_ids"]) == 2
+    for mid in allowed["message_ids"]:
+        assert repo.mark_campaign_run_message_sending(mid)
+        row = repo.get_campaign_run_message(mid)
+        assert row["delete_status"] == "pending" and row["delete_after_at"] is not None
+        assert repo.mark_campaign_run_message_sent(mid, sent_message_id=123)
+        assert not repo.mark_campaign_run_message_sending(mid)
+
+
+def test_atomic_basic_campaign_reservation_competing_vectors(repo):
+    from threading import Barrier
+    _, rule_a, _, _, _, dest_a = seed(repo, uuid4().int % 10**10)
+    _, rule_b, _, _, _, dest_b = seed(repo, uuid4().int % 10**10)
+    barrier = Barrier(2)
+
+    def reserve(item):
+        rule, destinations = item
+        try:
+            barrier.wait(timeout=10)
+            return repo.reserve_basic_campaign_run(
+                rule_id=rule, saved_post_id=rule, run_type="manual", started_by=None,
+                show_seconds=60,
+                targets=[{"target_kind": "main" if i == 0 else "extra", "target_id": target}
+                         for i, target in enumerate(destinations)],
+                require_clean_channel=True, top_time_enabled_snapshot=False, top_time_seconds_snapshot=0,
+            )
+        finally:
+            repo.client.close_thread_connection()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(reserve, [(rule_a, [dest_a, dest_b]), (rule_b, [dest_b, dest_a])]))
+    assert sum(bool(result.get("run_id")) for result in results) == 1
+    assert sum(bool(result.get("clean_channel_blocked")) for result in results) == 1
+    winner = next(result for result in results if result.get("run_id"))
+    assert len(winner["message_ids"]) == 2
+    assert len(repo.list_campaign_run_messages(winner["run_id"])) == 2
