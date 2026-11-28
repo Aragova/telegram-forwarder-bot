@@ -11357,7 +11357,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
     def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id: int, campaign_run_id: int) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s AND status='processing' AND campaign_run_id IS NULL", (int(campaign_run_id), int(scheduled_launch_id)))
+                cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s AND status='processing' AND (campaign_run_id IS NULL OR campaign_run_id=%s)", (int(campaign_run_id), int(scheduled_launch_id), int(campaign_run_id)))
                 ok=cur.rowcount>0
             conn.commit(); return ok
 
@@ -11911,9 +11911,10 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     UPDATE repost_campaign_launch_jobs
                     SET campaign_run_id=%s, updated_at=NOW()
                     WHERE id=%s AND status='processing' AND locked_by=%s AND locked_until > NOW()
+                      AND (campaign_run_id IS NULL OR campaign_run_id=%s)
                     RETURNING *
                     """,
-                    (int(campaign_run_id), int(job_id), worker_id),
+                    (int(campaign_run_id), int(job_id), worker_id, int(campaign_run_id)),
                 )
                 row = cur.fetchone()
             conn.commit()
@@ -12077,6 +12078,101 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
             return True
 
+    def reserve_basic_campaign_run(
+        self, *, rule_id: int, saved_post_id: int, run_type: str, show_seconds: int,
+        started_by: int | None, targets: list[dict[str, Any]], require_clean_channel: bool,
+        top_time_enabled_snapshot: bool, top_time_seconds_snapshot: int,
+        launch_owner: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Commit the complete basic run and its unsent reservations, or commit nothing.
+
+        All campaign claims take the same destination advisory locks. Pending rows
+        marked reserved are durable reservations, not evidence of a Telegram RPC.
+        """
+        if run_type not in {"manual", "scheduled"} or not targets:
+            raise ValueError("Invalid basic campaign reservation")
+        keys = [(str(t["target_id"]), t.get("target_thread_id")) for t in targets]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Duplicate campaign destination")
+        top_time = normalize_repost_campaign_top_time_settings(
+            enabled=top_time_enabled_snapshot, seconds=top_time_seconds_snapshot,
+        )
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                if launch_owner is not None:
+                    if run_type == "scheduled":
+                        cur.execute("""
+                            SELECT id FROM campaign_scheduled_launches
+                            WHERE id=%s AND rule_id=%s AND status='processing'
+                              AND locked_by=%s AND locked_at=%s AND campaign_run_id IS NULL
+                            FOR UPDATE
+                            """, (launch_owner["id"], rule_id, launch_owner["worker_id"], launch_owner["locked_at"]))
+                    else:
+                        cur.execute("""
+                            SELECT id FROM repost_campaign_launch_jobs
+                            WHERE id=%s AND rule_id=%s AND status='processing'
+                              AND locked_by=%s AND locked_until>NOW() AND attempts=%s
+                              AND campaign_run_id IS NULL
+                            FOR UPDATE
+                            """, (launch_owner["id"], rule_id, launch_owner["worker_id"], launch_owner["attempts"]))
+                    if cur.fetchone() is None:
+                        return {"owner_lost": True}
+                # Acquire every destination in a globally stable order before checking.
+                for target, thread in sorted(keys, key=lambda key: (key[0], str(key[1]))):
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                                (f"campaign-destination:{target}:{thread}",))
+                for t in targets:
+                    target, thread = str(t["target_id"]), t.get("target_thread_id")
+                    original = str(t.get("original_target_id") or target)
+                    cur.execute("""
+                        SELECT p.id AS message_id,p.rule_id,p.run_id,p.target_id,p.target_thread_id
+                        FROM campaign_run_messages p JOIN campaign_runs r ON r.id=p.run_id
+                        WHERE p.target_id IN (%s,%s)
+                          AND p.target_thread_id IS NOT DISTINCT FROM %s
+                          AND (
+                            (p.rule_id=%s AND p.saved_post_id=%s AND (
+                                (p.send_status='pending' AND p.render_mode='reserved')
+                                OR p.send_status='sending' OR p.publication_review_required
+                                OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
+                                    AND p.publication_manual_review IS NULL)
+                                OR (p.send_status='sent' AND p.sent_at>=NOW())))
+                            OR (%s AND r.scheduled_post_id IS NULL AND r.run_type IN ('manual','scheduled')
+                                AND ((p.send_status='pending' AND p.render_mode='reserved')
+                                OR p.send_status='sending' OR p.publication_review_required
+                                OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
+                                    AND p.publication_manual_review IS NULL)
+                                OR (p.send_status='sent' AND p.delete_status IN ('pending','processing','failed'))))
+                          )
+                        ORDER BY p.id LIMIT 1
+                        """, (target, original, thread, rule_id, saved_post_id, require_clean_channel))
+                    blocker = cur.fetchone()
+                    if blocker:
+                        return {"blocker": dict(blocker), "clean_channel_blocked": require_clean_channel}
+                cur.execute("""
+                    INSERT INTO campaign_runs(tenant_id,rule_id,saved_post_id,run_type,status,
+                        show_seconds,targets_total,started_by,top_time_enabled_snapshot,top_time_seconds_snapshot)
+                    VALUES (1,%s,%s,%s,'sending',%s,%s,%s,%s,%s) RETURNING id
+                    """, (rule_id,saved_post_id,run_type,show_seconds,len(targets),started_by,
+                          top_time["enabled"],top_time["seconds"]))
+                run_id = int(cur.fetchone()["id"])
+                message_ids = []
+                for t in targets:
+                    cur.execute("""
+                        INSERT INTO campaign_run_messages(run_id,rule_id,saved_post_id,target_kind,
+                            target_id,target_thread_id,target_title,show_seconds,send_status,render_mode,delete_status)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'pending','reserved','none') RETURNING id
+                        """, (run_id,rule_id,saved_post_id,t["target_kind"],str(t["target_id"]),
+                              t.get("target_thread_id"),t.get("target_title"),show_seconds))
+                    message_ids.append(int(cur.fetchone()["id"]))
+                if launch_owner is not None:
+                    if run_type == "scheduled":
+                        cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s",
+                                    (run_id,launch_owner["id"]))
+                    else:
+                        cur.execute("UPDATE repost_campaign_launch_jobs SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s",
+                                    (run_id,launch_owner["id"]))
+                return {"run_id": run_id, "message_ids": message_ids}
+
     def create_campaign_run_message(self, *, run_id: int, rule_id: int, saved_post_id: int, target_kind: str, target_id: str, target_thread_id: int | None = None, target_title: str | None = None, show_seconds: int = 0, delete_after_at: str | None = None) -> int | None:
         delete_status = "pending" if delete_after_at else "none"
         with self.connect() as conn:
@@ -12120,10 +12216,21 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         """Claim exactly once; serialize basic campaign placement checks per destination."""
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT rule_id,saved_post_id,target_id,target_thread_id FROM campaign_run_messages WHERE id=%s", (int(message_id),))
+                cur.execute("SELECT run_id,rule_id,saved_post_id,target_id,target_thread_id,render_mode FROM campaign_run_messages WHERE id=%s", (int(message_id),))
                 row = cur.fetchone()
                 if not row:
                     return False
+                if row["render_mode"] == "reserved":
+                    # Owner rows are locked before the destination, matching batch reservation.
+                    cur.execute("SELECT status,locked_until>NOW() AS live FROM repost_campaign_launch_jobs WHERE campaign_run_id=%s FOR UPDATE",
+                                (row["run_id"],))
+                    manual = cur.fetchone()
+                    cur.execute("SELECT status FROM campaign_scheduled_launches WHERE campaign_run_id=%s FOR UPDATE",
+                                (row["run_id"],))
+                    scheduled = cur.fetchone()
+                    if ((manual and (manual["status"] != "processing" or not manual["live"]))
+                            or (scheduled and scheduled["status"] != "processing")):
+                        return False
                 # Canonicalize aliases before the first write; subsequent delete and
                 # receipt reconciliation must not resolve a mutable username again.
                 original_target = row["target_id"]
@@ -12149,7 +12256,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                         SELECT 1 FROM campaign_run_messages p
                         WHERE p.id<>m.id AND p.rule_id=m.rule_id AND p.saved_post_id=m.saved_post_id
                           AND p.target_id IN (%s,%s) AND p.target_thread_id IS NOT DISTINCT FROM m.target_thread_id
-                          AND (p.send_status='sending' OR p.publication_review_required
+                          AND ((p.send_status='pending' AND p.render_mode='reserved') OR p.send_status='sending' OR p.publication_review_required
                             OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
                                 AND p.publication_manual_review IS NULL)
                             OR (p.send_status='sent' AND p.sent_at >=
@@ -12162,7 +12269,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                           AND r.scheduled_post_id IS NULL AND r.run_type IN ('manual','scheduled')
                           AND p.target_id IN (%s,%s)
                           AND p.target_thread_id IS NOT DISTINCT FROM m.target_thread_id
-                          AND (p.send_status='sending' OR p.publication_review_required
+                          AND ((p.send_status='pending' AND p.render_mode='reserved') OR p.send_status='sending' OR p.publication_review_required
                             OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
                                 AND p.publication_manual_review IS NULL)
                             OR (p.send_status='sent' AND p.delete_status IN ('pending','processing','failed')))
