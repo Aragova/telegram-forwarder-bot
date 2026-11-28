@@ -153,10 +153,14 @@ class RepostCampaignLaunchJobService:
                 run_type="manual",
                 on_campaign_run_created=_remember_campaign_run_id,
                 force_ignore_clean_channel=force_ignore_clean_channel,
-                launch_owner={"id": job_id, "worker_id": worker_id, "attempts": owned["attempts"]},
+                launch_owner={"id": job_id, "worker_id": worker_id, "attempts": owned["attempts"],
+                              "ttl_seconds": self.lock_ttl_seconds},
             )
             result_json = result.to_dict() if hasattr(result, "to_dict") else dict(result or {})
             result_extra = result_json.get("extra") or {}
+            if result_extra.get("owner_lost"):
+                self.logger.warning("REPOST_CAMPAIGN_LAUNCH_JOB_OWNER_LOST | job_id=%s | worker=%s", job_id, worker_id)
+                return None
             campaign_run_id = int(
                 result_extra.get("campaign_run_id")
                 or remembered_campaign_run_id
@@ -164,7 +168,7 @@ class RepostCampaignLaunchJobService:
                 or 0
             )
             result_ok = bool(result_json.get("ok"))
-            if result_ok and campaign_run_id:
+            if result_ok and campaign_run_id and result_extra.get("final_status") != "partial":
                 updated = await run_db(self.repo.mark_repost_campaign_launch_job_sent, job_id, campaign_run_id=campaign_run_id, result_json=result_json, worker_id=worker_id)
                 if not updated:
                     self.logger.warning("REPOST_CAMPAIGN_LAUNCH_JOB_OWNER_LOST | job_id=%s | worker=%s | action=no_state_change", job_id, worker_id)
