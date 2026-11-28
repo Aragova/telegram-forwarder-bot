@@ -39,12 +39,12 @@ class FakeRepo:
         self.events.append(("claim", worker_id, limit))
         return [dict(self.row)]
 
-    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id: int, *, error_text: str):
+    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id: int, *, error_text: str, owner=None):
         self.events.append(("failed", int(scheduled_launch_id), error_text))
         self.launches[int(scheduled_launch_id)].update(status="failed", error_text=error_text)
         return True
 
-    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id: int, *, error_text: str, campaign_run_id: int | None = None):
+    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id: int, *, error_text: str, campaign_run_id: int | None = None, owner=None):
         self.events.append(("needs_review", int(scheduled_launch_id), error_text, campaign_run_id))
         self.launches[int(scheduled_launch_id)].update(status="needs_review", error_text=error_text)
         if campaign_run_id is not None:
@@ -58,6 +58,7 @@ class FakeRepo:
         next_retry_at: str,
         reason: str | None = None,
         policy_snapshot: dict[str, Any] | None = None,
+        owner=None,
     ):
         self.events.append(("waiting_clean_channel", int(scheduled_launch_id), next_retry_at, reason, policy_snapshot))
         self.launches[int(scheduled_launch_id)].update(
@@ -68,7 +69,7 @@ class FakeRepo:
         )
         return True
 
-    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id: int, campaign_run_id: int):
+    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id: int, campaign_run_id: int, owner=None):
         self.events.append(("set_run_id", int(scheduled_launch_id), int(campaign_run_id)))
         self.launches[int(scheduled_launch_id)]["campaign_run_id"] = int(campaign_run_id)
         return True
@@ -76,7 +77,7 @@ class FakeRepo:
     def get_campaign_scheduled_launch(self, scheduled_launch_id: int):
         return self.launches.get(int(scheduled_launch_id), {})
 
-    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id: int, *, campaign_run_id: int):
+    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id: int, *, campaign_run_id: int, owner=None):
         self.events.append(("launched", int(scheduled_launch_id), int(campaign_run_id)))
         self.launches[int(scheduled_launch_id)].update(status="launched", campaign_run_id=int(campaign_run_id))
         return True
