@@ -162,12 +162,19 @@ class RepostCampaignScheduleService:
         *,
         rule_id: int,
         scheduled_at_utc: datetime,
+        expected_schedule: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         scheduled_at_text = format_campaign_schedule_datetime(scheduled_at_utc)
-        base_readiness = self.campaign_runtime.build_campaign_launch_readiness(
-            rule_id=rule_id,
-            include_active_placement_block=False,
-        )
+        preview = (expected_schedule or {}).get("preview_json") or {}
+        if isinstance(preview, dict) and "launch_snapshot" in preview:
+            base_readiness = self.campaign_runtime.build_campaign_snapshot_readiness(
+                rule_id=rule_id, expected_schedule=expected_schedule,
+            )
+        else:
+            base_readiness = self.campaign_runtime.build_campaign_launch_readiness(
+                rule_id=rule_id,
+                include_active_placement_block=False,
+            )
 
         if not base_readiness.get("can_launch"):
             self.logger.info(
@@ -415,8 +422,33 @@ class RepostCampaignScheduleService:
         if not saved_post:
             return RepostCampaignActionResult(ok=False, action="schedule_campaign_launch", rule_id=rule_id,
                                               error_text="Рекламный пост не найден")
-        preview["main_target_thread_id"] = getattr(rule, "target_thread_id", None)
+        preview["main_target_id"] = readiness.get("main_target_id") or getattr(rule, "target_id", None)
+        preview["main_target_thread_id"] = readiness.get("main_target_thread_id", getattr(rule, "target_thread_id", None))
         preview["content_sha256"] = campaign_content_fingerprint(saved_post)
+        content = saved_post.get("content_json") or saved_post.get("content") or {}
+        targets = [
+            {"target_kind": "main", "target_id": preview["main_target_id"],
+             "target_thread_id": preview["main_target_thread_id"],
+             "target_title": getattr(rule, "target_title", None)},
+            *[{"target_kind": "extra", "target_id": t.get("target_id"),
+               "target_thread_id": t.get("target_thread_id"), "target_title": t.get("title")}
+              for t in readiness.get("ready_extra_targets") or []],
+        ]
+        # Freeze peer IDs, not mutable usernames. Telegram selections normally
+        # already store numeric IDs; an unresolved alias cannot be authorized
+        # for future publication safely.
+        try:
+            for target in targets:
+                peer_id = int(target["target_id"])
+                if not peer_id:
+                    raise ValueError("zero peer")
+                target["target_id"] = str(peer_id)
+        except (TypeError, ValueError):
+            return RepostCampaignActionResult(
+                ok=False, action="schedule_campaign_launch", rule_id=rule_id,
+                error_text="Для расписания нужны точные ID получателей. Проверьте каналы и группы.",
+            )
+        preview["launch_snapshot"] = {"version": 1, "content": content, "targets": targets}
         scheduled_launch_id = self.repo.create_campaign_scheduled_launch(
             rule_id=rule_id,
             saved_post_id=int(readiness.get("saved_post_id")),
@@ -474,6 +506,7 @@ class RepostCampaignScheduleService:
             policy_state = await run_db(self.build_scheduled_launch_policy_state,
                 rule_id=rule_id,
                 scheduled_at_utc=scheduled_at_utc,
+                expected_schedule=row,
             )
             action = str(policy_state.get("action") or "")
             self.logger.info(
@@ -498,6 +531,12 @@ class RepostCampaignScheduleService:
                 )
                 continue
 
+            if action == "base_block" and (policy_state.get("base_readiness") or {}).get("snapshot_error"):
+                await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
+                    scheduled_launch_id,
+                    error_text=policy_state["base_readiness"]["snapshot_error"],
+                )
+                continue
             if action == "base_block" or policy_state.get("can_schedule") is not True:
                 await run_db(self.repo.mark_campaign_scheduled_launch_failed,
                     scheduled_launch_id,
@@ -602,6 +641,9 @@ class RepostCampaignScheduleService:
                     )
                 continue
 
+            if result and (result.extra or {}).get("owner_lost"):
+                self.logger.warning("CAMPAIGN_SCHEDULE_OWNER_LOST | scheduled_launch_id=%s", scheduled_launch_id)
+                continue
             run_id = int(((result.extra or {}) if result else {}).get("campaign_run_id") or captured_run_id or 0)
             if result and result.ok and run_id and (result.extra or {}).get("final_status") != "partial":
                 await run_db(self.repo.mark_campaign_scheduled_launch_launched, scheduled_launch_id, campaign_run_id=run_id)
