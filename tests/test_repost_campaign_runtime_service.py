@@ -2017,3 +2017,38 @@ def test_manual_delete_rejects_concurrent_send_after_unsent_snapshot():
     assert not result.ok
     assert repo._message["send_status"] == "sent"
     assert not deleter.delete_message_calls
+
+
+
+def test_due_campaign_snapshot_rejects_changed_post_before_creating_run():
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                           target_id="-1001", target_thread_id=None, target_title="Main",
+                           repost_campaign_show_seconds=300)
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text"}})
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None))
+    result = asyncio.run(runtime.launch_campaign_now(
+        rule_id=1, run_type="scheduled",
+        expected_schedule={"saved_post_id": 56, "show_seconds": 300,
+                           "preview_json": {"main_target_id": "-1001", "ready_extra_targets": []}},
+    ))
+    assert not result.ok
+    assert result.extra["scheduled_snapshot_changed"]
+    assert not repo.create_campaign_run_calls
+    assert not repo.create_campaign_run_message_calls
+
+
+def test_scheduled_snapshot_detects_changed_content_duration_and_topic():
+    from app.repost_campaign_runtime_service import _scheduled_snapshot_matches, campaign_content_fingerprint
+
+    post = {"content_json": {"kind": "text", "text": "original"}}
+    targets = [{"target_id": "-1001", "target_thread_id": 42}]
+    expected = {"saved_post_id": 1, "show_seconds": 60,
+                "preview_json": {"main_target_id": "-1001", "main_target_thread_id": 42,
+                                 "ready_extra_targets": [], "content_sha256": campaign_content_fingerprint(post)}}
+    def matches(**changes):
+        return _scheduled_snapshot_matches(expected, **{
+            "saved_post_id": 1, "show_seconds": 60, "saved_post": post, "targets": targets, **changes})
+    assert matches()
+    assert not matches(show_seconds=61)
+    assert not matches(saved_post={"content_json": {"kind": "text", "text": "edited"}})
+    assert not matches(targets=[{"target_id": "-1001", "target_thread_id": 43}])
