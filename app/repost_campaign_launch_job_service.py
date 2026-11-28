@@ -131,9 +131,8 @@ class RepostCampaignLaunchJobService:
             )
             return None
         self.logger.info("REPOST_CAMPAIGN_LAUNCH_JOB_STARTED | job_id=%s | rule_id=%s", job_id, rule_id)
-        before_run_id = await run_db(self._latest_campaign_run_id,rule_id)
+        remembered_campaign_run_id: int | None = None
         try:
-            remembered_campaign_run_id: int | None = None
 
             def _remember_campaign_run_id(campaign_run_id: int) -> None:
                 nonlocal remembered_campaign_run_id
@@ -161,7 +160,6 @@ class RepostCampaignLaunchJobService:
                 result_extra.get("campaign_run_id")
                 or remembered_campaign_run_id
                 or await run_db(self._get_job_campaign_run_id,job_id)
-                or await run_db(self._detect_new_campaign_run_id,rule_id,before_run_id)
                 or 0
             )
             result_ok = bool(result_json.get("ok"))
@@ -215,7 +213,8 @@ class RepostCampaignLaunchJobService:
             return updated
         except Exception as exc:
             latest_job = await run_db(self.repo.get_repost_campaign_launch_job, job_id) or job
-            detected_run_id = (latest_job or {}).get("campaign_run_id") or await run_db(self._detect_new_campaign_run_id,rule_id,before_run_id)
+            # A concurrent scheduled/VIP run is not evidence for this job.
+            detected_run_id = (latest_job or {}).get("campaign_run_id") or remembered_campaign_run_id
             error_text = str(exc) or "Неизвестная ошибка запуска кампании"
             if detected_run_id:
                 updated = await run_db(self.repo.mark_repost_campaign_launch_job_needs_review,
@@ -255,24 +254,6 @@ class RepostCampaignLaunchJobService:
         if int((summary or {}).get("requeued") or 0) > 0 or int((summary or {}).get("failed") or 0) > 0:
             self.logger.info("REPOST_CAMPAIGN_LAUNCH_JOB_RECOVERY_DONE | summary=%s", summary)
         return summary or {"requeued": 0, "needs_review": 0, "failed": 0}
-
-    def _latest_campaign_run_id(self, rule_id: int) -> int | None:
-        try:
-            runs = self.repo.list_campaign_runs_for_rule(int(rule_id), limit=1) or []
-        except Exception:
-            return None
-        if not runs:
-            return None
-        try:
-            return int(runs[0].get("id"))
-        except Exception:
-            return None
-
-    def _detect_new_campaign_run_id(self, rule_id: int, before_run_id: int | None) -> int | None:
-        latest = self._latest_campaign_run_id(rule_id)
-        if latest is not None and latest != before_run_id:
-            return latest
-        return None
 
     def _get_job_campaign_run_id(self, job_id: int) -> int | None:
         try:
