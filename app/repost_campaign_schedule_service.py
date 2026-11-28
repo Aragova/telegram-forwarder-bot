@@ -9,7 +9,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.repost_campaign_placement_service import RepostCampaignPlacementService
-from app.repost_campaign_runtime_service import RepostCampaignActionResult, campaign_content_fingerprint
+from app.repost_campaign_runtime_service import (
+    RepostCampaignActionResult, campaign_content_fingerprint, campaign_destination_blocker_text,
+)
 from app.repost_campaign_top_time import normalize_repost_campaign_top_time_settings
 
 CAMPAIGN_SCHEDULE_TIMEZONE_OFFSET_MINUTES = 180
@@ -84,7 +86,8 @@ def _campaign_schedule_clean_channel_attempt_count(row: dict | None) -> int:
 
 
 def _campaign_schedule_clean_channel_wait_reason(policy_state: dict | None) -> str:
-    return "Чистый канал занят активной рекламой"
+    blockers = ((policy_state or {}).get("base_readiness") or {}).get("destination_blockers") or []
+    return campaign_destination_blocker_text(blockers[0]) if blockers else "Чистый канал занят активной рекламой"
 
 
 def _is_scheduled_launch_blocked_by_clean_channel_result(result) -> bool:
@@ -272,7 +275,15 @@ class RepostCampaignScheduleService:
         blocking_text = None
         warning_text = None
 
-        if policy_action == "allow":
+        blockers = base_readiness.get("destination_blockers") or []
+        if enabled and blockers:
+            action = "schedule_with_clean_channel_wait"
+            can_launch_if_due_now = False
+            requires_confirmation = False
+            will_wait_if_busy = True
+            will_launch_over_active = False
+            warning_text = campaign_destination_blocker_text(blockers[0])
+        elif policy_action == "allow":
             action = "allow"
             can_launch_if_due_now = True
             requires_confirmation = False
