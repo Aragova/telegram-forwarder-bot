@@ -37,7 +37,7 @@ def test_source_guards_handlers_wired_worker_and_vip_not_wired():
     scheduled_post_service = Path("app/repost_campaign_scheduled_post_service.py").read_text(encoding="utf-8")
 
     for token in (
-        "build_scheduled_launch_policy_state",
+        "build_confirmable_schedule_policy",
         "scheduled_policy",
         "schedule_with_overlap_warning",
         "schedule_policy_ack",
@@ -45,7 +45,7 @@ def test_source_guards_handlers_wired_worker_and_vip_not_wired():
         assert token in schedule_source
     for token in (
         "RepostCampaignScheduleService",
-        "build_scheduled_launch_policy_state",
+        "build_confirmable_schedule_policy",
         "scheduled_policy",
         "schedule_policy_ack",
     ):
@@ -58,7 +58,7 @@ def test_source_guards_handlers_wired_worker_and_vip_not_wired():
     ):
         assert token in process_due_source
     for token in (
-        "build_scheduled_launch_policy_state",
+        "build_confirmable_schedule_policy",
         "schedule_with_clean_channel_wait",
         "schedule_with_overlap_warning",
         "force_ignore_clean_channel",
@@ -71,7 +71,7 @@ def test_quick_preset_preview_passes_scheduled_policy_source_guard():
     method = _method_source(source, "handle_rule_repost_campaign_schedule_quick")
 
     assert "_build_repost_campaign_schedule_policy_preview" in method
-    assert "build_scheduled_launch_policy_state" in source
+    assert "build_confirmable_schedule_policy" in source
     assert "scheduled_policy=policy_state" in source
     assert "schedule_campaign_launch(" not in method
 
@@ -81,7 +81,7 @@ def test_custom_date_input_preview_passes_scheduled_policy_source_guard():
     branch = source.split('state.get("state") != "repost_campaign_schedule_input"', 1)[1]
 
     assert "RepostCampaignScheduleService" in branch
-    assert "build_scheduled_launch_policy_state" in branch
+    assert "build_confirmable_schedule_policy" in branch
     assert "scheduled_policy=policy_state" in branch
     assert "schedule_policy_ack" in branch
 
@@ -93,7 +93,7 @@ def test_confirm_rechecks_policy_and_blocks_errors_source_guard():
     assert "ctx.is_admin_callback" in method
     assert "repost_campaign_admin_test_enabled" in method
     assert "Ошибка данных" in method
-    assert "build_scheduled_launch_policy_state" in method
+    assert "build_confirmable_schedule_policy" in method
     assert "REPOST_CAMPAIGN_SCHEDULE_CONFIRM_POLICY_FAILED" in method
     assert 'policy_state.get("ok") is False or not can_schedule' in method
     assert "scheduled_policy=policy_state" in method

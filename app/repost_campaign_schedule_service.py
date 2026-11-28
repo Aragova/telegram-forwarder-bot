@@ -3,6 +3,8 @@ from __future__ import annotations
 from app.runtime_utils import run_db
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 from uuid import uuid4
@@ -22,6 +24,17 @@ CAMPAIGN_SCHEDULE_LOOP_INTERVAL_SECONDS = 15
 CAMPAIGN_SCHEDULE_STUCK_SECONDS = 300
 CAMPAIGN_SCHEDULE_CLEAN_CHANNEL_RETRY_SECONDS = 300
 CAMPAIGN_SCHEDULE_CLEAN_CHANNEL_MAX_ATTEMPTS = 288
+CAMPAIGN_SCHEDULE_POLICY_MAX_ATTEMPTS = 5
+
+
+def schedule_confirmation_digest(*, rule_id, scheduled_at_utc, saved_post, readiness, top_time):
+    """Bind a confirmation to content, canonical recipients, duration and time."""
+    vector = [(str(int(readiness["main_target_id"])), readiness.get("main_target_thread_id"))]
+    vector.extend((str(int(t["target_id"])), t.get("target_thread_id"))
+                  for t in readiness.get("ready_extra_targets") or [])
+    payload = [rule_id, int(scheduled_at_utc.timestamp()), int(readiness["saved_post_id"]),
+               int(readiness["show_seconds"]), campaign_content_fingerprint(saved_post), vector, top_time]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
 
 
 def campaign_schedule_now_utc() -> datetime:
@@ -367,6 +380,28 @@ class RepostCampaignScheduleService:
             "placements": placements if ok else [],
         }
 
+    def build_confirmable_schedule_policy(self, *, rule_id: int, scheduled_at_utc: datetime) -> dict:
+        policy = self.build_scheduled_launch_policy_state(rule_id=rule_id, scheduled_at_utc=scheduled_at_utc)
+        if not policy.get("can_schedule"):
+            return policy
+        readiness = policy["base_readiness"]
+        post = self.repo.get_saved_post(int(readiness["saved_post_id"]))
+        rule = self.repo.get_rule(rule_id)
+        if post and rule:
+            top_time = normalize_repost_campaign_top_time_settings(
+                enabled=bool(getattr(rule,"repost_campaign_top_time_enabled",False)),
+                seconds=int(getattr(rule,"repost_campaign_top_time_seconds",0) or 0))
+            try:
+                policy["confirmation_digest"] = schedule_confirmation_digest(
+                    rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, saved_post=post,
+                    readiness=readiness, top_time=top_time)
+            except (KeyError, TypeError, ValueError):
+                pass
+        if not policy.get("confirmation_digest"):
+            policy.update(ok=False, can_schedule=False, action="policy_error",
+                          blocking_text="Не удалось подтвердить параметры рекламного поста и получателей")
+        return policy
+
     def schedule_campaign_launch(
         self,
         *,
@@ -374,6 +409,7 @@ class RepostCampaignScheduleService:
         scheduled_at_utc: datetime,
         created_by: int | None = None,
         scheduled_policy: dict[str, Any] | None = None,
+        expected_confirmation: str | None = None,
     ) -> RepostCampaignActionResult:
         policy_blocked = False
         if scheduled_policy is None:
@@ -462,6 +498,12 @@ class RepostCampaignScheduleService:
             for original, canonical in zip(preview["ready_extra_targets"], targets[1:], strict=True)
         ]
         preview["launch_snapshot"] = {"version": 1, "content": content, "targets": targets}
+        if expected_confirmation is not None and expected_confirmation != schedule_confirmation_digest(
+                rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, saved_post=saved_post,
+                readiness=preview, top_time=top_time_snapshot):
+            return RepostCampaignActionResult(ok=False, action="schedule_campaign_launch", rule_id=rule_id,
+                error_text="Параметры рекламы изменились. Проверьте новый предпросмотр.",
+                extra={"confirmation_changed": True})
         scheduled_launch_id = self.repo.create_campaign_scheduled_launch(
             rule_id=rule_id,
             saved_post_id=int(readiness.get("saved_post_id")),
@@ -505,6 +547,17 @@ class RepostCampaignScheduleService:
         ok = self.repo.cancel_campaign_scheduled_launch(scheduled_launch_id, cancelled_by=cancelled_by)
         return RepostCampaignActionResult(ok=ok, action="cancel_scheduled_launch", rule_id=int(row.get("rule_id") or 0))
 
+    async def _retry_policy_check(self, row, owner):
+        # Use the existing durable pre-launch retry slot without creating a run.
+        reason = "Временная ошибка проверки кампании"
+        if _campaign_schedule_clean_channel_attempt_count(row) >= CAMPAIGN_SCHEDULE_POLICY_MAX_ATTEMPTS:
+            await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
+                int(row["id"]), owner=owner, error_text=reason+"; исчерпаны повторные попытки")
+            return
+        await run_db(self.repo.mark_campaign_scheduled_launch_waiting_clean_channel,
+            int(row["id"]), owner=owner, next_retry_at=_campaign_schedule_clean_channel_next_retry_at().isoformat(),
+            reason=reason, policy_snapshot={"source": "policy_retry"})
+
     async def process_due_scheduled_launches(self, *, worker_id: str, limit: int = 5, stop_event: asyncio.Event | None = None) -> dict:
         reset_result = await run_db(self.repo.reset_stuck_campaign_scheduled_launches, stuck_seconds=CAMPAIGN_SCHEDULE_STUCK_SECONDS)
         if isinstance(reset_result, dict) and reset_result.get("needs_review"):
@@ -536,9 +589,7 @@ class RepostCampaignScheduleService:
                     rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, expected_schedule=row)
             except Exception:
                 self.logger.exception("CAMPAIGN_SCHEDULE_POLICY_FAILED | id=%s", scheduled_launch_id)
-                await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                    scheduled_launch_id, owner=owner,
-                    error_text="Не удалось проверить параметры запланированной кампании")
+                await self._retry_policy_check(row, owner)
                 continue
             action = str(policy_state.get("action") or "")
             self.logger.info(
@@ -551,11 +602,7 @@ class RepostCampaignScheduleService:
             )
 
             if policy_state.get("ok") is False or action == "policy_error":
-                await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                    scheduled_launch_id, owner=owner,
-                    error_text="Не удалось проверить Чистый канал перед запуском",
-                    campaign_run_id=None,
-                )
+                await self._retry_policy_check(row, owner)
                 self.logger.warning(
                     "REPOST_CAMPAIGN_SCHEDULE_NEEDS_REVIEW | scheduled_launch_id=%s | rule_id=%s | reason=clean_channel_policy_error",
                     scheduled_launch_id,

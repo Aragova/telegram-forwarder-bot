@@ -260,16 +260,16 @@ def test_base_block_fails():
     assert not [event for event in repo.events if event[0] == "waiting_clean_channel"]
 
 
-def test_policy_error_needs_review_with_safe_error_text():
+def test_policy_error_retries_with_safe_error_text():
     repo = FakeRepo(clean_channel_enabled=True, placements=[_placement()], fail_placements=True)
     runtime = FakeRuntime()
 
     asyncio.run(_service(repo, runtime).process_due_scheduled_launches(worker_id="worker"))
 
-    needs_review = [event for event in repo.events if event[0] == "needs_review"]
+    needs_review = [event for event in repo.events if event[0] == "waiting_clean_channel"]
     assert len(needs_review) == 1
-    assert needs_review[0][2] == "Не удалось проверить Чистый канал перед запуском"
-    assert "db is unavailable" not in needs_review[0][2]
+    assert needs_review[0][3] == "Временная ошибка проверки кампании"
+    assert "db is unavailable" not in needs_review[0][3]
     assert runtime.launch_calls == []
 
 
@@ -416,7 +416,7 @@ def test_policy_exception_does_not_claim_next_schedule_early():
     def claim(**kw):
         assert kw["limit"] == 1
         if len(rows) == 1:
-            assert repo.launches[1]["status"] == "needs_review"
+            assert repo.launches[1]["status"] == "waiting_clean_channel"
         return [rows.pop(0)] if rows else []
     repo.claim_due_campaign_scheduled_launches = claim
     service = _service(repo, runtime)
@@ -428,5 +428,5 @@ def test_policy_exception_does_not_claim_next_schedule_early():
     service.build_scheduled_launch_policy_state = policy
     result = asyncio.run(service.process_due_scheduled_launches(worker_id="worker"))
     assert result["claimed"] == 2
-    assert repo.launches[1]["status"] == "needs_review"
+    assert repo.launches[1]["status"] == "waiting_clean_channel"
     assert repo.launches[2]["status"] == "launched"

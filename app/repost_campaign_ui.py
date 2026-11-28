@@ -692,7 +692,9 @@ def _schedule_policy_rows(
     epoch = _schedule_policy_epoch(policy_state)
     rows: list[list[InlineKeyboardButton]] = []
     if epoch > 0:
-        rows.append([InlineKeyboardButton(text=confirm_text, callback_data=f"rule_repost_campaign_schedule_confirm:{rule_id}:{epoch}")])
+        digest = policy_state.get("confirmation_digest")
+        data = f"cs_ok:{rule_id}:{epoch}:{digest}" if digest else f"rule_repost_campaign_schedule_confirm:{rule_id}:{epoch}"
+        rows.append([InlineKeyboardButton(text=confirm_text, callback_data=data)])
     rows.extend([
         [InlineKeyboardButton(text="🧹 Активные размещения", callback_data=f"rule_repost_campaign_active_placements:{rule_id}:0")],
         [InlineKeyboardButton(text="⚙️ Настройки Чистого канала", callback_data=f"rule_repost_campaign_clean_channel:{rule_id}")],
@@ -2461,7 +2463,10 @@ def build_repost_campaign_schedule_preview_view(
         "Если всё верно — запланируйте запуск."
     )
     can=bool(readiness.get('can_launch'))
-    rows=[[InlineKeyboardButton(text='✅ Запланировать запуск', callback_data=f"rule_repost_campaign_schedule_confirm:{rule_id}:{int(scheduled_at_utc.timestamp())}")]] if can else []
+    epoch = int(scheduled_at_utc.timestamp())
+    digest = (scheduled_policy or {}).get("confirmation_digest")
+    data = f"cs_ok:{rule_id}:{epoch}:{digest}" if digest else f"rule_repost_campaign_schedule_confirm:{rule_id}:{epoch}"
+    rows=[[InlineKeyboardButton(text='✅ Запланировать запуск', callback_data=data)]] if can else []
     rows.append([InlineKeyboardButton(text='⬅️ Назад', callback_data=f'rule_repost_campaign_schedule_menu:{rule_id}')])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 

@@ -436,7 +436,7 @@ async def handle_repost_campaign_stateful_private_input(ctx: RepostCampaignHandl
             logger_=ctx.logger,
         )
         policy_state = await ctx.run_db(
-            lambda: service.build_scheduled_launch_policy_state(
+            lambda: service.build_confirmable_schedule_policy(
                 rule_id=rule_id,
                 scheduled_at_utc=parsed,
             )

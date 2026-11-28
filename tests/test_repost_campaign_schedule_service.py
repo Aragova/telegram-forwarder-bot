@@ -418,3 +418,15 @@ def test_schedule_records_content_fingerprint_and_topic():
     preview = repo.rows[0]["preview"]
     assert preview["main_target_thread_id"] == 42
     assert preview["content_sha256"] == campaign_content_fingerprint(repo.get_saved_post(10))
+
+
+def test_confirmation_digest_changes_when_post_or_recipient_changes():
+    from app.repost_campaign_schedule_service import schedule_confirmation_digest
+    when = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    post = {"content_json": {"kind":"text","text":"original"}}
+    readiness = {"saved_post_id": 1, "show_seconds": 60, "main_target_id":"-1001","main_target_thread_id":None,"ready_extra_targets":[]}
+    kwargs = dict(rule_id=1, scheduled_at_utc=when, saved_post=post, readiness=readiness,
+                  top_time={"enabled":False,"seconds":0})
+    digest = schedule_confirmation_digest(**kwargs)
+    assert digest != schedule_confirmation_digest(**{**kwargs,"saved_post":{"content_json":{"kind":"text","text":"changed"}}})
+    assert digest != schedule_confirmation_digest(**{**kwargs,"readiness":{**readiness,"main_target_thread_id":42}})
