@@ -619,7 +619,7 @@ class RepostCampaignScheduleService:
                     ignore_active_placement_block=(action == "schedule_with_overlap_warning"),
                     top_time_snapshot=top_time_snapshot,
                     expected_schedule=row,
-                    launch_owner={"id": scheduled_launch_id, "worker_id": worker_id, "locked_at": row.get("locked_at")},
+                    launch_owner={"id": scheduled_launch_id, "worker_id": worker_id, "locked_at": row.get("locked_at"), "ttl_seconds": 300},
                 )
             except Exception as exc:
                 current = await run_db(self.repo.get_campaign_scheduled_launch, scheduled_launch_id) or {}
