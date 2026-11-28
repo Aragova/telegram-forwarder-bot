@@ -189,6 +189,7 @@ class FakeRuntime:
         run_type="manual",
         on_campaign_run_created=None,
         force_ignore_clean_channel=False,
+        launch_owner=None,
     ):
         self.launch_calls += 1
         self.last_launch_kwargs = {
