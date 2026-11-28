@@ -15,7 +15,7 @@ from app.repost_campaign_schedule_service import (
 class FR:
     def __init__(self):
         self.rows=[]
-        self.rule=type("Rule", (), {"repost_campaign_top_time_enabled": True, "repost_campaign_top_time_seconds": 7200})()
+        self.rule=type("Rule", (), {"repost_campaign_top_time_enabled": True, "repost_campaign_top_time_seconds": 7200, "target_id": "-1001", "target_thread_id": None})()
         self.claim=[]
         self.launches={}
         self.events=[]
@@ -159,6 +159,10 @@ def test_schedule_campaign_launch_saves_row_not_launch_now():
     repo=FR(); rt=RT(); svc=RepostCampaignScheduleService(repo=repo,campaign_runtime=rt)
     res=svc.schedule_campaign_launch(rule_id=1, scheduled_at_utc=datetime(2026,5,9,15,0,tzinfo=timezone.utc), created_by=7)
     assert res.ok and repo.rows
+    snapshot = repo.rows[0]["preview"]["launch_snapshot"]
+    assert snapshot["version"] == 1
+    assert snapshot["content"]["text"] == "Advertisement"
+    assert snapshot["targets"][0]["target_id"] == "-1001"
 
 
 def test_schedule_campaign_launch_old_behavior_rejects_not_ready_without_policy():
