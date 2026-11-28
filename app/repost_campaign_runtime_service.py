@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -986,6 +987,28 @@ class RepostCampaignRuntimeService:
             "warnings": [campaign_destination_blocker_text(b) for b in blockers],
         }
 
+    async def _renew_campaign_owner(self, *, run_id: int, run_type: str, launch_owner: dict[str, Any]) -> bool:
+        try:
+            return bool(await run_db(self.repo.renew_basic_campaign_run_owner,
+                                     run_id=run_id, run_type=run_type, launch_owner=launch_owner))
+        except Exception:
+            self.logger.exception("CAMPAIGN_OWNER_RENEW_FAILED | run_id=%s", run_id)
+            return False
+
+    async def _campaign_owner_heartbeat(self, *, run_id: int, run_type: str,
+                                        launch_owner: dict[str, Any], stop: asyncio.Event,
+                                        lost: asyncio.Event) -> None:
+        interval = max(1, min(30, int(launch_owner.get("ttl_seconds", 300)) // 3))
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                pass
+            if not await self._renew_campaign_owner(run_id=run_id, run_type=run_type, launch_owner=launch_owner):
+                lost.set()
+                return
+
     async def launch_campaign_now(
         self,
         *,
@@ -1266,112 +1289,135 @@ class RepostCampaignRuntimeService:
         first_error_text = None
         any_premium_required = False
         top_time_pauses_created: list[dict[str, Any]] = []
-        for target, run_message_id in zip(targets, message_ids, strict=True):
-            self.logger.info(
-                "REPOST_CAMPAIGN_LAUNCH_TARGET_SENDING | run_id=%s | target_kind=%s | target_id=%s",
-                run_id, target["target_kind"], target["target_id"]
-            )
-            # Clean-channel policy was checked under all destination locks.
-            # A second check here could reject part of an already reserved run.
-            render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content)
-            any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
-            album_ids = list(getattr(render_result, "message_ids", None) or [])
-            is_album_without_ids = bool(render_result.ok and render_result.kind == "album" and not album_ids)
-            if render_result.ok and not is_album_without_ids:
-                success_count += 1
-                has_confirmed_sent_ids = bool(render_result.message_id or album_ids)
-                if has_confirmed_sent_ids:
-                    pause_info = await run_db(self._create_top_time_pause_after_successful_send,
-                        run_id=int(run_id),
-                        rule_id=int(rule_id),
-                        run_message_id=int(run_message_id),
-                        target=target,
-                        top_time_snapshot=top_time_snapshot,
-                    )
-                    if pause_info is not None:
-                        top_time_pauses_created.append(pause_info)
-                if render_result.method:
-                    methods.add(render_result.method)
+        stop_heartbeat = asyncio.Event()
+        lost = asyncio.Event()
+        owner_lost_result = RepostCampaignActionResult(
+            ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+            error_text="Владение запуском потеряно; дальнейшая отправка остановлена",
+            extra={"owner_lost": True, "campaign_run_id": run_id},
+        )
+        heartbeat = (asyncio.create_task(self._campaign_owner_heartbeat(
+            run_id=run_id, run_type=run_type, launch_owner=launch_owner,
+            stop=stop_heartbeat, lost=lost,
+        )) if launch_owner is not None else None)
+        try:
+            for target, run_message_id in zip(targets, message_ids, strict=True):
+                if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
+                        run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                    return owner_lost_result
                 self.logger.info(
-                    "REPOST_CAMPAIGN_LAUNCH_TARGET_SENT | run_id=%s | target_id=%s | message_id=%s | message_ids=%s | method=%s",
-                    run_id, target["target_id"], render_result.message_id, album_ids, render_result.method
+                    "REPOST_CAMPAIGN_LAUNCH_TARGET_SENDING | run_id=%s | target_kind=%s | target_id=%s",
+                    run_id, target["target_kind"], target["target_id"]
                 )
-            else:
-                err_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
-                delete_status, delete_error_text = _build_failed_campaign_message_delete_fields(getattr(render_result, "method", None))
-                if render_result.method != "blocked":
-                    await run_db(self.repo.mark_campaign_run_message_failed, run_message_id, error_text=err_text, render_mode=getattr(render_result, "method", None), delete_status=delete_status, delete_error_text=delete_error_text, accepted_unverified=bool(getattr(render_result,"accepted",False)) or str(render_result.method or "").endswith("_unverified"),raw_message_ids=getattr(render_result,"raw_message_ids",None))
-                failed_count += 1
-                if first_error_text is None:
-                    first_error_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
-                if getattr(render_result, "method", None):
-                    methods.add(getattr(render_result, "method"))
-                self.logger.warning(
-                    "REPOST_CAMPAIGN_LAUNCH_TARGET_FAILED | run_id=%s | target_id=%s | error=%s | method=%s",
-                    run_id, target["target_id"], getattr(render_result, "error_text", None), getattr(render_result, "method", None)
-                )
+                # Clean-channel policy was checked under all destination locks.
+                # A second check here could reject part of an already reserved run.
+                render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content)
+                any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
+                album_ids = list(getattr(render_result, "message_ids", None) or [])
+                is_album_without_ids = bool(render_result.ok and render_result.kind == "album" and not album_ids)
+                if render_result.ok and not is_album_without_ids:
+                    success_count += 1
+                    has_confirmed_sent_ids = bool(render_result.message_id or album_ids)
+                    if has_confirmed_sent_ids:
+                        pause_info = await run_db(self._create_top_time_pause_after_successful_send,
+                            run_id=int(run_id),
+                            rule_id=int(rule_id),
+                            run_message_id=int(run_message_id),
+                            target=target,
+                            top_time_snapshot=top_time_snapshot,
+                        )
+                        if pause_info is not None:
+                            top_time_pauses_created.append(pause_info)
+                    if render_result.method:
+                        methods.add(render_result.method)
+                    self.logger.info(
+                        "REPOST_CAMPAIGN_LAUNCH_TARGET_SENT | run_id=%s | target_id=%s | message_id=%s | message_ids=%s | method=%s",
+                        run_id, target["target_id"], render_result.message_id, album_ids, render_result.method
+                    )
+                else:
+                    err_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
+                    delete_status, delete_error_text = _build_failed_campaign_message_delete_fields(getattr(render_result, "method", None))
+                    if render_result.method != "blocked":
+                        await run_db(self.repo.mark_campaign_run_message_failed, run_message_id, error_text=err_text, render_mode=getattr(render_result, "method", None), delete_status=delete_status, delete_error_text=delete_error_text, accepted_unverified=bool(getattr(render_result,"accepted",False)) or str(render_result.method or "").endswith("_unverified"),raw_message_ids=getattr(render_result,"raw_message_ids",None))
+                    failed_count += 1
+                    if first_error_text is None:
+                        first_error_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
+                    if getattr(render_result, "method", None):
+                        methods.add(getattr(render_result, "method"))
+                    self.logger.warning(
+                        "REPOST_CAMPAIGN_LAUNCH_TARGET_FAILED | run_id=%s | target_id=%s | error=%s | method=%s",
+                        run_id, target["target_id"], getattr(render_result, "error_text", None), getattr(render_result, "method", None)
+                    )
 
-        total = len(targets)
-        final_status = "failed"
-        if success_count == total:
-            final_status = "sent"
-        elif success_count > 0:
-            final_status = "partial"
-        render_mode = None
-        if len(methods) == 1:
-            render_mode = next(iter(methods))
-        elif len(methods) > 1:
-            render_mode = "mixed"
-        report = {
-            "targets_total": total,
-            "targets_success": success_count,
-            "targets_failed": failed_count,
-            "methods": sorted(list(methods)),
-            "main_target_id": str(getattr(rule, "target_id", "")),
-            "extra_targets": len(targets) - 1,
-            "top_time_pauses_created": len(top_time_pauses_created),
-        }
-        await run_db(self.repo.update_campaign_run_status,
-            run_id,
-            status=final_status,
-            render_mode=render_mode,
-            targets_success=success_count,
-            targets_failed=failed_count,
-            error_text=first_error_text,
-            report=report,
-            finish=True,
-        )
-        self.logger.info(
-            "REPOST_CAMPAIGN_LAUNCH_FINISHED | run_id=%s | status=%s | success=%s | failed=%s",
-            run_id, final_status, success_count, failed_count
-        )
-        return RepostCampaignActionResult(
-            ok=success_count > 0,
-            action="launch_campaign",
-            rule_id=rule_id,
-            saved_post_id=saved_post_id,
-            method=render_mode,
-            premium_required=any_premium_required,
-            error_text=first_error_text if success_count == 0 else None,
-            extra={
-                "campaign_run_id": run_id,
+            if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
+                    run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                return owner_lost_result
+            total = len(targets)
+            final_status = "failed"
+            if success_count == total:
+                final_status = "sent"
+            elif success_count > 0:
+                final_status = "partial"
+            render_mode = None
+            if len(methods) == 1:
+                render_mode = next(iter(methods))
+            elif len(methods) > 1:
+                render_mode = "mixed"
+            report = {
                 "targets_total": total,
                 "targets_success": success_count,
                 "targets_failed": failed_count,
-                "final_status": final_status,
-                "show_seconds": show_seconds,
+                "methods": sorted(list(methods)),
+                "main_target_id": targets[0]["target_id"],
                 "extra_targets": len(targets) - 1,
-                "launch_readiness": readiness,
-                "top_time_snapshot": top_time_snapshot,
-                "top_time_pauses_created": top_time_pauses_created,
-                "will_send_total": readiness.get("will_send_total"),
-                "will_skip_total": readiness.get("will_skip_total"),
-                "extra_ready": readiness.get("extra_ready"),
-                "extra_paused": readiness.get("extra_paused"),
-                "extra_problem": readiness.get("extra_problem"),
-                **({"manual_launch_policy": manual_launch_policy} if manual_launch_policy is not None else {}),
-            },
-        )
+                "top_time_pauses_created": len(top_time_pauses_created),
+            }
+            await run_db(self.repo.update_campaign_run_status,
+                run_id,
+                status=final_status,
+                render_mode=render_mode,
+                targets_success=success_count,
+                targets_failed=failed_count,
+                error_text=first_error_text,
+                report=report,
+                finish=True,
+            )
+            self.logger.info(
+                "REPOST_CAMPAIGN_LAUNCH_FINISHED | run_id=%s | status=%s | success=%s | failed=%s",
+                run_id, final_status, success_count, failed_count
+            )
+            return RepostCampaignActionResult(
+                ok=success_count > 0,
+                action="launch_campaign",
+                rule_id=rule_id,
+                saved_post_id=saved_post_id,
+                method=render_mode,
+                premium_required=any_premium_required,
+                error_text=first_error_text if success_count == 0 else None,
+                extra={
+                    "campaign_run_id": run_id,
+                    "targets_total": total,
+                    "targets_success": success_count,
+                    "targets_failed": failed_count,
+                    "final_status": final_status,
+                    "show_seconds": show_seconds,
+                    "extra_targets": len(targets) - 1,
+                    "launch_readiness": readiness,
+                    "top_time_snapshot": top_time_snapshot,
+                    "top_time_pauses_created": top_time_pauses_created,
+                    "will_send_total": readiness.get("will_send_total"),
+                    "will_skip_total": readiness.get("will_skip_total"),
+                    "extra_ready": readiness.get("extra_ready"),
+                    "extra_paused": readiness.get("extra_paused"),
+                    "extra_problem": readiness.get("extra_problem"),
+                    **({"manual_launch_policy": manual_launch_policy} if manual_launch_policy is not None else {}),
+                },
+            )
+        finally:
+            stop_heartbeat.set()
+            if heartbeat is not None:
+                await heartbeat
+
 
     def build_manual_launch_policy_state(
         self,
