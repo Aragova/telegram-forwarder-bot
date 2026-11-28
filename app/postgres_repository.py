@@ -11469,6 +11469,14 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 requeued=int(cur.rowcount)
                 cur.execute("UPDATE campaign_scheduled_launches SET status='needs_review', error_text=COALESCE(error_text, 'Запуск завис после создания campaign_run'), locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE status='processing' AND campaign_run_id IS NOT NULL AND locked_at < NOW() - (%s * INTERVAL '1 second')", (int(stuck_seconds),))
                 needs_review=int(cur.rowcount)
+                cur.execute("""
+                    UPDATE campaign_run_messages m
+                    SET send_status='failed',render_mode='reservation_cancelled',delete_status='none',
+                        send_error_text='Запуск прерван до отправки',updated_at=NOW()
+                    WHERE m.send_status='pending' AND m.render_mode='reserved'
+                      AND EXISTS (SELECT 1 FROM campaign_scheduled_launches s
+                                  WHERE s.campaign_run_id=m.run_id AND s.status='needs_review')
+                    """)
             conn.commit()
         if requeued: logger.info("CAMPAIGN_SCHEDULE_STUCK_RESET count=%s", requeued)
         if needs_review: logger.warning("CAMPAIGN_SCHEDULE_NEEDS_REVIEW | reason=stale_processing_with_campaign_run | count=%s", needs_review)
@@ -12016,6 +12024,14 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     """
                 )
                 needs_review = int(cur.rowcount or 0)
+                cur.execute("""
+                    UPDATE campaign_run_messages m
+                    SET send_status='failed',render_mode='reservation_cancelled',delete_status='none',
+                        send_error_text='Запуск прерван до отправки',updated_at=NOW()
+                    WHERE m.send_status='pending' AND m.render_mode='reserved'
+                      AND EXISTS (SELECT 1 FROM repost_campaign_launch_jobs j
+                                  WHERE j.campaign_run_id=m.run_id AND j.status='needs_review')
+                    """)
                 cur.execute(
                     """
                     UPDATE repost_campaign_launch_jobs
@@ -12244,7 +12260,11 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 lock_key = f"campaign:{row['rule_id']}:{row['saved_post_id']}:{target}:{row['target_thread_id']}"
                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (lock_key,))
                 cur.execute("""
-                    UPDATE campaign_run_messages m SET send_status='sending',render_mode=%s,target_id=%s,updated_at=NOW()
+                    UPDATE campaign_run_messages m SET send_status='sending',render_mode=%s,target_id=%s,
+                        delete_after_at=CASE WHEN m.render_mode='reserved' AND m.show_seconds>0
+                            THEN NOW()+make_interval(secs=>m.show_seconds::double precision) ELSE m.delete_after_at END,
+                        delete_status=CASE WHEN m.render_mode='reserved' AND m.show_seconds>0 THEN 'pending' ELSE m.delete_status END,
+                        updated_at=NOW()
                     WHERE m.id=%s AND m.send_status='pending' AND m.target_id=%s
                       AND NOT EXISTS (
                         SELECT 1 FROM campaign_run_messages same_run
