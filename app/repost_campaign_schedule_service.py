@@ -94,6 +94,8 @@ def _is_scheduled_launch_blocked_by_clean_channel_result(result) -> bool:
     extra = result.extra if isinstance(getattr(result, "extra", None), dict) else {}
     launch_readiness = extra.get("launch_readiness") if isinstance(extra.get("launch_readiness"), dict) else {}
 
+    if extra.get("clean_channel_blocked") is True:
+        return True
     if extra.get("active_placement") is True:
         return True
     if launch_readiness.get("active_placement") is True:
@@ -566,6 +568,7 @@ class RepostCampaignScheduleService:
                     ignore_active_placement_block=(action == "schedule_with_overlap_warning"),
                     top_time_snapshot=top_time_snapshot,
                     expected_schedule=row,
+                    launch_owner={"id": scheduled_launch_id, "worker_id": worker_id, "locked_at": row.get("locked_at")},
                 )
             except Exception as exc:
                 current = await run_db(self.repo.get_campaign_scheduled_launch, scheduled_launch_id) or {}
@@ -589,12 +592,16 @@ class RepostCampaignScheduleService:
                 continue
 
             run_id = int(((result.extra or {}) if result else {}).get("campaign_run_id") or captured_run_id or 0)
-            if result and result.ok and run_id:
+            if result and result.ok and run_id and (result.extra or {}).get("final_status") != "partial":
                 await run_db(self.repo.mark_campaign_scheduled_launch_launched, scheduled_launch_id, campaign_run_id=run_id)
             elif result and (result.extra or {}).get("scheduled_snapshot_changed") and not run_id:
                 await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
                     scheduled_launch_id, error_text=result.error_text or "Параметры кампании изменились")
             elif result and _is_scheduled_launch_blocked_by_clean_channel_result(result) and not run_id:
+                if _campaign_schedule_clean_channel_attempt_count(row) >= CAMPAIGN_SCHEDULE_CLEAN_CHANNEL_MAX_ATTEMPTS:
+                    await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
+                        scheduled_launch_id, error_text=result.error_text or "Запуск слишком долго ждёт чистый канал")
+                    continue
                 next_retry_at = _campaign_schedule_clean_channel_next_retry_at()
                 await run_db(self.repo.mark_campaign_scheduled_launch_waiting_clean_channel,
                     scheduled_launch_id,
