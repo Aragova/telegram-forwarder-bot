@@ -11250,7 +11250,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 cur.execute("UPDATE routing SET repost_campaign_saved_post_id=%s WHERE id=%s", (saved_post_id, int(rule_id)))
                 return cur.rowcount > 0
 
-    def create_campaign_run(self, *, rule_id: int, saved_post_id: int, run_type: str, status: str, show_seconds: int, started_by: int | None, render_mode: str | None = None, targets_total: int = 0, scheduled_post_id: int | None = None, top_time_enabled_snapshot: bool = False, top_time_seconds_snapshot: int = 0) -> int | None:
+    def create_campaign_run(self, *, rule_id: int, saved_post_id: int, run_type: str, status: str, show_seconds: int, started_by: int | None, render_mode: str | None = None, targets_total: int = 0, scheduled_post_id: int | None = None, top_time_enabled_snapshot: bool = False, top_time_seconds_snapshot: int = 0, preview_only: bool = False) -> int | None:
         top_time = normalize_repost_campaign_top_time_settings(
             enabled=bool(top_time_enabled_snapshot),
             seconds=int(top_time_seconds_snapshot or 0),
@@ -11259,11 +11259,11 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO campaign_runs(tenant_id, rule_id, saved_post_id, run_type, status, render_mode, show_seconds, targets_total, started_by, scheduled_post_id, top_time_enabled_snapshot, top_time_seconds_snapshot)
-                    VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO campaign_runs(tenant_id, rule_id, saved_post_id, run_type, status, render_mode, show_seconds, targets_total, started_by, scheduled_post_id, top_time_enabled_snapshot, top_time_seconds_snapshot, report_json)
+                    VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                     RETURNING id
                     """,
-                    (int(rule_id), int(saved_post_id), str(run_type), str(status), render_mode, int(show_seconds), int(targets_total), started_by, scheduled_post_id, bool(top_time["enabled"]), int(top_time["seconds"])),
+                    (int(rule_id), int(saved_post_id), str(run_type), str(status), render_mode, int(show_seconds), int(targets_total), started_by, scheduled_post_id, bool(top_time["enabled"]), int(top_time["seconds"]), _json_dumps({"preview_only": True}) if preview_only else None),
                 )
                 row = cur.fetchone()
             conn.commit()
@@ -11485,7 +11485,9 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             WITH outcomes AS (
                 SELECT m.run_id,COUNT(*) AS total,
                     COUNT(*) FILTER (WHERE m.send_status='sent') AS sent,
-                    COUNT(*) FILTER (WHERE m.send_status='failed' AND m.render_mode='reservation_cancelled'
+                    COUNT(*) FILTER (WHERE m.send_status='failed'
+                        AND COALESCE(m.render_mode,'') NOT LIKE '%_unverified'
+                        AND NOT COALESCE(m.publication_review_required,FALSE)
                         AND m.sent_message_id IS NULL AND m.publication_receipt IS NULL) AS cancelled,
                     BOOL_OR(COALESCE(m.publication_review_required,FALSE)) AS unresolved
                 FROM campaign_run_messages m JOIN campaign_runs r ON r.id=m.run_id
@@ -12126,7 +12128,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             set_parts.append("error_text=%s")
             params.append(error_text)
         if report is not None:
-            set_parts.append("report_json=%s::jsonb")
+            set_parts.append("report_json=COALESCE(report_json,'{}'::jsonb) || %s::jsonb")
             params.append(_json_dumps(report))
         if finish:
             set_parts.append("finished_at=NOW()")
@@ -12262,11 +12264,19 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     message_ids.append(int(cur.fetchone()["id"]))
                 if launch_owner is not None:
                     if run_type == "scheduled":
-                        cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s",
-                                    (run_id,launch_owner["id"]))
+                        cur.execute("""UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=clock_timestamp()
+                            WHERE id=%s AND status='processing' AND locked_by=%s AND campaign_run_id IS NULL
+                              AND locked_at=%s AND locked_at>clock_timestamp()-(%s * INTERVAL '1 second')""",
+                            (run_id,launch_owner["id"],launch_owner["worker_id"],launch_owner["locked_at"],
+                             int(launch_owner.get("ttl_seconds",300))))
                     else:
-                        cur.execute("UPDATE repost_campaign_launch_jobs SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s",
-                                    (run_id,launch_owner["id"]))
+                        cur.execute("""UPDATE repost_campaign_launch_jobs SET campaign_run_id=%s, updated_at=clock_timestamp()
+                            WHERE id=%s AND status='processing' AND locked_by=%s AND campaign_run_id IS NULL
+                              AND attempts=%s AND locked_until>clock_timestamp()""",
+                            (run_id,launch_owner["id"],launch_owner["worker_id"],launch_owner["attempts"]))
+                    if cur.rowcount != 1:
+                        conn.rollback()
+                        return {"owner_lost": True}
             # The client context also commits on success; keep the explicit
             # transaction boundary used by other repository write methods.
             conn.commit()

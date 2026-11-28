@@ -2049,7 +2049,7 @@ def test_due_campaign_snapshot_rejects_changed_post_before_creating_run():
     result = asyncio.run(runtime.launch_campaign_now(
         rule_id=1, run_type="scheduled",
         expected_schedule={"saved_post_id": 56, "show_seconds": 300,
-                           "preview_json": {"main_target_id": "-1001", "ready_extra_targets": []}},
+                           "preview_json": {"main_target_id": "-1001", "main_target_thread_id": None, "ready_extra_targets": []}},
     ))
     assert not result.ok
     assert result.extra["scheduled_snapshot_changed"]
@@ -2314,4 +2314,22 @@ def test_owner_lost_during_claim_prevents_renderer():
         assert result.method == "owner_lost"
         assert cancelled == [12]
         assert not renderer.calls
+    asyncio.run(scenario())
+
+
+def test_campaign_owner_guard_runs_at_publication_boundary():
+    from app.send_intent import PublicationIntent, PublicationOwnerLost, observe_publication, publication_scope
+
+    async def scenario():
+        calls = []
+        async def check():
+            raise PublicationOwnerLost("lease expired")
+        async def publish():
+            calls.append("rpc")
+        intent = PublicationIntent(None, "12", kind="campaign", before_publish=check)
+        with publication_scope(intent):
+            with pytest.raises(PublicationOwnerLost):
+                await observe_publication(publish)
+        assert calls == []
+        assert not intent.possible_write
     asyncio.run(scenario())

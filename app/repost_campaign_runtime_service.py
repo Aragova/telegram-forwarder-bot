@@ -13,7 +13,7 @@ from app.repost_campaign_service import build_campaign_delete_after_iso, format_
 from app.repost_campaign_top_time import normalize_repost_campaign_top_time_settings
 from app.repost_campaign_view_model import format_campaign_error_text, format_campaign_datetime_text
 from app.saved_post_renderer import normalize_telethon_target, SavedPostRenderResult
-from app.send_intent import PublicationIntent, publication_scope
+from app.send_intent import PublicationIntent, publication_scope, PublicationOwnerLost
 from app.runtime_utils import run_db
 from app.telegram_publication import publication_pairs, verified_published_message
 from app.telethon_authoritative_resolver import TelethonAuthoritativeMessageResolver
@@ -152,7 +152,7 @@ class RepostCampaignRuntimeService:
             raise ValueError("Invalid resolved Telegram peer")
         return canonical
 
-    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False, owner_lost_event=None):
+    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False, owner_lost_event=None, before_publish=None):
         claim_kwargs = {"render_mode": None}
         if require_clean_channel:
             claim_kwargs["require_clean_channel"] = True
@@ -193,9 +193,13 @@ class RepostCampaignRuntimeService:
             await run_db(self.repo.cancel_claimed_campaign_before_rpc, message_id)
             return SavedPostRenderResult(False,"owner_lost",str(content.get("kind") or "text"),
                 error_text="Владение запуском потеряно до отправки")
-        intent = PublicationIntent(self.repo,str(message_id),kind="campaign",target_thread_id=thread_id)
+        intent = PublicationIntent(self.repo,str(message_id),kind="campaign",target_thread_id=thread_id,
+            before_publish=before_publish, owner_lost=owner_lost_event.is_set if owner_lost_event is not None else None)
         with publication_scope(intent):
             result = await self.renderer.send(chat_id=target_id,content=content)
+        if result.method == "owner_lost" and not intent.possible_write:
+            await run_db(self.repo.cancel_claimed_campaign_before_rpc, message_id)
+            return result
         ids = getattr(result,"message_ids",None) or ([result.message_id] if result.kind!="album" else [])
         if result.ok and (not publication_pairs(ids,ids) or result.message_id!=ids[0]
                           or (result.kind!="album" and len(ids)!=1)):
@@ -606,7 +610,7 @@ class RepostCampaignRuntimeService:
     ) -> RepostCampaignActionResult:
         """A real channel preview is a durable test placement, not UI state."""
         _ = reply_markup
-        result = await self.test_send_saved_post_to_main_target(rule_id=rule_id, admin_id=int(admin_chat_id))
+        result = await self.test_send_saved_post_to_main_target(rule_id=rule_id, admin_id=int(admin_chat_id), preview_only=True)
         return replace(result, action="preview_saved_post_in_main_target")
 
     async def delete_persisted_preview(
@@ -723,7 +727,7 @@ class RepostCampaignRuntimeService:
                 extra={"target_id": str(target_id), "message_id": message_id, "message_ids": ids, "render_mode": render_mode},
             )
 
-    async def test_send_saved_post_to_main_target(self, *, rule_id: int, admin_id: int | None = None) -> RepostCampaignActionResult:
+    async def test_send_saved_post_to_main_target(self, *, rule_id: int, admin_id: int | None = None, preview_only: bool = False) -> RepostCampaignActionResult:
         loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="test_send_saved_post")
         if isinstance(loaded, RepostCampaignActionResult):
             return loaded
@@ -749,6 +753,7 @@ class RepostCampaignRuntimeService:
             show_seconds=show_seconds,
             started_by=admin_id,
             targets_total=1,
+            **({"preview_only": True} if preview_only else {}),
         )
         if run_id is None:
             return RepostCampaignActionResult(
@@ -1334,6 +1339,12 @@ class RepostCampaignRuntimeService:
             run_id=run_id, run_type=run_type, launch_owner=launch_owner,
             stop=stop_heartbeat, lost=lost,
         )) if launch_owner is not None else None)
+        async def check_publication_owner():
+            if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
+                    run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                lost.set()
+                raise PublicationOwnerLost("Campaign owner lost before actual RPC")
+
         try:
             for target, run_message_id in zip(targets, message_ids, strict=True):
                 if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
@@ -1346,7 +1357,8 @@ class RepostCampaignRuntimeService:
                 # Clean-channel policy was checked under all destination locks.
                 # A second check here could reject part of an already reserved run.
                 render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content,
-                                                         distinguish_owner_loss=launch_owner is not None, owner_lost_event=lost)
+                                                         distinguish_owner_loss=launch_owner is not None, owner_lost_event=lost,
+                                                         before_publish=check_publication_owner if launch_owner is not None else None)
                 if render_result.method == "owner_lost":
                     return owner_lost_result
                 any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
@@ -2330,6 +2342,8 @@ class RepostCampaignRuntimeService:
             if current_saved_post_id:
                 all_saved_post_ids.add(int(current_saved_post_id))
             for run in runs:
+                if (parse_campaign_schedule_preview(run.get("report_json")) or {}).get("preview_only") is True:
+                    continue
                 saved_post_id = int(run.get("saved_post_id") or 0)
                 if saved_post_id <= 0:
                     continue
@@ -2351,7 +2365,7 @@ class RepostCampaignRuntimeService:
                 placements_total = placements_sent = placements_failed = 0
                 for run in post_runs:
                     run_id = int(run.get("id") or 0)
-                    details = self.get_campaign_run_details(rule_id=rule_id, run_id=run_id)
+                    details = await run_db(self.get_campaign_run_details, rule_id=rule_id, run_id=run_id)
                     msgs = details.get("messages") or []
                     placements_total += len(msgs)
                     placements_sent += sum(1 for m in msgs if (m.get("send_status") or "").lower() == "sent")
@@ -2398,13 +2412,14 @@ class RepostCampaignRuntimeService:
         channels_stats = []
         if include_live_views:
             runs = await run_db(self.repo.list_campaign_runs_for_rule, rule_id, limit=500)
-            runs_for_post = [r for r in runs if int(r.get("saved_post_id") or 0) == int(saved_post_id)]
+            runs_for_post = [r for r in runs if int(r.get("saved_post_id") or 0) == int(saved_post_id)
+                             and (parse_campaign_schedule_preview(r.get("report_json")) or {}).get("preview_only") is not True]
             channels_index = {}
             for run in runs_for_post:
                 run_id = int(run.get("id") or 0)
                 if run_id <= 0:
                     continue
-                details = self.get_campaign_run_details(rule_id=rule_id, run_id=run_id)
+                details = await run_db(self.get_campaign_run_details, rule_id=rule_id, run_id=run_id)
                 if not details.get("ok"):
                     continue
                 for msg in details.get("messages") or []:
@@ -2528,7 +2543,7 @@ class RepostCampaignRuntimeService:
     async def build_campaign_views_report(self, *, rule_id: int, run_id: int) -> dict:
         if self.telethon_client is None:
             return {"ok": False, "rule_id": rule_id, "run_id": run_id, "status": "unavailable", "error_text": "Сервис сбора просмотров временно недоступен."}
-        details = self.get_campaign_run_details(rule_id=rule_id, run_id=run_id)
+        details = await run_db(self.get_campaign_run_details, rule_id=rule_id, run_id=run_id)
         if not details.get("ok"):
             return {
                 "ok": False,
