@@ -58,25 +58,25 @@ class FR:
     def get_campaign_scheduled_launch(self, scheduled_launch_id):
         return self.launches.get(int(scheduled_launch_id), {})
 
-    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id, campaign_run_id):
+    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id, campaign_run_id, owner=None):
         self.events.append(("set_run_id", int(scheduled_launch_id), int(campaign_run_id)))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id), "status": "processing"})
         row["campaign_run_id"] = int(campaign_run_id)
         return True
 
-    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id, *, error_text):
+    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id, *, error_text, owner=None):
         self.events.append(("failed", int(scheduled_launch_id), error_text))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(status="failed", error_text=error_text)
         return True
 
-    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id, *, campaign_run_id):
+    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id, *, campaign_run_id, owner=None):
         self.events.append(("launched", int(scheduled_launch_id), int(campaign_run_id)))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(status="launched", campaign_run_id=int(campaign_run_id))
         return True
 
-    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id, *, error_text, campaign_run_id=None):
+    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id, *, error_text, campaign_run_id=None, owner=None):
         self.events.append(("needs_review", int(scheduled_launch_id), error_text, campaign_run_id))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(status="needs_review", error_text=error_text)
@@ -84,7 +84,7 @@ class FR:
             row["campaign_run_id"] = int(campaign_run_id)
         return True
 
-    def mark_campaign_scheduled_launch_waiting_clean_channel(self, scheduled_launch_id, *, next_retry_at, reason=None, policy_snapshot=None):
+    def mark_campaign_scheduled_launch_waiting_clean_channel(self, scheduled_launch_id, *, next_retry_at, reason=None, policy_snapshot=None, owner=None):
         self.events.append(("waiting_clean_channel", int(scheduled_launch_id), next_retry_at, reason, policy_snapshot))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(
