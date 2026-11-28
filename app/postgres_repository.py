@@ -12216,6 +12216,31 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                                     (run_id,launch_owner["id"]))
                 return {"run_id": run_id, "message_ids": message_ids}
 
+    def renew_basic_campaign_run_owner(
+        self, *, run_id: int, run_type: str, launch_owner: dict[str, Any],
+    ) -> bool:
+        """Renew only the generation bound to this run; never revive an expired lease."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                if run_type == "manual":
+                    cur.execute("""
+                        UPDATE repost_campaign_launch_jobs
+                        SET locked_until=NOW()+(%s * INTERVAL '1 second'),updated_at=NOW()
+                        WHERE id=%s AND campaign_run_id=%s AND status='processing'
+                          AND locked_by=%s AND attempts=%s AND locked_until>NOW()
+                        """, (int(launch_owner.get("ttl_seconds",900)),launch_owner["id"],
+                              run_id,launch_owner["worker_id"],launch_owner["attempts"]))
+                elif run_type == "scheduled":
+                    cur.execute("""
+                        UPDATE campaign_scheduled_launches SET locked_at=NOW(),updated_at=NOW()
+                        WHERE id=%s AND campaign_run_id=%s AND status='processing'
+                          AND locked_by=%s AND locked_at>NOW()-(%s * INTERVAL '1 second')
+                        """, (launch_owner["id"],run_id,launch_owner["worker_id"],
+                              int(launch_owner.get("ttl_seconds",300))))
+                else:
+                    return False
+                return cur.rowcount == 1
+
     def create_campaign_run_message(self, *, run_id: int, rule_id: int, saved_post_id: int, target_kind: str, target_id: str, target_thread_id: int | None = None, target_title: str | None = None, show_seconds: int = 0, delete_after_at: str | None = None) -> int | None:
         delete_status = "pending" if delete_after_at else "none"
         with self.connect() as conn:
