@@ -12249,7 +12249,10 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     else:
                         cur.execute("UPDATE repost_campaign_launch_jobs SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s",
                                     (run_id,launch_owner["id"]))
-                return {"run_id": run_id, "message_ids": message_ids}
+            # The client context also commits on success; keep the explicit
+            # transaction boundary used by other repository write methods.
+            conn.commit()
+            return {"run_id": run_id, "message_ids": message_ids}
 
     def renew_basic_campaign_run_owner(
         self, *, run_id: int, run_type: str, launch_owner: dict[str, Any],
@@ -12276,7 +12279,9 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                               int(launch_owner.get("ttl_seconds",300))))
                 else:
                     return False
-                return cur.rowcount == 1
+                ok = cur.rowcount == 1
+            conn.commit()
+            return ok
 
     def create_campaign_run_message(self, *, run_id: int, rule_id: int, saved_post_id: int, target_kind: str, target_id: str, target_thread_id: int | None = None, target_title: str | None = None, show_seconds: int = 0, delete_after_at: str | None = None) -> int | None:
         delete_status = "pending" if delete_after_at else "none"

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import pytest
 from datetime import datetime
 from pathlib import Path
@@ -2145,7 +2146,8 @@ def test_manual_policy_reports_foreign_run_before_reservation():
     assert not renderer.calls
 
 
-def test_immutable_schedule_uses_original_content_duration_and_destination():
+@pytest.mark.parametrize("serialize", [False, True])
+def test_immutable_schedule_uses_original_content_duration_and_destination(serialize):
     from app.repost_campaign_runtime_service import campaign_content_fingerprint
 
     rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=999,
@@ -2167,6 +2169,8 @@ def test_immutable_schedule_uses_original_content_duration_and_destination():
                                              "target_thread_id": 10, "target_title": "Approved"}]},
         },
     }
+    if serialize:
+        expected["preview_json"] = json.dumps(expected["preview_json"])
     result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type="scheduled", expected_schedule=expected))
     assert result.ok
     assert repo.create_campaign_run_calls[0]["saved_post_id"] == 55
@@ -2254,3 +2258,28 @@ def test_owner_lost_at_final_claim_never_calls_renderer():
     assert not result.ok and result.extra["owner_lost"]
     assert not renderer.calls
     assert not repo.update_campaign_run_status_calls
+
+
+@pytest.mark.parametrize("preview", ["{broken", "[]", "null", "42"])
+def test_invalid_schedule_preview_never_falls_back_to_live_rule(preview):
+    repo = _FakeRepo()
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(
+        rule_id=1, run_type="scheduled",
+        expected_schedule={"saved_post_id": 55, "show_seconds": 300, "preview_json": preview},
+    ))
+    assert not result.ok and result.extra["scheduled_snapshot_changed"]
+    assert not repo.create_campaign_run_calls
+    assert not renderer.calls
+
+
+def test_legacy_schedule_preview_accepts_json_string():
+    from app.repost_campaign_runtime_service import _scheduled_snapshot_matches
+
+    expected = {"saved_post_id": 55, "show_seconds": 300, "preview_json": json.dumps({
+        "main_target_id": "-1001", "main_target_thread_id": None, "ready_extra_targets": [],
+    })}
+    assert _scheduled_snapshot_matches(expected, saved_post_id=55, show_seconds=300,
+        saved_post={"content_json": {"kind": "text"}},
+        targets=[{"target_id": "-1001", "target_thread_id": None}])

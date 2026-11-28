@@ -12,6 +12,7 @@ from typing import Any
 from app.repost_campaign_placement_service import RepostCampaignPlacementService
 from app.repost_campaign_runtime_service import (
     RepostCampaignActionResult, campaign_content_fingerprint, campaign_destination_blocker_text,
+    parse_campaign_schedule_preview,
 )
 from app.repost_campaign_top_time import normalize_repost_campaign_top_time_settings
 
@@ -166,8 +167,13 @@ class RepostCampaignScheduleService:
         expected_schedule: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         scheduled_at_text = format_campaign_schedule_datetime(scheduled_at_utc)
-        preview = (expected_schedule or {}).get("preview_json") or {}
-        if isinstance(preview, dict) and "launch_snapshot" in preview:
+        preview = parse_campaign_schedule_preview((expected_schedule or {}).get("preview_json"))
+        if expected_schedule is not None and expected_schedule.get("preview_json") is not None and preview is None:
+            base_readiness = {
+                "can_launch": False,
+                "snapshot_error": "Сохранённые параметры расписания повреждены. Проверьте расписание.",
+            }
+        elif preview is not None and "launch_snapshot" in preview:
             base_readiness = self.campaign_runtime.build_campaign_snapshot_readiness(
                 rule_id=rule_id, expected_schedule=expected_schedule,
             )

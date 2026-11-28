@@ -26,11 +26,21 @@ def campaign_content_fingerprint(saved_post: dict[str, Any]) -> str:
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def parse_campaign_schedule_preview(raw: Any) -> dict[str, Any] | None:
+    """Accept JSONB objects and serialized JSON; reject malformed/non-object values."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
 def _scheduled_snapshot_matches(expected: dict[str, Any], *, saved_post_id: int, show_seconds: int,
                                 saved_post: dict[str, Any], targets: list[dict[str, Any]]) -> bool:
     """Never silently substitute another post, duration or target in a due launch."""
-    preview = expected.get("preview_json")
-    if not isinstance(preview, dict) or not preview.get("main_target_id"):
+    preview = parse_campaign_schedule_preview(expected.get("preview_json"))
+    if preview is None or not preview.get("main_target_id"):
         return False
     extras = preview.get("ready_extra_targets")
     if not isinstance(extras, list):
@@ -951,7 +961,9 @@ class RepostCampaignRuntimeService:
     def _load_campaign_schedule_snapshot(self, *, rule_id: int, expected_schedule: dict[str, Any]):
         """Read only the approved snapshot; current rule existence and mode remain safety gates."""
         try:
-            preview = expected_schedule["preview_json"]
+            preview = parse_campaign_schedule_preview(expected_schedule["preview_json"])
+            if preview is None:
+                raise ValueError("snapshot preview")
             snapshot = preview["launch_snapshot"]
             if snapshot["version"] != 1 or not isinstance(snapshot["content"], dict):
                 raise ValueError("snapshot version/content")
@@ -1041,8 +1053,14 @@ class RepostCampaignRuntimeService:
         launch_owner: dict[str, Any] | None = None,
     ) -> RepostCampaignActionResult:
         manual_launch_policy: dict[str, Any] | None = None
-        preview = (expected_schedule or {}).get("preview_json") or {}
-        has_snapshot = run_type == "scheduled" and isinstance(preview, dict) and "launch_snapshot" in preview
+        preview = parse_campaign_schedule_preview((expected_schedule or {}).get("preview_json"))
+        if run_type == "scheduled" and expected_schedule is not None and preview is None:
+            return RepostCampaignActionResult(
+                ok=False, action="launch_campaign", rule_id=rule_id,
+                error_text="Сохранённые параметры расписания повреждены. Проверьте расписание.",
+                extra={"scheduled_snapshot_changed": True},
+            )
+        has_snapshot = run_type == "scheduled" and preview is not None and "launch_snapshot" in preview
         if run_type == "manual":
             manual_launch_policy = await run_db(self.build_manual_launch_policy_state,
                 rule_id=rule_id,
@@ -1234,9 +1252,8 @@ class RepostCampaignRuntimeService:
             expected_schedule, saved_post_id=saved_post_id, show_seconds=show_seconds,
             saved_post=saved_post, targets=targets,
         ):
-            preview = expected_schedule.get("preview_json") or {}
             legacy_topic = (
-                isinstance(preview, dict) and "main_target_thread_id" not in preview
+                preview is not None and "main_target_thread_id" not in preview
                 and main_key[1] is not None
             )
             return RepostCampaignActionResult(

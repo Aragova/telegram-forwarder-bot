@@ -2783,3 +2783,42 @@ def test_expired_scheduled_campaign_owner_cannot_send_and_history_closes(repo):
     assert repo.get_campaign_run_message(mid)["send_status"] == "failed"
     assert repo.get_campaign_run(rid)["status"] == "failed"
     assert repo.get_campaign_run(rid)["finished_at"] is not None
+
+
+def test_campaign_reservation_and_renewal_are_visible_from_another_connection(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(
+        rule_id=rule_id, saved_post_id=987, show_seconds=60,
+        scheduled_at="2000-01-01T00:00:00+00:00", created_by=1,
+    )
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE campaign_scheduled_launches
+                SET status='processing',locked_by='worker',locked_at=NOW()-INTERVAL '60 seconds'
+                WHERE id=%s RETURNING locked_at
+                """, (sid,))
+            stamp = cur.fetchone()["locked_at"]
+    owner = {"id": sid, "worker_id": "worker", "locked_at": stamp}
+    batch = repo.reserve_basic_campaign_run(
+        rule_id=rule_id, saved_post_id=987, run_type="scheduled", show_seconds=60,
+        started_by=1, targets=[{"target_kind": "main", "target_id": target}],
+        require_clean_channel=True, top_time_enabled_snapshot=False,
+        top_time_seconds_snapshot=0, launch_owner=owner,
+    )
+    rid, mid = batch["run_id"], batch["message_ids"][0]
+
+    def inspect():
+        try:
+            schedule = repo.get_campaign_scheduled_launch(sid)
+            message = repo.get_campaign_run_message(mid)
+            return schedule["campaign_run_id"], schedule["locked_at"], message["render_mode"]
+        finally:
+            repo.client.close_thread_connection()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(inspect).result(timeout=10) == (rid, stamp, "reserved")
+        assert repo.renew_basic_campaign_run_owner(run_id=rid, run_type="scheduled", launch_owner=owner)
+        observed_run, renewed, mode = pool.submit(inspect).result(timeout=10)
+        assert observed_run == rid and mode == "reserved"
+        assert renewed > stamp
