@@ -1331,7 +1331,10 @@ class RepostCampaignRuntimeService:
             content=content, top_time_snapshot=top_time_snapshot, readiness=readiness,
             manual_launch_policy=manual_launch_policy, launch_owner=launch_owner)
 
-    async def _resume_basic_campaign_run(self, *, rule_id, run_type, run_id, launch_owner):
+    async def _resume_basic_campaign_run(
+        self, *, rule_id: int, run_type: str, run_id: int,
+        launch_owner: dict[str, Any] | None,
+    ) -> RepostCampaignActionResult:
         def review(error_text):
             return RepostCampaignActionResult(ok=False, action="launch_campaign", rule_id=rule_id,
                 error_text=error_text, extra={"campaign_run_id": run_id})
@@ -1383,9 +1386,13 @@ class RepostCampaignRuntimeService:
             readiness=readiness,manual_launch_policy=None,launch_owner=launch_owner,
             prior_rows={int(row["id"]):row for row in rows})
 
-    async def _execute_reserved_campaign_run(self, *, rule_id, saved_post_id, run_id, run_type,
-            show_seconds, targets, message_ids, content, top_time_snapshot, readiness,
-            manual_launch_policy, launch_owner, prior_rows=None):
+    async def _execute_reserved_campaign_run(
+        self, *, rule_id: int, saved_post_id: int, run_id: int, run_type: str,
+        show_seconds: int, targets: list[dict[str, Any]], message_ids: list[int],
+        content: dict[str, Any], top_time_snapshot: dict[str, Any], readiness: dict[str, Any],
+        manual_launch_policy: dict[str, Any] | None, launch_owner: dict[str, Any] | None,
+        prior_rows: dict[int, dict[str, Any]] | None = None,
+    ) -> RepostCampaignActionResult:
         self.logger.info(
             "REPOST_CAMPAIGN_LAUNCH_STARTED | rule_id=%s | saved_post_id=%s | targets=%s | run_id=%s | run_type=%s | top_time_enabled=%s | top_time_seconds=%s",
             rule_id, saved_post_id, len(targets), run_id, run_type, bool(top_time_snapshot["enabled"]), int(top_time_snapshot["seconds"])
@@ -1416,11 +1423,16 @@ class RepostCampaignRuntimeService:
                 raise PublicationOwnerLost("Campaign owner lost before actual RPC")
 
         try:
+            # Validate once before starting. Each destination claim checks the lease
+            # under its row/advisory locks; the publication fence checks it again
+            # after media preparation. Avoid a redundant renewal for every target.
+            if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
+                    run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                return owner_lost_result
             for target, run_message_id in zip(targets, message_ids, strict=True):
                 if prior_rows.get(run_message_id, {}).get("send_status") in {"sent","failed"}:
                     continue
-                if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
-                        run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                if launch_owner is not None and lost.is_set():
                     return owner_lost_result
                 self.logger.info(
                     "REPOST_CAMPAIGN_LAUNCH_TARGET_SENDING | run_id=%s | target_kind=%s | target_id=%s",

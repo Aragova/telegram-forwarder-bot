@@ -2381,3 +2381,31 @@ def test_durable_resume_skips_confirmed_target_and_uses_approved_content():
     assert renderer.calls[0]["content"]==content
     assert [call[0] for call in repo.mark_campaign_run_message_sending_calls]==[13]
     assert repo.update_campaign_run_status_calls[-1][1]["status"]=="sent"
+
+
+def test_reserved_run_avoids_redundant_per_target_lease_renewals():
+    repo = _FakeRepo()
+    renewals = []
+    def renew(**kwargs):
+        renewals.append(kwargs)
+        return True
+    repo.renew_basic_campaign_run_owner = renew
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    targets = [
+        {"target_id": str(-1001-i), "target_kind": "main" if i == 0 else "extra", "target_thread_id": None}
+        for i in range(3)
+    ]
+    result = asyncio.run(runtime._execute_reserved_campaign_run(
+        rule_id=1, saved_post_id=55, run_id=101, run_type="manual", show_seconds=60,
+        targets=targets, message_ids=[12, 13, 14], content={"kind": "text"},
+        top_time_snapshot={"enabled": False, "seconds": 0},
+        readiness={"will_send_total": 3, "will_skip_total": 0, "extra_ready": 2},
+        manual_launch_policy=None, launch_owner={"id": 1, "worker_id": "w", "attempts": 1},
+    ))
+    assert result.ok
+    assert len(renderer.calls) == 3
+    assert len(repo.mark_campaign_run_message_sending_calls) == 3
+    # Fake renderer does not enter the real publication fence. Only initial and
+    # final synchronous renewals remain here; real RPCs retain their own fence.
+    assert len(renewals) == 2

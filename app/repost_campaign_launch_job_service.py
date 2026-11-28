@@ -186,7 +186,11 @@ class RepostCampaignLaunchJobService:
 
             error_text = result_json.get("error_text") or "Запуск рекламной кампании завершился неуспешно"
             if campaign_run_id:
-                review_error_text = result_json.get("error_text") or "Запуск создал campaign_run, но завершился неуспешно"
+                review_error_text = result_json.get("error_text") or (
+                    "Запуск рекламной кампании завершился частично"
+                    if result_extra.get("final_status") == "partial"
+                    else "Запуск создал campaign_run, но завершился неуспешно"
+                )
                 updated = await run_db(self.repo.mark_repost_campaign_launch_job_needs_review,
                     job_id,
                     last_error=review_error_text,
