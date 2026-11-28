@@ -2143,3 +2143,72 @@ def test_manual_policy_reports_foreign_run_before_reservation():
     assert "№9" in result.error_text and "№77" in result.error_text
     assert not repo.create_campaign_run_calls
     assert not renderer.calls
+
+
+def test_immutable_schedule_uses_original_content_duration_and_destination():
+    from app.repost_campaign_runtime_service import campaign_content_fingerprint
+
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=999,
+                           target_id="-1009", target_thread_id=None,
+                           repost_campaign_show_seconds=900)
+    original = {"kind": "text", "text": "approved advertisement"}
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text", "text": "edited"}})
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text",
+                                                   chat_id="-1001", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    expected = {
+        "rule_id": 1, "saved_post_id": 55, "show_seconds": 300,
+        "preview_json": {
+            "main_target_id": "-1001", "main_target_thread_id": 10,
+            "ready_extra_targets": [],
+            "content_sha256": campaign_content_fingerprint({"content_json": original}),
+            "launch_snapshot": {"version": 1, "content": original,
+                                "targets": [{"target_kind": "main", "target_id": "-1001",
+                                             "target_thread_id": 10, "target_title": "Approved"}]},
+        },
+    }
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type="scheduled", expected_schedule=expected))
+    assert result.ok
+    assert repo.create_campaign_run_calls[0]["saved_post_id"] == 55
+    assert repo.create_campaign_run_calls[0]["show_seconds"] == 300
+    assert str(renderer.calls[0]["chat_id"]) == "-1001"
+    assert renderer.calls[0]["content"] == original
+    assert repo.create_campaign_run_message_calls[0]["target_thread_id"] == 10
+
+
+def test_persisted_preview_deletion_is_bound_to_owner_and_message_ids():
+    repo = _FakeRepo()
+    repo._run = {"id": 101, "rule_id": 7, "run_type": "test", "started_by": 99}
+    repo._messages = [{
+        "id": 12, "run_id": 101, "rule_id": 7, "target_id": "-1001",
+        "send_status": "sent", "delete_status": "none",
+        "sent_message_id": 123, "sent_message_ids_json": [123, 124], "render_mode": "bot_api",
+    }]
+    deleter = _FakeDeleter()
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None), deleter=deleter)
+    denied = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=88))
+    assert not denied.ok
+    assert not deleter.delete_message_calls and not deleter.delete_messages_calls
+    deleted = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
+    assert deleted.ok
+    assert repo.mark_campaign_run_message_deleted_calls == [12]
+    assert len(deleter.delete_messages_calls) + len(deleter.delete_message_calls) == 1
+    repeated = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
+    assert repeated.ok and repeated.extra["already_deleted"]
+    assert len(deleter.delete_messages_calls) + len(deleter.delete_message_calls) == 1
+
+
+def test_lost_launch_lease_stops_before_rpc():
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55, target_id="-1001",
+                           repost_campaign_show_seconds=300)
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text"}})
+    repo.renew_basic_campaign_run_owner = lambda **kw: False
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text",
+                                                   chat_id="-1001", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, launch_owner={
+        "id": 1, "worker_id": "worker", "attempts": 1,
+    }))
+    assert not result.ok and result.extra["owner_lost"]
+    assert not renderer.calls
+    assert not repo.update_campaign_run_status_calls
