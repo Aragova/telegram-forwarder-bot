@@ -2330,13 +2330,15 @@ class RepostCampaignRuntimeService:
             )
             return {"ok": True, "status": "unavailable"}
 
-    async def build_campaign_posts_library(self, *, rule_id: int) -> dict:
+    async def build_campaign_posts_library(self, *, rule_id: int, analytics_snapshot=None) -> dict:
         try:
             rule = await run_db(self.repo.get_rule, rule_id)
             if not rule:
                 return {"ok": False, "rule_id": rule_id, "items": [], "summary": {}, "error_text": "Правило не найдено"}
             current_saved_post_id = getattr(rule, "repost_campaign_saved_post_id", None)
-            runs = await run_db(self.repo.list_campaign_runs_for_rule, rule_id, limit=500)
+            if analytics_snapshot is None:
+                analytics_snapshot = await run_db(self.repo.list_campaign_analytics_snapshot, rule_id, limit=500)
+            runs, messages_by_run = analytics_snapshot
             runs_by_post: dict[int, list[dict]] = {}
             all_saved_post_ids = set()
             if current_saved_post_id:
@@ -2365,8 +2367,7 @@ class RepostCampaignRuntimeService:
                 placements_total = placements_sent = placements_failed = 0
                 for run in post_runs:
                     run_id = int(run.get("id") or 0)
-                    details = await run_db(self.get_campaign_run_details, rule_id=rule_id, run_id=run_id)
-                    msgs = details.get("messages") or []
+                    msgs = messages_by_run.get(run_id, [])
                     placements_total += len(msgs)
                     placements_sent += sum(1 for m in msgs if (m.get("send_status") or "").lower() == "sent")
                     placements_failed += sum(1 for m in msgs if (m.get("send_status") or "").lower() == "failed")
@@ -2398,7 +2399,13 @@ class RepostCampaignRuntimeService:
 
     async def build_campaign_post_stats(self, *, rule_id: int, saved_post_id: int, include_live_views: bool = True) -> dict:
         self.logger.info("REPOST_CAMPAIGN_POST_STATS_BUILD_STARTED | rule_id=%s | saved_post_id=%s | include_live_views=%s", rule_id, saved_post_id, include_live_views)
-        library = await self.build_campaign_posts_library(rule_id=rule_id)
+        try:
+            snapshot = await run_db(self.repo.list_campaign_analytics_snapshot, rule_id, limit=500)
+        except Exception:
+            self.logger.exception("CAMPAIGN_ANALYTICS_SNAPSHOT_FAILED | rule_id=%s", rule_id)
+            return {"ok": False, "rule_id": rule_id, "saved_post_id": saved_post_id,
+                    "error_text": "Не удалось загрузить статистику"}
+        library = await self.build_campaign_posts_library(rule_id=rule_id, analytics_snapshot=snapshot)
         if not library.get("ok"):
             return {"ok": False, "rule_id": rule_id, "saved_post_id": saved_post_id, "error_text": library.get("error_text") or "Не удалось загрузить статистику"}
         item = next((x for x in library.get("items") or [] if int(x.get("saved_post_id") or 0) == int(saved_post_id)), None)
@@ -2411,7 +2418,7 @@ class RepostCampaignRuntimeService:
         problem_channels = []
         channels_stats = []
         if include_live_views:
-            runs = await run_db(self.repo.list_campaign_runs_for_rule, rule_id, limit=500)
+            runs, messages_by_run = snapshot
             runs_for_post = [r for r in runs if int(r.get("saved_post_id") or 0) == int(saved_post_id)
                              and (parse_campaign_schedule_preview(r.get("report_json")) or {}).get("preview_only") is not True]
             channels_index = {}
@@ -2419,10 +2426,7 @@ class RepostCampaignRuntimeService:
                 run_id = int(run.get("id") or 0)
                 if run_id <= 0:
                     continue
-                details = await run_db(self.get_campaign_run_details, rule_id=rule_id, run_id=run_id)
-                if not details.get("ok"):
-                    continue
-                for msg in details.get("messages") or []:
+                for msg in messages_by_run.get(run_id, []):
                     send_status = str(msg.get("send_status") or "").strip().lower()
                     message_ids = self._extract_sent_message_ids(msg)
                     if send_status != "sent" or not message_ids:

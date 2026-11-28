@@ -12942,6 +12942,23 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 cur.execute("SELECT * FROM campaign_runs WHERE rule_id=%s ORDER BY created_at DESC LIMIT %s", (int(rule_id), int(limit)))
                 return [dict(row) for row in (cur.fetchall() or [])]
 
+    def list_campaign_analytics_snapshot(self, rule_id: int, *, limit: int = 500) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]:
+        """Read only real/test campaign runs, excluding durable previews before LIMIT."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT * FROM campaign_runs WHERE rule_id=%s
+                    AND COALESCE(report_json->'preview_only','false'::jsonb)<>'true'::jsonb
+                    ORDER BY created_at DESC,id DESC LIMIT %s""", (int(rule_id),int(limit)))
+                runs = [dict(row) for row in cur.fetchall()]
+                ids = [int(run["id"]) for run in runs]
+                messages: dict[int, list[dict[str, Any]]] = {}
+                if ids:
+                    cur.execute("""SELECT * FROM campaign_run_messages WHERE rule_id=%s AND run_id=ANY(%s)
+                        ORDER BY run_id,id""", (int(rule_id),ids))
+                    for row in cur.fetchall():
+                        messages.setdefault(int(row["run_id"]), []).append(dict(row))
+                return runs,messages
+
     def list_campaign_run_messages(self, run_id: int) -> list[dict[str, Any]]:
         with self.connect() as conn:
             with conn.cursor() as cur:

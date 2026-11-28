@@ -665,6 +665,9 @@ class RepositoryProtocol(Protocol):
         *,
         basic_only: bool = True,
     ) -> dict[str, Any]: ...
+    def list_campaign_analytics_snapshot(self, rule_id: int, *, limit: int = 500) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]:
+        ...
+
     def list_campaign_run_messages(
         self,
         run_id: int,

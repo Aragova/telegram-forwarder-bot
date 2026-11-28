@@ -130,6 +130,11 @@ class _FakeRepo:
     def get_campaign_run(self, run_id):
         return self._run
 
+    def list_campaign_analytics_snapshot(self, rule_id, *, limit=500):
+        runs = [r for r in self._runs if not (r.get("report_json") or {}).get("preview_only")][:limit]
+        return runs, {int(r["id"]): [m for m in self._messages if m.get("run_id", r["id"]) == r["id"]]
+                      for r in runs if r.get("id")}
+
     def list_campaign_run_messages(self, run_id):
         return self._messages
     def get_campaign_run_message(self, message_id):
@@ -2333,3 +2338,16 @@ def test_campaign_owner_guard_runs_at_publication_boundary():
         assert calls == []
         assert not intent.possible_write
     asyncio.run(scenario())
+
+
+def test_preview_runs_excluded_from_library_analytics():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55),
+                     saved_post={"content": {"kind":"text","text":"ad"}})
+    repo._runs = [{"id":1,"saved_post_id":55,"report_json":{"preview_only":True}},
+                  {"id":2,"saved_post_id":55,"run_type":"manual"}]
+    repo._messages = [{"run_id":1,"send_status":"sent"},{"run_id":2,"send_status":"sent"}]
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None))
+    result = asyncio.run(runtime.build_campaign_posts_library(rule_id=1))
+    assert result["ok"]
+    assert result["summary"]["runs_total"] == 1
+    assert result["summary"]["placements_total"] == 1
