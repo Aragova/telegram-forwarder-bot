@@ -117,6 +117,21 @@ class RepostCampaignRuntimeService:
         self.telethon_client = telethon_client
         self.logger = logger_ or logging.getLogger("forwarder")
 
+    async def _resolve_campaign_target(self, target_id, content):
+        """Resolve aliases with the actual sender before any reservation."""
+        if not str(target_id).startswith("@"):
+            return target_id
+        if self.renderer.detect_render_method(content) == "telethon_builder":
+            from telethon import utils
+            entity = await self.telethon_client.get_entity(target_id)
+            canonical = utils.get_peer_id(entity)
+        else:
+            chat = await self.renderer.bot.get_chat(target_id)
+            canonical = chat.id
+        if type(canonical) is not int or canonical == 0:
+            raise ValueError("Invalid resolved Telegram peer")
+        return canonical
+
     async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False):
         claim_kwargs = {"render_mode": None}
         if require_clean_channel:
@@ -125,15 +140,7 @@ class RepostCampaignRuntimeService:
             # Resolve via the selected sender before claiming/sending; never trust
             # a peer ID extracted only from an unverified send response.
             try:
-                if self.renderer.detect_render_method(content) == "telethon_builder":
-                    from telethon import utils
-                    entity = await self.telethon_client.get_entity(target_id)
-                    canonical = utils.get_peer_id(entity)
-                else:
-                    chat = await self.renderer.bot.get_chat(target_id)
-                    canonical = chat.id
-                if type(canonical) is not int or canonical == 0:
-                    raise ValueError("Invalid resolved Telegram peer")
+                canonical = await self._resolve_campaign_target(target_id, content)
             except Exception:
                 self.logger.exception("CAMPAIGN_TARGET_RESOLUTION_FAILED | target=%s", target_id)
                 error_text = "Не удалось установить точный ID получателя до отправки"
@@ -932,6 +939,7 @@ class RepostCampaignRuntimeService:
         ignore_active_placement_block: bool = False,
         top_time_snapshot: dict[str, Any] | None = None,
         expected_schedule: dict[str, Any] | None = None,
+        launch_owner: dict[str, Any] | None = None,
     ) -> RepostCampaignActionResult:
         manual_launch_policy: dict[str, Any] | None = None
         if run_type == "manual":
@@ -1023,12 +1031,11 @@ class RepostCampaignRuntimeService:
                     delete_problem_total,
                 )
         else:
-            if ignore_active_placement_block:
-                settings = await run_db(self.repo.get_rule_repost_campaign_clean_channel_settings, rule_id)
-                ignore_active_placement_block = (
-                    run_type == "scheduled" and bool(settings and settings.get("ok"))
-                    and settings.get("enabled") is False
-                )
+            settings = await run_db(self.repo.get_rule_repost_campaign_clean_channel_settings, rule_id)
+            ignore_active_placement_block = (
+                run_type == "scheduled" and bool(settings and settings.get("ok"))
+                and settings.get("enabled") is False
+            )
             readiness = await run_db(self.build_campaign_launch_readiness, rule_id=rule_id,
                                      include_active_placement_block=not ignore_active_placement_block)
 
@@ -1115,27 +1122,55 @@ class RepostCampaignRuntimeService:
                 extra={"scheduled_snapshot_changed": True},
             )
         require_clean_channel = (
-            manual_launch_policy.get("action") != "allow_forced"
+            manual_launch_policy.get("clean_channel_enabled") is not False
+            and manual_launch_policy.get("action") != "allow_forced"
             if manual_launch_policy is not None else not ignore_active_placement_block
         )
-        run_id = await run_db(self.repo.create_campaign_run,
-            rule_id=rule_id,
-            saved_post_id=saved_post_id,
-            run_type=run_type,
-            status="sending",
-            show_seconds=show_seconds,
-            started_by=admin_id,
-            targets_total=len(targets),
+        content = saved_post.get("content_json") or saved_post.get("content") or {}
+        canonical_targets = []
+        canonical_keys = set()
+        for target in targets:
+            try:
+                canonical = await self._resolve_campaign_target(target["target_id"], content)
+            except Exception:
+                self.logger.exception("CAMPAIGN_TARGET_RESOLUTION_FAILED | target=%s", target["target_id"])
+                return RepostCampaignActionResult(
+                    ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                    error_text="Не удалось установить точный ID получателя до отправки",
+                )
+            key = (str(canonical), target["target_thread_id"])
+            if key in canonical_keys:
+                continue
+            canonical_keys.add(key)
+            canonical_targets.append({**target, "target_id": key[0], "original_target_id": target["target_id"]})
+        targets = canonical_targets
+        reservation = await run_db(
+            self.repo.reserve_basic_campaign_run, rule_id=rule_id, saved_post_id=saved_post_id,
+            run_type=run_type, show_seconds=show_seconds, started_by=admin_id,
+            targets=targets, require_clean_channel=require_clean_channel,
             top_time_enabled_snapshot=bool(top_time_snapshot["enabled"]),
             top_time_seconds_snapshot=int(top_time_snapshot["seconds"]),
+            launch_owner=launch_owner,
         )
-        if run_id is None:
+        blocker = reservation.get("blocker")
+        if blocker:
+            reason = (
+                f"Получатель {blocker['target_id']} занят: правило №{blocker['rule_id']}, "
+                f"кампания №{blocker['run_id']}. Проверьте активное размещение."
+            )
+            self.logger.warning("CAMPAIGN_DESTINATION_BLOCKED | rule_id=%s | blocker=%s", rule_id, blocker)
             return RepostCampaignActionResult(
-                ok=False,
-                action="launch_campaign",
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                error_text="Не удалось создать запись запуска рекламной кампании",
+                ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                error_text=reason, extra={"clean_channel_blocked": bool(reservation.get("clean_channel_blocked")),
+                                          "blocking_placement": blocker},
+            )
+        run_id = reservation.get("run_id")
+        message_ids = reservation.get("message_ids") or []
+        if run_id is None or len(message_ids) != len(targets):
+            return RepostCampaignActionResult(
+                ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                error_text="Не удалось зарезервировать всех получателей рекламной кампании",
+                extra={"owner_lost": bool(reservation.get("owner_lost")), "campaign_run_id": run_id},
             )
         if on_campaign_run_created:
             await run_db(on_campaign_run_created,int(run_id))
@@ -1151,38 +1186,14 @@ class RepostCampaignRuntimeService:
         first_error_text = None
         any_premium_required = False
         top_time_pauses_created: list[dict[str, Any]] = []
-        for target in targets:
-            delete_after_at = build_campaign_delete_after_iso(show_seconds) if show_seconds > 0 else None
-            run_message_id = await run_db(self.repo.create_campaign_run_message,
-                run_id=run_id,
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                target_kind=target["target_kind"],
-                target_id=target["target_id"],
-                target_thread_id=target["target_thread_id"],
-                target_title=target["target_title"],
-                show_seconds=show_seconds,
-                delete_after_at=delete_after_at,
-            )
-            if run_message_id is None:
-                self.logger.warning(
-                    "REPOST_CAMPAIGN_TARGET_DUPLICATE_SKIPPED | rule_id=%s | target_id=%s | target_thread_id=%s | target_kind=%s | target_title=%s",
-                    rule_id,
-                    target["target_id"],
-                    target["target_thread_id"],
-                    target["target_kind"],
-                    target["target_title"],
-                )
-                failed_count += 1
-                if first_error_text is None:
-                    first_error_text = "Не удалось создать запись публикации рекламной кампании"
-                continue
+        for target, run_message_id in zip(targets, message_ids, strict=True):
             self.logger.info(
                 "REPOST_CAMPAIGN_LAUNCH_TARGET_SENDING | run_id=%s | target_kind=%s | target_id=%s",
                 run_id, target["target_kind"], target["target_id"]
             )
-            render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content,
-                                                     require_clean_channel=require_clean_channel)
+            # Clean-channel policy was checked under all destination locks.
+            # A second check here could reject part of an already reserved run.
+            render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content)
             any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
             album_ids = list(getattr(render_result, "message_ids", None) or [])
             is_album_without_ids = bool(render_result.ok and render_result.kind == "album" and not album_ids)
