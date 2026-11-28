@@ -12094,6 +12094,54 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
             return True
 
+    def _basic_campaign_destination_blockers_conn(
+        self, cur, *, rule_id: int, saved_post_id: int, targets: list[dict[str, Any]],
+        require_clean_channel: bool,
+    ) -> list[dict[str, Any]]:
+        """Shared predicate for advisory UI preflight and locked batch reservation."""
+        destinations = [
+            {"target_id": str(t["target_id"]),
+             "original_target_id": str(t.get("original_target_id") or t["target_id"]),
+             "target_thread_id": t.get("target_thread_id")}
+            for t in targets
+        ]
+        cur.execute("""
+            SELECT DISTINCT ON (p.target_id,p.target_thread_id)
+                p.id AS message_id,p.rule_id,p.run_id,p.target_id,p.target_thread_id
+            FROM jsonb_to_recordset(%s::jsonb)
+                 AS d(target_id text,original_target_id text,target_thread_id bigint)
+            JOIN campaign_run_messages p ON p.target_id IN (d.target_id,d.original_target_id)
+                 AND p.target_thread_id IS NOT DISTINCT FROM d.target_thread_id
+            JOIN campaign_runs r ON r.id=p.run_id
+            WHERE (
+                (p.rule_id=%s AND p.saved_post_id=%s AND (
+                    (p.send_status='pending' AND p.render_mode='reserved')
+                    OR p.send_status='sending' OR p.publication_review_required
+                    OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
+                        AND p.publication_manual_review IS NULL)
+                    OR (p.send_status='sent' AND p.sent_at>=NOW())))
+                OR (%s AND r.scheduled_post_id IS NULL AND r.run_type IN ('manual','scheduled')
+                    AND ((p.send_status='pending' AND p.render_mode='reserved')
+                    OR p.send_status='sending' OR p.publication_review_required
+                    OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
+                        AND p.publication_manual_review IS NULL)
+                    OR (p.send_status='sent' AND p.delete_status IN ('pending','processing','failed'))))
+            )
+            ORDER BY p.target_id,p.target_thread_id,p.id
+            """, (_json_dumps(destinations),rule_id,saved_post_id,require_clean_channel))
+        return [dict(row) for row in cur.fetchall()]
+
+    def list_basic_campaign_destination_blockers(
+        self, *, rule_id: int, saved_post_id: int, targets: list[dict[str, Any]],
+        require_clean_channel: bool = True,
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                return self._basic_campaign_destination_blockers_conn(
+                    cur, rule_id=rule_id, saved_post_id=saved_post_id, targets=targets,
+                    require_clean_channel=require_clean_channel,
+                )
+
     def reserve_basic_campaign_run(
         self, *, rule_id: int, saved_post_id: int, run_type: str, show_seconds: int,
         started_by: int | None, targets: list[dict[str, Any]], require_clean_channel: bool,
@@ -12137,33 +12185,12 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 for target, thread in sorted(keys, key=lambda key: (key[0], str(key[1]))):
                     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                                 (f"campaign-destination:{target}:{thread}",))
-                for t in targets:
-                    target, thread = str(t["target_id"]), t.get("target_thread_id")
-                    original = str(t.get("original_target_id") or target)
-                    cur.execute("""
-                        SELECT p.id AS message_id,p.rule_id,p.run_id,p.target_id,p.target_thread_id
-                        FROM campaign_run_messages p JOIN campaign_runs r ON r.id=p.run_id
-                        WHERE p.target_id IN (%s,%s)
-                          AND p.target_thread_id IS NOT DISTINCT FROM %s
-                          AND (
-                            (p.rule_id=%s AND p.saved_post_id=%s AND (
-                                (p.send_status='pending' AND p.render_mode='reserved')
-                                OR p.send_status='sending' OR p.publication_review_required
-                                OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
-                                    AND p.publication_manual_review IS NULL)
-                                OR (p.send_status='sent' AND p.sent_at>=NOW())))
-                            OR (%s AND r.scheduled_post_id IS NULL AND r.run_type IN ('manual','scheduled')
-                                AND ((p.send_status='pending' AND p.render_mode='reserved')
-                                OR p.send_status='sending' OR p.publication_review_required
-                                OR (p.send_status='failed' AND p.render_mode LIKE '%%_unverified'
-                                    AND p.publication_manual_review IS NULL)
-                                OR (p.send_status='sent' AND p.delete_status IN ('pending','processing','failed'))))
-                          )
-                        ORDER BY p.id LIMIT 1
-                        """, (target, original, thread, rule_id, saved_post_id, require_clean_channel))
-                    blocker = cur.fetchone()
-                    if blocker:
-                        return {"blocker": dict(blocker), "clean_channel_blocked": require_clean_channel}
+                blockers = self._basic_campaign_destination_blockers_conn(
+                    cur, rule_id=rule_id, saved_post_id=saved_post_id, targets=targets,
+                    require_clean_channel=require_clean_channel,
+                )
+                if blockers:
+                    return {"blocker": blockers[0], "clean_channel_blocked": require_clean_channel}
                 cur.execute("""
                     INSERT INTO campaign_runs(tenant_id,rule_id,saved_post_id,run_type,status,
                         show_seconds,targets_total,started_by,top_time_enabled_snapshot,top_time_seconds_snapshot)
