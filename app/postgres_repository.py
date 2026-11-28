@@ -12317,7 +12317,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
 
     def mark_campaign_run_message_sending(self, message_id: int, *, render_mode: str | None = None,
                                          canonical_target_id: int | None = None,
-                                         require_clean_channel: bool = False) -> bool:
+                                         require_clean_channel: bool = False,
+                                         distinguish_owner_loss: bool = False) -> bool | str:
         """Claim exactly once; serialize basic campaign placement checks per destination."""
         with self.connect() as conn:
             with conn.cursor() as cur:
@@ -12335,7 +12336,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     scheduled = cur.fetchone()
                     if ((manual and (manual["status"] != "processing" or manual["locked_until"] is None))
                             or (scheduled and scheduled["status"] != "processing")):
-                        return False
+                        return "owner_lost" if distinguish_owner_loss else False
                 # Canonicalize aliases before the first write; subsequent delete and
                 # receipt reconciliation must not resolve a mutable username again.
                 original_target = row["target_id"]
@@ -12354,7 +12355,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     if ((manual and manual["locked_until"] <= current_time)
                             or (scheduled and (scheduled["locked_at"] is None
                                 or scheduled["locked_at"] + timedelta(seconds=300) <= current_time))):
-                        return False
+                        return "owner_lost" if distinguish_owner_loss else False
                 cur.execute("""
                     UPDATE campaign_run_messages m SET send_status='sending',render_mode=%s,target_id=%s,
                         delete_after_at=CASE WHEN m.render_mode='reserved' AND m.show_seconds>0
