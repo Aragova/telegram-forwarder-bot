@@ -244,7 +244,7 @@ def test_manual_policy_base_block_does_not_call_placement_service():
     assert result["clean_channel_policy"] is None
     assert result["clean_channel_settings"] is None
     assert result["base_readiness"]["block_reasons"]
-    assert repo.clean_channel_settings_calls == [10]
+    assert repo.clean_channel_settings_calls == []
     assert repo.list_active_campaign_placements_calls == []
     assert repo.active_campaign_placements_summary_calls == []
 
@@ -466,11 +466,11 @@ def test_launch_campaign_now_base_readiness_blocks_before_placement_service():
     assert repo.create_campaign_run_calls == []
 
 
-def test_launch_campaign_now_non_manual_ignores_force_and_keeps_legacy_active_block():
+def test_launch_campaign_now_non_manual_obeys_clean_channel_on_even_with_force():
     repo = FakeRepo(
         rule=_ready_rule(),
         saved_post={"content_json": {"kind": "text"}},
-        clean_channel_settings={"ok": True, "rule_id": 10, "enabled": False},
+        clean_channel_settings={"ok": True, "rule_id": 10, "enabled": True},
         placements=[_placement(16, delete_pending=1)],
         campaign_runs=[{"id": 99}],
     )
@@ -485,7 +485,7 @@ def test_launch_campaign_now_non_manual_ignores_force_and_keeps_legacy_active_bl
     assert result.ok is False
     assert result.error_text == "Кампания уже активна"
     assert result.extra["active_placement"] is True
-    assert repo.clean_channel_settings_calls == []
+    assert repo.clean_channel_settings_calls == [10]
     assert repo.list_active_campaign_placements_calls == []
     assert repo.active_campaign_placements_summary_calls == []
     assert repo.create_campaign_run_calls == []
