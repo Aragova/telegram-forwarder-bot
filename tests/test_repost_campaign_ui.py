@@ -1044,7 +1044,7 @@ def test_bot_has_real_schedule_handlers_blocks():
     schedule_source = Path("app/repost_campaign_schedule_handlers.py").read_text(encoding="utf-8")
     assert '@dp.callback_query(lambda c: c.data.startswith("rule_repost_campaign_schedule_menu:"))' in schedule_source
     assert 'async def handle_rule_repost_campaign_schedule_menu' in schedule_source
-    assert '@dp.callback_query(lambda c: c.data.startswith("rule_repost_campaign_schedule_confirm:"))' in schedule_source
+    assert '@dp.callback_query(lambda c: c.data.startswith(("rule_repost_campaign_schedule_confirm:", "cs_ok:")))' in schedule_source
     assert 'async def handle_rule_repost_campaign_schedule_confirm' in schedule_source
     assert 'REPOST_CAMPAIGN_SCHEDULE_CREATE_STARTED' in schedule_source
     assert 'REPOST_CAMPAIGN_SCHEDULE_CREATE_DONE' in schedule_source

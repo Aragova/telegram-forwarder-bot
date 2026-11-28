@@ -2839,3 +2839,43 @@ def test_expired_schedule_never_binds_run(repo):
     assert repo.get_campaign_scheduled_launch(sid)["campaign_run_id"] is None
     repo.reset_stuck_campaign_scheduled_launches()
     assert repo.get_campaign_scheduled_launch(sid)["status"] == "scheduled"
+
+
+def test_campaign_preview_metadata_survives_result_and_exclusion(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    preview = repo.create_campaign_run(rule_id=rule_id, saved_post_id=123, run_type="test",
+        status="sending", show_seconds=60, targets_total=1, started_by=1, preview_only=True)
+    real = repo.create_campaign_run(rule_id=rule_id, saved_post_id=123, run_type="test",
+        status="sending", show_seconds=60, targets_total=1, started_by=1)
+    assert repo.update_campaign_run_status(preview, status="sent", report={"method":"bot_api"}, finish=True)
+    assert repo.get_campaign_run(preview)["report_json"]["preview_only"] is True
+    mid = repo.create_campaign_run_message(run_id=real, rule_id=rule_id, saved_post_id=123,
+        target_kind="main", target_id=target)
+    runs, messages = repo.list_campaign_analytics_snapshot(rule_id, limit=1)
+    assert [r["id"] for r in runs] == [real]
+    assert messages[real][0]["id"] == mid
+
+
+def test_recovery_finalizes_known_rejection_and_cancelled_reservation(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id, saved_post_id=456,
+        show_seconds=60, scheduled_at="2000-01-01T00:00:00+00:00", created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='worker',locked_at=NOW() WHERE id=%s RETURNING locked_at", (sid,))
+            owner = {"id":sid,"worker_id":"worker","locked_at":cur.fetchone()["locked_at"]}
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id,saved_post_id=456,run_type="scheduled",
+        show_seconds=60,started_by=1,targets=[{"target_kind":"main","target_id":target},
+            {"target_kind":"extra","target_id":target,"target_thread_id":42}],
+        require_clean_channel=True,top_time_enabled_snapshot=False,top_time_seconds_snapshot=0,launch_owner=owner)
+    first, second = batch["message_ids"]
+    assert repo.mark_campaign_run_message_sending(first)
+    assert repo.mark_campaign_run_message_failed(first,error_text="Forbidden",render_mode="bot_api")
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s", (sid,))
+    repo.reset_stuck_campaign_scheduled_launches()
+    run = repo.get_campaign_run(batch["run_id"])
+    assert run["status"] == "failed"
+    assert run["targets_failed"] == 2 and run["finished_at"] is not None
+    assert repo.get_campaign_run_message(second)["render_mode"] == "reservation_cancelled"

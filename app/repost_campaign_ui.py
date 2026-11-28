@@ -2462,8 +2462,8 @@ def build_repost_campaign_schedule_preview_view(
         "• подготовит отчёт XLSX/CSV/TXT.\n\n"
         "Если всё верно — запланируйте запуск."
     )
-    can=bool(readiness.get('can_launch'))
-    epoch = int(scheduled_at_utc.timestamp())
+    can=bool(readiness.get('can_launch')) and scheduled_at_utc is not None
+    epoch = int(scheduled_at_utc.timestamp()) if can else 0
     digest = (scheduled_policy or {}).get("confirmation_digest")
     data = f"cs_ok:{rule_id}:{epoch}:{digest}" if digest else f"rule_repost_campaign_schedule_confirm:{rule_id}:{epoch}"
     rows=[[InlineKeyboardButton(text='✅ Запланировать запуск', callback_data=data)]] if can else []
