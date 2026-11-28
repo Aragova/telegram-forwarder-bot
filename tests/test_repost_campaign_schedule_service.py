@@ -30,6 +30,9 @@ class FR:
     def get_rule(self, rule_id):
         return self.rule
 
+    def get_saved_post(self, saved_post_id):
+        return {"id": saved_post_id, "content_json": {"kind": "text", "text": "Advertisement"}}
+
     def reset_stuck_campaign_scheduled_launches(self, **kw):
         now=datetime.now(timezone.utc)
         summary={"requeued": 0, "needs_review": 0}
@@ -394,3 +397,18 @@ def test_scheduled_launch_loop_propagates_stop_event_to_claim_boundary():
     asyncio.run(run_repost_campaign_scheduled_launch_loop(
         runtime=Probe(), stop_event=stop, interval_seconds=0.01, worker_id="w"
     ))
+
+
+
+def test_schedule_records_content_fingerprint_and_topic():
+    from app.repost_campaign_runtime_service import campaign_content_fingerprint
+
+    repo = FR()
+    repo.rule.target_thread_id = 42
+    svc = RepostCampaignScheduleService(repo=repo, campaign_runtime=RT())
+    res = svc.schedule_campaign_launch(
+        rule_id=1, scheduled_at_utc=datetime(2026, 5, 9, 15, 0, tzinfo=timezone.utc))
+    assert res.ok
+    preview = repo.rows[0]["preview"]
+    assert preview["main_target_thread_id"] == 42
+    assert preview["content_sha256"] == campaign_content_fingerprint(repo.get_saved_post(10))
