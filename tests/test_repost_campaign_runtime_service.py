@@ -72,6 +72,9 @@ class _FakeRepo:
             "delete_failed_total": 0,
         }
 
+    def list_basic_campaign_destination_blockers(self, **kwargs):
+        return []
+
     def reserve_basic_campaign_run(self, *, targets, require_clean_channel, launch_owner=None, **kwargs):
         self.last_reservation_requires_clean = require_clean_channel
         run_id = self.create_campaign_run(status="sending", targets_total=len(targets), **kwargs)
@@ -2104,3 +2107,39 @@ def test_atomic_batch_blocker_does_not_send_to_free_main_target():
     assert "№9" in result.error_text and "№77" in result.error_text
     assert not renderer.calls
     assert not repo.create_campaign_run_calls
+
+
+
+def test_legacy_topic_schedule_requires_review_instead_of_guessing_original_topic():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001", target_thread_id=42),
+                     saved_post={"content_json": {"kind": "text"}})
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(
+        rule_id=1, run_type="scheduled",
+        expected_schedule={"saved_post_id": 55, "show_seconds": 300,
+                           "preview_json": {"main_target_id": "-1001", "ready_extra_targets": []}},
+    ))
+    assert not result.ok
+    assert result.extra["legacy_topic_missing"]
+    assert "ID темы" in result.error_text
+    assert not renderer.calls
+    assert not repo.create_campaign_run_calls
+
+
+def test_manual_policy_reports_foreign_run_before_reservation():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001"),
+                     saved_post={"content_json": {"kind": "text"}})
+    repo.list_basic_campaign_destination_blockers = lambda **kw: [
+        {"target_id": "-1001", "target_thread_id": None, "rule_id": 9, "run_id": 77}
+    ]
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1))
+    assert not result.ok
+    assert result.extra["clean_channel_blocked"]
+    assert "№9" in result.error_text and "№77" in result.error_text
+    assert not repo.create_campaign_run_calls
+    assert not renderer.calls
