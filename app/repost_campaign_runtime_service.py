@@ -85,7 +85,7 @@ def build_telegram_message_url(*, target_id: int | str, message_id: int | None, 
     if target.startswith("-"):
         return f"https://t.me/c/{target.lstrip('-')}/{int(message_id)}"
     if target:
-        return f"https://t.me/{target}/{int(message_id)}"
+        return f"https://t.me/{target.lstrip('@')}/{int(message_id)}"
     return None
 
 
@@ -146,7 +146,7 @@ class RepostCampaignRuntimeService:
             raise ValueError("Invalid resolved Telegram peer")
         return canonical
 
-    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False):
+    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False):
         claim_kwargs = {"render_mode": None}
         if require_clean_channel:
             claim_kwargs["require_clean_channel"] = True
@@ -174,7 +174,13 @@ class RepostCampaignRuntimeService:
                 )
             claim_kwargs["canonical_target_id"] = canonical
             target_id = canonical
-        if not await run_db(self.repo.mark_campaign_run_message_sending,message_id,**claim_kwargs):
+        if distinguish_owner_loss:
+            claim_kwargs["distinguish_owner_loss"] = True
+        claim = await run_db(self.repo.mark_campaign_run_message_sending,message_id,**claim_kwargs)
+        if claim == "owner_lost":
+            return SavedPostRenderResult(False,"owner_lost",str(content.get("kind") or "text"),
+                error_text="Владение запуском потеряно")
+        if not claim:
             return SavedPostRenderResult(False,"blocked",str(content.get("kind") or "text"),
                 error_text="Предыдущая публикация не подтверждена или уже обрабатывается")
         intent = PublicationIntent(self.repo,str(message_id),kind="campaign",target_thread_id=thread_id)
@@ -620,6 +626,15 @@ class RepostCampaignRuntimeService:
         result = await self.delete_preview_messages(
             target_id=message["target_id"], message_ids=ids, render_mode=message.get("render_mode"),
         )
+        if not result.ok and len(ids) > 1:
+            # A batch failure does not establish which IDs remain; retry separately.
+            for mid in ids:
+                single = await self.delete_preview_messages(
+                    target_id=message["target_id"], message_ids=[mid], render_mode=message.get("render_mode"),
+                )
+                if not single.ok:
+                    return replace(single, rule_id=rule_id)
+            result = replace(result, ok=True, error_text=None)
         if result.ok and not await run_db(self.repo.mark_campaign_run_message_deleted, run_message_id):
             return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
                                                error_text="Статус предпросмотра изменился, требуется сверка")
@@ -647,8 +662,11 @@ class RepostCampaignRuntimeService:
                 delete_result = await self.deleter.delete_messages(target_id=target_id, message_ids=ids, render_mode=render_mode)
             else:
                 delete_result = await self.deleter.delete_message(target_id=target_id, message_id=ids[0], render_mode=render_mode)
-            if not getattr(delete_result, "ok", False):
-                error_text = getattr(delete_result, "error_text", None) or "Не удалось удалить предпросмотр"
+            error_text = getattr(delete_result, "error_text", None) or "Не удалось удалить предпросмотр"
+            # Only an exact missing-message result for one ID establishes absence;
+            # a missing chat, rights error or batch failure is not confirmation.
+            absent = len(ids) == 1 and "message to delete not found" in error_text.lower()
+            if not getattr(delete_result, "ok", False) and not absent:
                 self.logger.warning("REPOST_CAMPAIGN_PREVIEW_DELETE_FAILED | target_id=%s | message_ids=%s | error=%s", target_id, ids, error_text)
                 return RepostCampaignActionResult(
                     ok=False,
@@ -1311,7 +1329,10 @@ class RepostCampaignRuntimeService:
                 )
                 # Clean-channel policy was checked under all destination locks.
                 # A second check here could reject part of an already reserved run.
-                render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content)
+                render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content,
+                                                         distinguish_owner_loss=launch_owner is not None)
+                if render_result.method == "owner_lost":
+                    return owner_lost_result
                 any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
                 album_ids = list(getattr(render_result, "message_ids", None) or [])
                 is_album_without_ids = bool(render_result.ok and render_result.kind == "album" and not album_ids)
