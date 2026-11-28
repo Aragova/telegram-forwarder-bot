@@ -117,8 +117,10 @@ class RepostCampaignRuntimeService:
         self.telethon_client = telethon_client
         self.logger = logger_ or logging.getLogger("forwarder")
 
-    async def _send_claimed(self, message_id, target_id, thread_id, content):
+    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False):
         claim_kwargs = {"render_mode": None}
+        if require_clean_channel:
+            claim_kwargs["require_clean_channel"] = True
         if str(target_id).startswith("@"):
             # Resolve via the selected sender before claiming/sending; never trust
             # a peer ID extracted only from an unverified send response.
@@ -1112,6 +1114,10 @@ class RepostCampaignRuntimeService:
                 error_text="Параметры запланированной кампании изменились. Проверьте расписание.",
                 extra={"scheduled_snapshot_changed": True},
             )
+        require_clean_channel = (
+            manual_launch_policy.get("action") != "allow_forced"
+            if manual_launch_policy is not None else not ignore_active_placement_block
+        )
         run_id = await run_db(self.repo.create_campaign_run,
             rule_id=rule_id,
             saved_post_id=saved_post_id,
@@ -1175,7 +1181,8 @@ class RepostCampaignRuntimeService:
                 "REPOST_CAMPAIGN_LAUNCH_TARGET_SENDING | run_id=%s | target_kind=%s | target_id=%s",
                 run_id, target["target_kind"], target["target_id"]
             )
-            render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content)
+            render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content,
+                                                     require_clean_channel=require_clean_channel)
             any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
             album_ids = list(getattr(render_result, "message_ids", None) or [])
             is_album_without_ids = bool(render_result.ok and render_result.kind == "album" and not album_ids)
