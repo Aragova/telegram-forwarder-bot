@@ -424,6 +424,7 @@ class RepostCampaignScheduleService:
                                               error_text="Рекламный пост не найден")
         preview["main_target_id"] = readiness.get("main_target_id") or getattr(rule, "target_id", None)
         preview["main_target_thread_id"] = readiness.get("main_target_thread_id", getattr(rule, "target_thread_id", None))
+        preview["ready_extra_targets"] = readiness.get("ready_extra_targets") or []
         preview["content_sha256"] = campaign_content_fingerprint(saved_post)
         content = saved_post.get("content_json") or saved_post.get("content") or {}
         targets = [
