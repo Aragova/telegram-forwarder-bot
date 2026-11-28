@@ -11368,31 +11368,31 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
             return rows
 
-    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id: int, campaign_run_id: int) -> bool:
+    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id: int, campaign_run_id: int, *, owner: dict[str, Any] | None = None) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s AND status='processing' AND (campaign_run_id IS NULL OR campaign_run_id=%s)", (int(campaign_run_id), int(scheduled_launch_id), int(campaign_run_id)))
+                cur.execute("UPDATE campaign_scheduled_launches SET campaign_run_id=%s, updated_at=NOW() WHERE id=%s AND status='processing' AND (campaign_run_id IS NULL OR campaign_run_id=%s) AND (NOT %s OR (locked_by=%s AND (campaign_run_id=%s OR (campaign_run_id IS NULL AND locked_at=%s))))", (int(campaign_run_id), int(scheduled_launch_id), int(campaign_run_id), owner is not None, (owner or {}).get("worker_id"), int(campaign_run_id), (owner or {}).get("locked_at")))
                 ok=cur.rowcount>0
             conn.commit(); return ok
 
-    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id: int, *, campaign_run_id: int) -> bool:
+    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id: int, *, campaign_run_id: int, owner: dict[str, Any] | None = None) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE campaign_scheduled_launches SET status='launched', campaign_run_id=%s, launched_at=NOW(), locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE id=%s AND status='processing'", (int(campaign_run_id), int(scheduled_launch_id)))
+                cur.execute("UPDATE campaign_scheduled_launches SET status='launched', campaign_run_id=%s, launched_at=NOW(), locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE id=%s AND status='processing' AND (NOT %s OR (locked_by=%s AND campaign_run_id=%s AND locked_at>clock_timestamp()-INTERVAL '300 seconds'))", (int(campaign_run_id), int(scheduled_launch_id), owner is not None, (owner or {}).get("worker_id"), int(campaign_run_id)))
                 ok=cur.rowcount>0
             conn.commit(); return ok
 
-    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id: int, *, error_text: str) -> bool:
+    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id: int, *, error_text: str, owner: dict[str, Any] | None = None) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE campaign_scheduled_launches SET status='failed', failed_at=NOW(), error_text=%s, locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE id=%s AND status IN ('processing','scheduled')", (error_text, int(scheduled_launch_id)))
+                cur.execute("UPDATE campaign_scheduled_launches SET status='failed', failed_at=NOW(), error_text=%s, locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE id=%s AND status IN ('processing','scheduled') AND (NOT %s OR (status='processing' AND locked_by=%s AND locked_at=%s AND campaign_run_id IS NULL))", (error_text, int(scheduled_launch_id), owner is not None, (owner or {}).get("worker_id"), (owner or {}).get("locked_at")))
                 ok=cur.rowcount>0
             conn.commit(); return ok
 
-    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id: int, *, error_text: str, campaign_run_id: int | None = None) -> bool:
+    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id: int, *, error_text: str, campaign_run_id: int | None = None, owner: dict[str, Any] | None = None) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE campaign_scheduled_launches SET status='needs_review', failed_at=NOW(), error_text=%s, campaign_run_id=COALESCE(%s, campaign_run_id), locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE id=%s AND status='processing'", (error_text, campaign_run_id, int(scheduled_launch_id)))
+                cur.execute("UPDATE campaign_scheduled_launches SET status='needs_review', failed_at=NOW(), error_text=%s, campaign_run_id=COALESCE(%s, campaign_run_id), locked_at=NULL, locked_by=NULL, updated_at=NOW() WHERE id=%s AND status='processing' AND (NOT %s OR (locked_by=%s AND ((campaign_run_id IS NULL AND %s::bigint IS NULL AND locked_at=%s) OR campaign_run_id=%s)))", (error_text, campaign_run_id, int(scheduled_launch_id), owner is not None, (owner or {}).get("worker_id"), campaign_run_id, (owner or {}).get("locked_at"), campaign_run_id))
                 ok=cur.rowcount>0
             conn.commit(); return ok
 
@@ -11409,6 +11409,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         next_retry_at: str,
         reason: str | None = None,
         policy_snapshot: dict[str, Any] | None = None,
+        owner: dict[str, Any] | None = None,
     ) -> bool:
         with self.connect() as conn:
             with conn.cursor() as cur:
@@ -11427,13 +11428,14 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     WHERE id = %s
                       AND status IN ('scheduled', 'processing', 'waiting_clean_channel')
                       AND campaign_run_id IS NULL
+                      AND (NOT %s OR (status='processing' AND locked_by=%s AND locked_at=%s))
                     RETURNING id
                     """,
                     (
                         next_retry_at,
                         self._clean_channel_wait_reason(reason),
                         _json_dumps(policy_snapshot),
-                        int(scheduled_launch_id),
+                        int(scheduled_launch_id), owner is not None, (owner or {}).get('worker_id'), (owner or {}).get('locked_at'),
                     ),
                 )
                 row = cur.fetchone()
