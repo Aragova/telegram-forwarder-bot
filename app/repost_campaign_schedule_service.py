@@ -5,6 +5,7 @@ from app.runtime_utils import run_db
 import asyncio
 import logging
 import os
+from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -462,6 +463,11 @@ class RepostCampaignScheduleService:
             top_time_enabled_snapshot=bool(top_time_snapshot["enabled"]),
             top_time_seconds_snapshot=int(top_time_snapshot["seconds"]),
         )
+        if not scheduled_launch_id:
+            return RepostCampaignActionResult(
+                ok=False, action="schedule_campaign_launch", rule_id=rule_id,
+                error_text="Не удалось сохранить расписание. Если этот слот уже занят другим снимком, отмените прежнее расписание и создайте новое.",
+            )
         extra = {
             "scheduled_launch_id": scheduled_launch_id,
             "scheduled_at": scheduled_at_utc.isoformat(),
@@ -497,12 +503,15 @@ class RepostCampaignScheduleService:
             )
         if stop_event is not None and stop_event.is_set():
             return {"claimed": 0}
-        claimed = await run_db(self.repo.claim_due_campaign_scheduled_launches, now_iso=campaign_schedule_now_utc().isoformat(), worker_id=worker_id, limit=limit)
+        claim_worker = f"{worker_id}:{uuid4().hex}"
+        claimed = await run_db(self.repo.claim_due_campaign_scheduled_launches, now_iso=campaign_schedule_now_utc().isoformat(), worker_id=claim_worker, limit=limit)
 
         for row in claimed:
             rule_id = int(row["rule_id"])
             scheduled_launch_id = int(row["id"])
             created_by = row.get("created_by")
+            owner = {"id": scheduled_launch_id, "worker_id": claim_worker,
+                     "locked_at": row.get("locked_at"), "ttl_seconds": CAMPAIGN_SCHEDULE_STUCK_SECONDS}
             scheduled_at_utc = _coerce_schedule_datetime_utc(row.get("scheduled_at"))
             policy_state = await run_db(self.build_scheduled_launch_policy_state,
                 rule_id=rule_id,
@@ -521,7 +530,7 @@ class RepostCampaignScheduleService:
 
             if policy_state.get("ok") is False or action == "policy_error":
                 await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                    scheduled_launch_id,
+                    scheduled_launch_id, owner=owner,
                     error_text="Не удалось проверить Чистый канал перед запуском",
                     campaign_run_id=None,
                 )
@@ -534,13 +543,13 @@ class RepostCampaignScheduleService:
 
             if action == "base_block" and (policy_state.get("base_readiness") or {}).get("snapshot_error"):
                 await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                    scheduled_launch_id,
+                    scheduled_launch_id, owner=owner,
                     error_text=policy_state["base_readiness"]["snapshot_error"],
                 )
                 continue
             if action == "base_block" or policy_state.get("can_schedule") is not True:
                 await run_db(self.repo.mark_campaign_scheduled_launch_failed,
-                    scheduled_launch_id,
+                    scheduled_launch_id, owner=owner,
                     error_text="Кампания не готова к запуску в момент старта",
                 )
                 self.logger.warning(
@@ -555,7 +564,7 @@ class RepostCampaignScheduleService:
                 attempt_count = _campaign_schedule_clean_channel_attempt_count(row)
                 if attempt_count >= CAMPAIGN_SCHEDULE_CLEAN_CHANNEL_MAX_ATTEMPTS:
                     await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                        scheduled_launch_id,
+                        scheduled_launch_id, owner=owner,
                         error_text="Запуск слишком долго ждёт чистый канал",
                         campaign_run_id=None,
                     )
@@ -568,7 +577,7 @@ class RepostCampaignScheduleService:
 
                 next_retry_at = _campaign_schedule_clean_channel_next_retry_at()
                 await run_db(self.repo.mark_campaign_scheduled_launch_waiting_clean_channel,
-                    scheduled_launch_id,
+                    scheduled_launch_id, owner=owner,
                     next_retry_at=next_retry_at.isoformat(),
                     reason=_campaign_schedule_clean_channel_wait_reason(policy_state),
                     policy_snapshot=policy_state,
@@ -584,7 +593,7 @@ class RepostCampaignScheduleService:
 
             if action not in {"allow", "schedule_with_overlap_warning"}:
                 await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                    scheduled_launch_id,
+                    scheduled_launch_id, owner=owner,
                     error_text="Неизвестное состояние проверки Чистого канала",
                     campaign_run_id=None,
                 )
@@ -606,7 +615,7 @@ class RepostCampaignScheduleService:
                 captured_run_id = int(campaign_run_id)
                 if not self.repo.set_campaign_scheduled_launch_campaign_run_id(
                     scheduled_launch_id,
-                    int(campaign_run_id),
+                    int(campaign_run_id), owner=owner,
                 ):
                     raise RuntimeError("Не удалось привязать запуск к расписанию")
 
@@ -619,14 +628,16 @@ class RepostCampaignScheduleService:
                     ignore_active_placement_block=(action == "schedule_with_overlap_warning"),
                     top_time_snapshot=top_time_snapshot,
                     expected_schedule=row,
-                    launch_owner={"id": scheduled_launch_id, "worker_id": worker_id, "locked_at": row.get("locked_at"), "ttl_seconds": 300},
+                    launch_owner=owner,
                 )
             except Exception as exc:
                 current = await run_db(self.repo.get_campaign_scheduled_launch, scheduled_launch_id) or {}
-                run_id = int(current.get("campaign_run_id") or captured_run_id or 0)
+                if current.get("locked_by") and current["locked_by"] != claim_worker:
+                    continue
+                run_id = int(captured_run_id or current.get("campaign_run_id") or 0)
                 if run_id:
                     await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                        scheduled_launch_id,
+                        scheduled_launch_id, owner=owner,
                         error_text=str(exc) or "Запуск прерван после создания campaign_run",
                         campaign_run_id=run_id,
                     )
@@ -637,7 +648,7 @@ class RepostCampaignScheduleService:
                     )
                 else:
                     await run_db(self.repo.mark_campaign_scheduled_launch_failed,
-                        scheduled_launch_id,
+                        scheduled_launch_id, owner=owner,
                         error_text=str(exc) or "Ошибка запуска",
                     )
                 continue
@@ -647,18 +658,18 @@ class RepostCampaignScheduleService:
                 continue
             run_id = int(((result.extra or {}) if result else {}).get("campaign_run_id") or captured_run_id or 0)
             if result and result.ok and run_id and (result.extra or {}).get("final_status") != "partial":
-                await run_db(self.repo.mark_campaign_scheduled_launch_launched, scheduled_launch_id, campaign_run_id=run_id)
+                await run_db(self.repo.mark_campaign_scheduled_launch_launched, scheduled_launch_id, owner=owner, campaign_run_id=run_id)
             elif result and (result.extra or {}).get("scheduled_snapshot_changed") and not run_id:
                 await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                    scheduled_launch_id, error_text=result.error_text or "Параметры кампании изменились")
+                    scheduled_launch_id, owner=owner, error_text=result.error_text or "Параметры кампании изменились")
             elif result and _is_scheduled_launch_blocked_by_clean_channel_result(result) and not run_id:
                 if _campaign_schedule_clean_channel_attempt_count(row) >= CAMPAIGN_SCHEDULE_CLEAN_CHANNEL_MAX_ATTEMPTS:
                     await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                        scheduled_launch_id, error_text=result.error_text or "Запуск слишком долго ждёт чистый канал")
+                        scheduled_launch_id, owner=owner, error_text=result.error_text or "Запуск слишком долго ждёт чистый канал")
                     continue
                 next_retry_at = _campaign_schedule_clean_channel_next_retry_at()
                 await run_db(self.repo.mark_campaign_scheduled_launch_waiting_clean_channel,
-                    scheduled_launch_id,
+                    scheduled_launch_id, owner=owner,
                     next_retry_at=next_retry_at.isoformat(),
                     reason=result.error_text or "Чистый канал занят активной рекламой",
                     policy_snapshot={
@@ -676,7 +687,7 @@ class RepostCampaignScheduleService:
                 )
             elif run_id:
                 await run_db(self.repo.mark_campaign_scheduled_launch_needs_review,
-                    scheduled_launch_id,
+                    scheduled_launch_id, owner=owner,
                     error_text=(result.error_text if result else None) or "Запуск прерван после создания campaign_run",
                     campaign_run_id=run_id,
                 )
@@ -686,7 +697,7 @@ class RepostCampaignScheduleService:
                     run_id,
                 )
             else:
-                await run_db(self.repo.mark_campaign_scheduled_launch_failed, scheduled_launch_id, error_text=result.error_text if result else "Ошибка запуска")
+                await run_db(self.repo.mark_campaign_scheduled_launch_failed, scheduled_launch_id, owner=owner, error_text=result.error_text if result else "Ошибка запуска")
 
         return {"claimed": len(claimed)}
 
