@@ -929,6 +929,63 @@ class RepostCampaignRuntimeService:
         await run_db(self.repo.update_campaign_run_status, run_id, status=status, render_mode=last_render_mode, targets_success=targets_success, targets_failed=targets_failed, error_text=error_text, report={"scheduled_post_id": scheduled_post_id, "launch_source": "vip_scheduled_post", "targets_total": len(targets), "targets_success": targets_success, "targets_failed": targets_failed, "run_type": run_type}, finish=True)
         return RepostCampaignActionResult(ok=status in {"sent", "partial"}, action="launch_campaign_from_snapshot", rule_id=rule_id, saved_post_id=saved_post_id, error_text=(error_text or "Не удалось запустить запланированный пост") if status == "failed" else None, extra={"campaign_run_id": run_id, "scheduled_post_id": scheduled_post_id, "status": status, "targets_total": len(targets), "targets_success": targets_success, "targets_failed": targets_failed})
 
+    def _load_campaign_schedule_snapshot(self, *, rule_id: int, expected_schedule: dict[str, Any]):
+        """Read only the approved snapshot; current rule existence and mode remain safety gates."""
+        try:
+            preview = expected_schedule["preview_json"]
+            snapshot = preview["launch_snapshot"]
+            if snapshot["version"] != 1 or not isinstance(snapshot["content"], dict):
+                raise ValueError("snapshot version/content")
+            if int(expected_schedule.get("rule_id", rule_id)) != rule_id:
+                raise ValueError("snapshot rule")
+            post_id = int(expected_schedule["saved_post_id"])
+            show_seconds = int(expected_schedule["show_seconds"])
+            if post_id <= 0 or show_seconds <= 0:
+                raise ValueError("snapshot duration/post")
+            rule = self.repo.get_rule(rule_id)
+            if not rule or str(getattr(rule, "mode", "") or "").lower() != "repost":
+                return None, "Правило удалено или режим репоста выключен"
+            if not self.repo.get_saved_post(post_id):
+                return None, "Запланированный рекламный пост удалён или архивирован"
+            content = snapshot["content"]
+            if campaign_content_fingerprint({"content_json": content}) != preview["content_sha256"]:
+                raise ValueError("snapshot content fingerprint")
+            raw_targets = snapshot["targets"]
+            if not isinstance(raw_targets, list) or not raw_targets:
+                raise ValueError("snapshot targets")
+            if any(not isinstance(t, dict) or str(int(t["target_id"])) != str(t["target_id"])
+                   or int(t["target_id"]) == 0 or t.get("target_kind") not in {"main", "extra"}
+                   for t in raw_targets):
+                raise ValueError("snapshot target identity")
+            targets = self._normalize_snapshot_targets(rule=rule, targets_snapshot=raw_targets)
+            if len([t for t in targets if t["target_kind"] == "main"]) != 1:
+                raise ValueError("snapshot main target")
+            if not _scheduled_snapshot_matches(
+                expected_schedule, saved_post_id=post_id, show_seconds=show_seconds,
+                saved_post={"content_json": content}, targets=targets,
+            ):
+                raise ValueError("snapshot target fingerprint")
+            return (rule, {"id": post_id, "content_json": content}, post_id, show_seconds, targets), None
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None, "Сохранённые параметры расписания повреждены. Проверьте расписание."
+
+    def build_campaign_snapshot_readiness(self, *, rule_id: int, expected_schedule: dict[str, Any]) -> dict[str, Any]:
+        loaded, error = self._load_campaign_schedule_snapshot(rule_id=rule_id, expected_schedule=expected_schedule)
+        if loaded is None:
+            return {"can_launch": False, "snapshot_error": error}
+        _, _, post_id, show_seconds, targets = loaded
+        blockers = self.repo.list_basic_campaign_destination_blockers(
+            rule_id=rule_id, saved_post_id=post_id, targets=targets, require_clean_channel=True,
+        )
+        return {
+            "ok": True, "can_launch": True, "saved_post_id": post_id, "show_seconds": show_seconds,
+            "main_target_id": targets[0]["target_id"], "main_target_thread_id": targets[0]["target_thread_id"],
+            "ready_extra_targets": targets[1:], "will_send_total": len(targets), "will_skip_total": 0,
+            "extra_ready": len(targets)-1, "extra_paused": 0, "extra_problem": 0,
+            "destination_blockers": blockers,
+            "warnings": [campaign_destination_blocker_text(b) for b in blockers],
+        }
+
     async def launch_campaign_now(
         self,
         *,
@@ -943,6 +1000,8 @@ class RepostCampaignRuntimeService:
         launch_owner: dict[str, Any] | None = None,
     ) -> RepostCampaignActionResult:
         manual_launch_policy: dict[str, Any] | None = None
+        preview = (expected_schedule or {}).get("preview_json") or {}
+        has_snapshot = run_type == "scheduled" and isinstance(preview, dict) and "launch_snapshot" in preview
         if run_type == "manual":
             manual_launch_policy = await run_db(self.build_manual_launch_policy_state,
                 rule_id=rule_id,
@@ -1037,8 +1096,12 @@ class RepostCampaignRuntimeService:
                 run_type == "scheduled" and bool(settings and settings.get("ok"))
                 and settings.get("enabled") is False
             )
-            readiness = await run_db(self.build_campaign_launch_readiness, rule_id=rule_id,
-                                     include_active_placement_block=not ignore_active_placement_block)
+            if has_snapshot:
+                readiness = await run_db(self.build_campaign_snapshot_readiness, rule_id=rule_id,
+                                         expected_schedule=expected_schedule)
+            else:
+                readiness = await run_db(self.build_campaign_launch_readiness, rule_id=rule_id,
+                                         include_active_placement_block=not ignore_active_placement_block)
 
         if run_type != "manual" and not ignore_active_placement_block and (readiness.get("active_placement") or int(readiness.get("delete_failed") or 0) > 0):
             return RepostCampaignActionResult(
@@ -1059,19 +1122,28 @@ class RepostCampaignRuntimeService:
                 action="launch_campaign",
                 rule_id=rule_id,
                 saved_post_id=readiness.get("saved_post_id"),
-                error_text="Кампания не готова к запуску",
+                error_text=readiness.get("snapshot_error") or "Кампания не готова к запуску",
                 extra={
+                    "scheduled_snapshot_changed": bool(readiness.get("snapshot_error")),
                     "launch_readiness": readiness,
                     "block_reasons": readiness.get("block_reasons") or [],
                     "warnings": readiness.get("warnings") or [],
                 },
             )
-        loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="launch_campaign")
-        if isinstance(loaded, RepostCampaignActionResult):
-            return loaded
-        rule, saved_post = loaded
-        saved_post_id = int(getattr(rule, "repost_campaign_saved_post_id"))
-        show_seconds = int(getattr(rule, "repost_campaign_show_seconds", 0) or 0)
+        if has_snapshot:
+            loaded, error = await run_db(self._load_campaign_schedule_snapshot, rule_id=rule_id,
+                                        expected_schedule=expected_schedule)
+            if loaded is None:
+                return RepostCampaignActionResult(ok=False, action="launch_campaign", rule_id=rule_id,
+                    error_text=error, extra={"scheduled_snapshot_changed": True})
+            rule, saved_post, saved_post_id, show_seconds, targets = loaded
+        else:
+            loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="launch_campaign")
+            if isinstance(loaded, RepostCampaignActionResult):
+                return loaded
+            rule, saved_post = loaded
+            saved_post_id = int(getattr(rule, "repost_campaign_saved_post_id"))
+            show_seconds = int(getattr(rule, "repost_campaign_show_seconds", 0) or 0)
         if top_time_snapshot is None:
             top_time_snapshot = self._build_top_time_snapshot_from_rule(rule)
         else:
@@ -1088,32 +1160,36 @@ class RepostCampaignRuntimeService:
                 error_text="Срок показа не задан",
             )
 
-        main_key = (str(getattr(rule, "target_id", "")), getattr(rule, "target_thread_id", None))
-        targets: list[dict[str, Any]] = [{
-            "target_kind": "main",
-            "target_id": main_key[0],
-            "target_thread_id": main_key[1],
-            "target_title": getattr(rule, "target_title", None) or "Основной канал",
-        }]
-        seen = {main_key}
-        extra_targets = readiness.get("ready_extra_targets") or []
-        for row in extra_targets:
-            key = (str(row.get("target_id") or ""), row.get("target_thread_id"))
-            if key in seen:
-                self.logger.info(
-                    "REPOST_CAMPAIGN_TARGET_DUPLICATE_SKIPPED | rule_id=%s | target_id=%s | target_thread_id=%s | target_kind=%s | target_title=%s",
-                    rule_id, key[0], key[1], "extra", row.get("title") or row.get("target_id"),
-                )
-                continue
-            seen.add(key)
-            targets.append({
-                "target_kind": "extra",
-                "target_id": key[0],
-                "target_thread_id": key[1],
-                "target_title": row.get("title") or row.get("target_id"),
-            })
+        if not has_snapshot:
+            main_key = (str(getattr(rule, "target_id", "")), getattr(rule, "target_thread_id", None))
+            targets: list[dict[str, Any]] = [{
+                "target_kind": "main",
+                "target_id": main_key[0],
+                "target_thread_id": main_key[1],
+                "target_title": getattr(rule, "target_title", None) or "Основной канал",
+            }]
+            seen = {main_key}
+            extra_targets = readiness.get("ready_extra_targets") or []
+            for row in extra_targets:
+                key = (str(row.get("target_id") or ""), row.get("target_thread_id"))
+                if key in seen:
+                    self.logger.info(
+                        "REPOST_CAMPAIGN_TARGET_DUPLICATE_SKIPPED | rule_id=%s | target_id=%s | target_thread_id=%s | target_kind=%s | target_title=%s",
+                        rule_id, key[0], key[1], "extra", row.get("title") or row.get("target_id"),
+                    )
+                    continue
+                seen.add(key)
+                targets.append({
+                    "target_kind": "extra",
+                    "target_id": key[0],
+                    "target_thread_id": key[1],
+                    "target_title": row.get("title") or row.get("target_id"),
+                })
 
-        if expected_schedule is not None and not _scheduled_snapshot_matches(
+        else:
+            main_key = (targets[0]['target_id'], targets[0]['target_thread_id'])
+
+        if expected_schedule is not None and not has_snapshot and not _scheduled_snapshot_matches(
             expected_schedule, saved_post_id=saved_post_id, show_seconds=show_seconds,
             saved_post=saved_post, targets=targets,
         ):
@@ -1595,6 +1671,7 @@ class RepostCampaignRuntimeService:
             "saved_post_exists": saved_post_exists,
             "show_seconds": show_seconds,
             "main_target_id": str(main_target_id) if main_target_id else None,
+            "main_target_thread_id": getattr(rule, "target_thread_id", None),
             "main_target_ready": main_target_ready,
             "main_targets_count": main_targets_count,
             "extra_total": len(targets),
