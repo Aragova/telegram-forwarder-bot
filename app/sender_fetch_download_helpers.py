@@ -11,6 +11,7 @@ from .transport_policy import TransportRateLimited
 from .transport import TelethonTransportProxy
 
 from .config import settings
+from .local_bot_api_video_download import try_local_bot_api_video
 from .runtime_utils import run_db
 from . import sender_primitives as _sender_primitives
 
@@ -169,13 +170,23 @@ class SenderFetchDownloadHelpers:
             if client is None:
                 logger.warning("Telethon клиент недоступен для скачивания медиа")
                 return None
-            owns_staging = isinstance(client, TelethonTransportProxy)
-            download = client.download_source_video if owns_staging else client.download_media
-            file_path = await download(
-                message,
-                file=str(download_target_path),
+            owns_staging = True
+            file_path = await try_local_bot_api_video(
+                self.owner, client, message, download_target_path,
+                rule_id=rule_id, source_channel=source_channel,
+                source_message_id=source_message_id, delivery_id=delivery_id,
                 progress_callback=progress_callback,
             )
+            transport = "local_bot_api" if file_path else "telethon"
+            logger.info("VIDEO_DOWNLOAD_ROUTE | delivery_id=%s | transport=%s", delivery_id, transport)
+            if not file_path:
+                owns_staging = isinstance(client, TelethonTransportProxy)
+                download = client.download_source_video if owns_staging else client.download_media
+                file_path = await download(
+                    message,
+                    file=str(download_target_path),
+                    progress_callback=progress_callback,
+                )
 
             if not file_path:
                 logger.warning("Не удалось скачать исходное видео: путь не получен")
@@ -235,6 +246,7 @@ class SenderFetchDownloadHelpers:
                             "source_message_id": source_message_id,
                             "stage": "download",
                             "file_path": str(path),
+                            "transport": transport,
                             "downloaded_bytes": file_size,
                             "total_bytes": file_size,
                             "downloaded_human": _format_bytes_ru(file_size),

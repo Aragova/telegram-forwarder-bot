@@ -1,0 +1,167 @@
+"""Prefer the measured local Bot API route when explicitly configured.
+
+The intermediate message is NOT a delivery. Only an isolated owner-controlled
+channel may be used. Never return or remove the Bot API server's borrowed file.
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from aiogram.exceptions import TelegramRetryAfter
+from telethon.errors import FloodWaitError
+
+from .config import settings
+from .delivery_job_fence import assert_delivery_job_current
+from .parallel_video_download import copy_local_video_to_owned_path
+from .runtime_utils import run_db
+from .send_intent import current_publication_intent
+from .transport_policy import TransportRateLimited
+
+logger = logging.getLogger("forwarder")
+MAX_LOCAL_VIDEO_BYTES = 2_000_000_000
+
+
+def _local_endpoint(bot):
+    api = getattr(getattr(bot, "session", None), "api", None)
+    if not getattr(api, "is_local", False):
+        return False
+    url = urlsplit(getattr(api, "base", ""))
+    return url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"}
+
+
+def _eligible_rule(db, rule_id, staging):
+    rules = db.get_all_rules()
+    if any(str(staging) in (str(r.source_id), str(r.target_id)) for r in rules):
+        return False
+    if any(str(c["channel_id"]) == str(staging) for c in db.get_channels()):
+        return False
+    rule = next((r for r in rules if r.id == rule_id), None)
+    if rule is None or rule.created_by != settings.admin_id:
+        return False
+    tenant = db.get_tenant_by_admin(settings.admin_id)
+    return bool(tenant and db.get_rule_tenant_id(rule_id) == tenant["id"])
+
+
+async def _verify_staging(bot, reader, staging):
+    chat = await bot.get_chat(staging, request_timeout=15)
+    if (
+        chat.type != "channel" or chat.username
+        or getattr(chat, "active_usernames", None)
+        or not getattr(chat, "has_protected_content", False)
+        or not 0 < (getattr(chat, "message_auto_delete_time", None) or 0) <= 86400
+    ):
+        return False
+    if await bot.get_chat_member_count(staging, request_timeout=15) != 2:
+        return False
+    user = await reader.get_me()
+    creator = await bot.get_chat_member(staging, user.id, request_timeout=15)
+    member = await bot.get_chat_member(staging, bot.id, request_timeout=15)
+    return (
+        creator.status == "creator"
+        and member.status == "administrator"
+        and member.can_post_messages
+        and member.can_delete_messages
+    )
+
+
+async def _borrow_cache_path(bot, reader, staging, source, message, document):
+    staged = None
+    try:
+        await assert_delivery_job_current()
+        forwarded = await bot.forward_message(
+            chat_id=staging, from_chat_id=source, message_id=message.id,
+            disable_notification=True, protect_content=True, request_timeout=30,
+        )
+        staged = forwarded.message_id
+        media = forwarded.video or forwarded.document
+        if media is None or media.file_size != document.size:
+            return None
+        # Compare the actual forwarded Telegram document identity, not just size:
+        # the source could have been edited between the original read and forward.
+        checked = await reader.get_messages(staging, ids=staged)
+        if getattr(getattr(checked, "document", None), "id", None) != document.id:
+            return None
+        await assert_delivery_job_current()
+        result = await bot.get_file(media.file_id, request_timeout=900)
+        if not result.file_path:
+            return None
+        path = Path(result.file_path)
+        if not path.is_absolute() or not path.is_file() or path.stat().st_size != document.size:
+            return None
+        return path
+    finally:
+        if staged is not None:
+            try:
+                if not await bot.delete_message(staging, staged, request_timeout=15):
+                    logger.warning("VIDEO_LOCAL_BOT_API_STAGING_DELETE_FAILED | message_id=%s", staged)
+            except Exception as exc:
+                # The channel must have auto-delete enabled, also covering an
+                # uncertain forward result or process crash.
+                logger.warning(
+                    "VIDEO_LOCAL_BOT_API_STAGING_DELETE_FAILED | message_id=%s | error_type=%s",
+                    staged, type(exc).__name__,
+                )
+
+
+async def try_local_bot_api_video(owner, reader, message, target, *,
+                                  rule_id, source_channel, source_message_id,
+                                  delivery_id, progress_callback):
+    """Return an owned path, or None to use Telethon. Explicit waits defer."""
+    document = getattr(message, "document", None)
+    size = getattr(document, "size", None)
+    if not isinstance(size, int) or not 0 < size <= MAX_LOCAL_VIDEO_BYTES:
+        return None
+    if current_publication_intent() is not None or rule_id is None:
+        return None
+    bot = getattr(owner, "bot", None)
+    configured = settings.video_download_bot_api_staging_chat_id
+    if not configured or bot is None or reader is None:
+        return None
+    if not _local_endpoint(bot) or getattr(message, "noforwards", False):
+        return None
+    try:
+        staging, source = int(configured), int(source_channel)
+    except (TypeError, ValueError):
+        return None
+    if (
+        staging >= 0 or staging == source
+        or source != getattr(message, "chat_id", None)
+        or source_message_id != getattr(message, "id", None)
+        or not isinstance(getattr(document, "id", None), int)
+    ):
+        return None
+
+    try:
+        if not await run_db(_eligible_rule, owner.db, rule_id, staging):
+            return None
+        if not await _verify_staging(bot, reader, staging):
+            logger.warning("VIDEO_LOCAL_BOT_API_STAGING_UNSAFE | delivery_id=%s", delivery_id)
+            return None
+        logger.info("VIDEO_LOCAL_BOT_API_START | delivery_id=%s | bytes=%s", delivery_id, size)
+        source_path = await _borrow_cache_path(bot, reader, staging, source, message, document)
+    except (TransportRateLimited, FloodWaitError):
+        raise
+    except TelegramRetryAfter as exc:
+        raise TransportRateLimited(
+            retry_after_seconds=max(1, int(exc.retry_after)), backend="bot",
+            op_name="get_file", key="local_video_download",
+        ) from exc
+    except Exception as exc:
+        logger.info(
+            "VIDEO_LOCAL_BOT_API_FALLBACK | delivery_id=%s | error_type=%s",
+            delivery_id, type(exc).__name__,
+        )
+        return None
+    if source_path is None:
+        logger.info("VIDEO_LOCAL_BOT_API_FALLBACK | delivery_id=%s | reason=unverified_file", delivery_id)
+        return None
+
+    # Filesystem errors in our own transaction must not trigger a second large
+    # download (e.g. a full disk). No operation deletes the borrowed API cache.
+    await assert_delivery_job_current()
+    path = await copy_local_video_to_owned_path(source_path, target, size)
+    if progress_callback is not None:
+        progress_callback(size, size)
+    return path

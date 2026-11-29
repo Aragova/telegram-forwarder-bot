@@ -6,6 +6,7 @@ import contextvars
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
 from contextlib import contextmanager, suppress
@@ -485,6 +486,25 @@ async def _download_atomic(client, message, document, path, progress_callback, p
                     progress_callback(0, document.size)
                 if not await _download_legacy(client, message, output, progress_callback):
                     return None
+        await _file_io(output.publish, expected_size)
+        completed = True
+        return str(path)
+    finally:
+        if not completed:
+            try:
+                await _file_io(output.cleanup)
+            except Exception:
+                logger.exception("VIDEO_DOWNLOAD_PARTIAL_CLEANUP_FAILED")
+
+
+async def copy_local_video_to_owned_path(source: Path, path: Path, expected_size: int):
+    """Read a borrowed Bot API cache file into the existing owned transaction."""
+    output = _TemporaryDownload(path)
+    completed = False
+    try:
+        await _file_io(output.open)
+        partial = await _file_io(output.prepare_legacy)
+        await _file_io(shutil.copyfile, source, partial)
         await _file_io(output.publish, expected_size)
         completed = True
         return str(path)

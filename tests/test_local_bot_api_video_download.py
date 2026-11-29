@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+from app import local_bot_api_video_download as local
+
+
+class FakeBot:
+    id = 5
+    session = NS(api=NS(is_local=True, base="http://127.0.0.1:8081/bot{token}/{method}"))
+
+    def __init__(self, cache):
+        self.cache = cache
+        self.calls = []
+        self.member_count = 2
+        self.media_size = 3
+
+    async def get_chat(self, *args, **kwargs):
+        return NS(type="channel", username=None, has_protected_content=True,
+                  message_auto_delete_time=86400)
+
+    async def get_chat_member_count(self, *args, **kwargs):
+        return self.member_count
+
+    async def get_chat_member(self, chat, user, **kwargs):
+        if user == 10:
+            return NS(status="creator")
+        return NS(status="administrator", can_post_messages=True, can_delete_messages=True)
+
+    async def forward_message(self, **kwargs):
+        self.calls.append(("forward", kwargs))
+        return NS(message_id=8, video=NS(file_id="id", file_size=self.media_size), document=None)
+
+    async def get_file(self, *args, **kwargs):
+        self.calls.append(("get_file", args))
+        return NS(file_path=str(self.cache))
+
+    async def delete_message(self, *args, **kwargs):
+        self.calls.append(("delete", args))
+        return True
+
+
+class FakeReader:
+    document_id = 42
+
+    async def get_me(self):
+        return NS(id=10)
+
+    async def get_messages(self, chat, ids):
+        return NS(document=NS(id=self.document_id))
+
+
+class FakeDb:
+    def get_all_rules(self):
+        return [NS(id=2, created_by=10, source_id="-100111", target_id="-100333")]
+
+    def get_channels(self):
+        return []
+
+    def get_tenant_by_admin(self, admin):
+        return {"id": 1}
+
+    def get_rule_tenant_id(self, rule):
+        return 1
+
+
+@pytest.fixture
+def setup(monkeypatch, tmp_path):
+    monkeypatch.setattr(local.settings, "video_download_bot_api_staging_chat_id", "-100222")
+    monkeypatch.setattr(local.settings, "admin_id", 10)
+    cache = tmp_path / "bot-cache.mp4"
+    cache.write_bytes(b"abc")
+    target = tmp_path / "owned.mp4"
+    bot = FakeBot(cache)
+    reader = FakeReader()
+    owner = NS(bot=bot, db=FakeDb())
+    message = NS(id=9, chat_id=-100111, document=NS(id=42, size=3))
+    return owner, reader, message, target
+
+
+def execute(setup, **kwargs):
+    owner, reader, message, target = setup
+    return asyncio.run(local.try_local_bot_api_video(
+        owner, reader, message, target,
+        rule_id=2, source_channel="-100111", source_message_id=9,
+        delivery_id=1, progress_callback=kwargs.get("progress"),
+    ))
+
+
+def test_uses_owned_copy_and_deletes_only_intermediate_message(setup):
+    owner, _, _, target = setup
+    progress = []
+    assert execute(setup, progress=lambda *args: progress.append(args)) == str(target)
+    assert target.read_bytes() == b"abc"
+    assert progress == [(3, 3)]
+    assert [call[0] for call in owner.bot.calls] == ["forward", "get_file", "delete"]
+    target.unlink()
+    assert owner.bot.cache.read_bytes() == b"abc"
+
+
+@pytest.mark.parametrize("size", [0, 2_000_000_001, None])
+def test_ineligible_size_never_calls_bot(setup, size):
+    owner, _, message, target = setup
+    message.document.size = size
+    assert execute(setup) is None
+    assert owner.bot.calls == []
+    assert not target.exists()
+
+
+def test_unsafe_staging_never_forwards(setup):
+    owner, _, _, target = setup
+    owner.bot.member_count = 3
+    assert execute(setup) is None
+    assert owner.bot.calls == []
+    assert not target.exists()
+
+
+def test_cross_tenant_rule_never_forwards(setup):
+    owner, _, _, _ = setup
+    owner.db.get_rule_tenant_id = lambda _: 7
+    assert execute(setup) is None
+    assert not owner.bot.calls
+
+
+def test_wrong_document_identity_cleans_intermediate(setup):
+    owner, reader, _, target = setup
+    reader.document_id = 43
+    assert execute(setup) is None
+    assert [call[0] for call in owner.bot.calls] == ["forward", "delete"]
+    assert not target.exists()
+
+
+def test_wrong_size_cleans_intermediate(setup):
+    owner, _, _, target = setup
+    owner.bot.media_size = 4
+    assert execute(setup) is None
+    assert [call[0] for call in owner.bot.calls] == ["forward", "delete"]
+    assert not target.exists()
+
+
+def test_disabled_staging_never_forwards(setup, monkeypatch):
+    owner, _, _, _ = setup
+    monkeypatch.setattr(local.settings, "video_download_bot_api_staging_chat_id", "")
+    assert execute(setup) is None
+    assert owner.bot.calls == []
+
+
+def test_failed_owned_copy_preserves_existing_destination_and_cache(setup):
+    owner, _, _, target = setup
+    target.write_bytes(b"other")
+    with pytest.raises(FileExistsError):
+        execute(setup)
+    assert target.read_bytes() == b"other"
+    assert owner.bot.cache.read_bytes() == b"abc"
