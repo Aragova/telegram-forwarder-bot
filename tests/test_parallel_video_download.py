@@ -177,3 +177,118 @@ def test_cancel_cleans_partial_and_closes_both_streams(data, tmp_path):
         assert all(s.closed for s in raw.streams)
         assert not list(tmp_path.iterdir())
     asyncio.run(scenario())
+
+
+def test_profile_probes_four_then_keeps_only_measured_gain():
+    profile = module.DownloadProfile()
+    assert profile.choose(0) == 2
+    profile.observe(streams=2, bps=1_000_000, now=1)
+    assert profile.choose(2) == 4
+    profile.observe(streams=4, bps=1_050_000, now=3)
+    assert profile.choose(4) == 2
+    assert profile.choose(604) == 2
+    profile.observe(streams=2, bps=1_000_000, now=605)
+    profile.observe(streams=4, bps=2_000_000, now=606)
+    assert profile.choose(607) == 4
+
+
+def test_profile_cooldown_is_scoped_per_dc_and_respects_long_wait():
+    profiles = {}
+    slow = module._profile_for(profiles, 1)
+    fast = module._profile_for(profiles, 2)
+    slow.rate_limited(100, 600)
+    assert slow.choose(699) == 1
+    assert fast.choose(699) == 2
+    slow.observe(streams=4, bps=100_000_000, now=699)
+    assert slow.choose(699) == 1
+    assert slow.choose(700) == 2
+
+
+def test_adaptive_windows_probe_four_and_preserve_bytes(monkeypatch, tmp_path):
+    monkeypatch.setattr(module, "MIN_PARALLEL_BYTES", 1)
+    monkeypatch.setattr(module, "WINDOW_PARTS", 4)
+    monkeypatch.setattr(module.settings, "video_download_parallel", True)
+    content = b"".join(bytes([i]) * module.CHUNK_BYTES for i in range(9))
+    raw = Raw(content)
+    path = tmp_path / "video.mp4"
+    profiles = {}
+    assert asyncio.run(module.download_source_video(
+        raw, message(len(content)), file=str(path), progress_callback=None, profiles=profiles,
+    )) == str(path)
+    assert raw.peak == 4
+    assert path.read_bytes() == content
+    assert all(s.closed for s in raw.streams)
+
+
+def test_short_flood_log_reduces_next_window_and_does_not_affect_other_tasks(monkeypatch, tmp_path, caplog):
+    import logging
+
+    monkeypatch.setattr(module, "MIN_PARALLEL_BYTES", 1)
+    monkeypatch.setattr(module, "WINDOW_PARTS", 4)
+    monkeypatch.setattr(module.settings, "video_download_parallel", True)
+    content = b"x" * (9 * module.CHUNK_BYTES)
+    raw = Raw(content)
+    original = raw.iter_download
+
+    def with_wait(*args, **kwargs):
+        if kwargs["offset"] == 0:
+            logging.getLogger("telethon.client.users").info(
+                "Sleeping for 2s (0:00:02) on GetFileRequest flood wait"
+            )
+        return original(*args, **kwargs)
+
+    raw.iter_download = with_wait
+    profiles = {}
+    with caplog.at_level(logging.INFO, logger="telethon.client.users"):
+        asyncio.run(module.download_source_video(
+            raw, message(len(content)), file=str(tmp_path / "video.mp4"),
+            progress_callback=None, profiles=profiles,
+        ))
+    assert raw.peak == 2
+    assert profiles[2].choose(module.time.monotonic()) == 1
+    assert len(raw.streams) == 4
+    assert "observed_flood_waits=1" in caplog.text
+
+
+def test_initialization_error_is_not_masked_by_close(data, tmp_path):
+    raw = Raw(data, errors.FloodWaitError(request=None, capture=17))
+    original = raw.iter_download
+
+    def broken_close(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        async def close():
+            stream.closed = True
+            raise AttributeError("_sender")
+        stream.close = close
+        return stream
+
+    raw.iter_download = broken_close
+    with pytest.raises(errors.FloodWaitError) as caught:
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    assert caught.value.seconds == 17
+    assert not list(tmp_path.iterdir())
+    raw.download_media.assert_not_awaited()
+
+
+def test_cdn_redirect_uses_legacy_after_cleanup(data, tmp_path, monkeypatch):
+    class Redirect(Exception):
+        pass
+
+    monkeypatch.setattr(module, "_FALLBACK_ERRORS", module._FALLBACK_ERRORS + (Redirect,))
+    raw = Raw(data, Redirect())
+    async def fallback(*args, **kwargs):
+        assert all(stream.closed for stream in raw.streams)
+        assert not list(tmp_path.iterdir())
+        return "legacy"
+    raw.download_media.side_effect = fallback
+    assert asyncio.run(module.download_source_video(
+        raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+    )) == "legacy"
+
+
+def test_telethon_cdn_redirect_is_registered_when_available():
+    redirect = getattr(module.telethon_downloads, "_CdnRedirect", None)
+    if redirect is not None:
+        assert redirect in module._FALLBACK_ERRORS

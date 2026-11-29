@@ -1,17 +1,18 @@
-"""Bounded, read-only parallel download of a single large Telegram document.
-
-Keep Telethon's DC routing, encrypted transport and FloodWait handling. The
-existing media policy owns the entire operation, not each chunk separately.
-"""
+"""Bounded adaptive read-only downloads; one existing media slot per file."""
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
+import re
 import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from telethon import errors, types
+from telethon.client import downloads as telethon_downloads
 
 from .config import settings
 from .transport_policy import TransportRateLimited
@@ -19,83 +20,223 @@ from .transport_policy import TransportRateLimited
 logger = logging.getLogger("forwarder")
 CHUNK_BYTES = 512 * 1024
 MIN_PARALLEL_BYTES = 32 * 1024 * 1024
+WINDOW_PARTS = 64  # 32 MiB; at most four outstanding requests.
+COOLDOWN_SEC = 300
+PROBE_INTERVAL_SEC = 600
+RATE_ERRORS = (errors.FloodWaitError, TransportRateLimited)
 
-_REFERENCE_ERRORS = tuple(
-    cls for name in ("FileReferenceExpiredError", "FileReferenceInvalidError", "FilerefUpgradeNeededError")
-    if isinstance(cls := getattr(errors, name, None), type)
-)
+
+def _fallback_error_types():
+    result = [errors.FileReferenceExpiredError]
+    for name in ("FileReferenceInvalidError", "FilerefUpgradeNeededError"):
+        error_type = getattr(errors, name, None)
+        if isinstance(error_type, type) and issubclass(error_type, Exception):
+            result.append(error_type)
+    # Telethon 1.x handles this internal redirect in download_media, not
+    # iter_download. Never implement CDN decryption ourselves.
+    redirect = getattr(telethon_downloads, "_CdnRedirect", None)
+    if isinstance(redirect, type) and issubclass(redirect, Exception):
+        result.append(redirect)
+    return tuple(result)
 
 
-async def _download_two_ranges(client, document, path: Path, progress_callback):
-    size = int(document.size)
-    parts = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
-    split = (parts + 1) // 2
-    downloaded = 0
+_FALLBACK_ERRORS = _fallback_error_types()
 
-    # NamedTemporaryFile reserves a unique sibling. No partial result can
-    # become the final input of ffmpeg; memory is bounded by two chunks.
-    with tempfile.NamedTemporaryFile(
-        mode="w+b", prefix=path.name + ".", suffix=".part", dir=path.parent, delete=False,
-    ) as output:
-        partial = Path(output.name)
-        async def read_range(first: int, stop: int):
-            nonlocal downloaded
-            offset = first * CHUNK_BYTES
-            stream = client.iter_download(
-                document, offset=offset, limit=stop - first,
-                request_size=CHUNK_BYTES, chunk_size=CHUNK_BYTES,
-                file_size=size, dc_id=document.dc_id,
-            )
-            try:
-                async for chunk in stream:
-                    expected = min(CHUNK_BYTES, size - offset)
-                    if offset >= stop * CHUNK_BYTES or expected <= 0 or len(chunk) != expected:
-                        raise IOError("Unexpected Telegram download chunk size or offset")
-                    # No await between seek and write: both coroutines run on
-                    # the same event loop, so the shared file cursor is safe.
-                    output.seek(offset)
-                    if output.write(chunk) != expected:
-                        raise IOError("Incomplete local file write")
-                    offset += expected
-                    downloaded += expected
-                    if progress_callback is not None:
-                        progress_callback(downloaded, size)
-                if offset != min(stop * CHUNK_BYTES, size):
-                    raise IOError("Telegram download range ended prematurely")
-            finally:
-                await stream.close()
 
-        tasks = []
-        try:
-            tasks = [
-                asyncio.create_task(read_range(0, split)),
-                asyncio.create_task(read_range(split, parts)),
-            ]
-            try:
-                await asyncio.gather(*tasks)
-            except BaseException as exc:
-                for task in tasks:
-                    task.cancel()
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                # Never hide an explicit Telegram rate limit behind a
-                # simultaneous file-reference error and then start a fallback.
-                if not isinstance(exc, asyncio.CancelledError):
-                    for result in results:
-                        if isinstance(result, (errors.FloodWaitError, TransportRateLimited)):
-                            raise result
-                raise
+@dataclass
+class DownloadProfile:
+    """Short-lived measurements scoped to one client's source DC."""
+    streams: int = 2
+    baseline_bps: float = 0.0
+    next_probe_at: float = 0.0
+    cooldown_until: float = 0.0
+
+    def choose(self, now: float) -> int:
+        if now < self.cooldown_until:
+            return 1
+        if self.streams == 1 or (self.next_probe_at and now >= self.next_probe_at):
+            self.streams = 2
+            self.baseline_bps = 0.0
+            self.next_probe_at = 0.0
+        return self.streams
+
+    def rate_limited(self, now: float, seconds: float) -> None:
+        self.streams = 1
+        self.baseline_bps = 0.0
+        self.next_probe_at = 0.0
+        self.cooldown_until = max(self.cooldown_until, now + max(COOLDOWN_SEC, seconds))
+
+    def observe(self, *, streams: int, bps: float, now: float) -> None:
+        if now < self.cooldown_until or streams != self.streams:
+            return
+        if streams == 2 and not self.next_probe_at:
+            self.baseline_bps = bps
+            self.streams = 4
+        elif streams == 4 and not self.next_probe_at:
+            if bps < self.baseline_bps * 1.10:
+                self.streams = 2
+            self.next_probe_at = now + PROBE_INTERVAL_SEC
+
+
+@dataclass
+class WaitObservation:
+    count: int = 0
+    requested_seconds: int = 0
+
+
+_observation = contextvars.ContextVar("video_download_wait_observation", default=None)
+_WAIT_LOG = re.compile(r"Sleeping for (\d+)s .* on GetFileRequest flood wait")
+
+
+class _WaitLogHandler(logging.Handler):
+    """Observe Telethon's existing short sleeps, without changing its logger."""
+    def __init__(self, observation: WaitObservation):
+        super().__init__()
+        self.observation = observation
+
+    def emit(self, record):
+        if _observation.get() is not self.observation:
+            return
+        match = _WAIT_LOG.search(record.getMessage())
+        if match:
+            self.observation.count += 1
+            self.observation.requested_seconds += int(match.group(1))
+
+
+def _profile_for(profiles: dict, dc_id: int) -> DownloadProfile:
+    # Telegram DC IDs are small; cap cache even if invalid input appears.
+    if dc_id not in profiles and len(profiles) >= 32:
+        profiles.pop(next(iter(profiles)))
+    return profiles.setdefault(dc_id, DownloadProfile())
+
+
+def _ranges(first: int, stop: int, streams: int):
+    count = min(streams, stop - first)
+    return [
+        (first + (stop - first) * index // count,
+         first + (stop - first) * (index + 1) // count)
+        for index in range(count)
+    ]
+
+
+async def _close_preserving_error(stream, *, failed: bool):
+    try:
+        await stream.close()
+    except Exception:
+        if not failed:
+            raise
+        # An iterator can fail before its exported sender exists. The
+        # original FloodWait/CDN/connection exception must survive cleanup.
+        logger.debug("VIDEO_DOWNLOAD_ITERATOR_CLOSE_AFTER_ERROR", exc_info=True)
+
+
+class _DownloadWriter:
+    def __init__(self, output, size: int, progress_callback):
+        self.output = output
+        self.size = size
+        self.progress_callback = progress_callback
+        self.downloaded = 0
+
+    def write(self, offset: int, chunk) -> None:
+        # No await between seek/write: the event-loop owns this cursor.
+        self.output.seek(offset)
+        if self.output.write(chunk) != len(chunk):
+            raise OSError("Incomplete local file write")
+        self.downloaded += len(chunk)
+        if self.progress_callback is not None:
+            self.progress_callback(self.downloaded, self.size)
+
+
+async def _read_range(client, document, writer: _DownloadWriter, first: int, stop: int):
+    offset = first * CHUNK_BYTES
+    stream = client.iter_download(
+        document, offset=offset, limit=stop - first,
+        request_size=CHUNK_BYTES, chunk_size=CHUNK_BYTES,
+        file_size=writer.size, dc_id=document.dc_id,
+    )
+    failed = True
+    try:
+        async for chunk in stream:
+            expected = min(CHUNK_BYTES, writer.size - offset)
+            if offset >= stop * CHUNK_BYTES or expected <= 0 or len(chunk) != expected:
+                raise OSError("Unexpected Telegram download chunk size or offset")
+            writer.write(offset, chunk)
+            offset += expected
+        if offset != min(stop * CHUNK_BYTES, writer.size):
+            raise OSError("Telegram download range ended prematurely")
+        failed = False
+    finally:
+        await _close_preserving_error(stream, failed=failed)
+
+
+def _wait_seconds(exc):
+    return max(1, int(getattr(exc, "retry_after_seconds", getattr(exc, "seconds", 1))))
+
+
+async def _read_window(client, document, writer, ranges):
+    tasks = [
+        asyncio.create_task(_read_range(client, document, writer, first, stop))
+        for first, stop in ranges
+    ]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException as exc:
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if not isinstance(exc, asyncio.CancelledError):
+            limits = [item for item in [exc, *results] if isinstance(item, RATE_ERRORS)]
+            if limits:
+                raise max(limits, key=_wait_seconds)
+        raise
+
+
+async def _download_windows(client, document, writer, profile, waits):
+    parts = (writer.size + CHUNK_BYTES - 1) // CHUNK_BYTES
+    for first in range(0, parts, WINDOW_PARTS):
+        stop = min(first + WINDOW_PARTS, parts)
+        streams = profile.choose(time.monotonic())
+        ranges = _ranges(first, stop, streams)
+        start = time.monotonic()
+        before = writer.downloaded
+        wait_count = waits.count
+        await _read_window(client, document, writer, ranges)
+        now = time.monotonic()
+        bps = (writer.downloaded - before) / max(now - start, 0.001)
+        new_waits = waits.count - wait_count
+        if new_waits:
+            profile.rate_limited(now, waits.requested_seconds)
+        elif stop - first == WINDOW_PARTS and len(ranges) == streams:
+            profile.observe(streams=streams, bps=bps, now=now)
+        logger.info(
+            "VIDEO_DOWNLOAD_DC_WINDOW | dc_id=%s | streams=%s | bytes=%s | "
+            "elapsed_sec=%.3f | speed_mib_sec=%.3f | flood_waits=%s | next_streams=%s",
+            document.dc_id, len(ranges), writer.downloaded - before, now - start,
+            bps / (1024 * 1024), new_waits, profile.streams,
+        )
+
+
+async def _download_atomic(client, document, path, progress_callback, profile, waits):
+    partial = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w+b", prefix=path.name + ".", suffix=".part", dir=path.parent, delete=False,
+        ) as output:
+            partial = Path(output.name)
+            writer = _DownloadWriter(output, int(document.size), progress_callback)
+            await _download_windows(client, document, writer, profile, waits)
             output.flush()
-            if downloaded != size or os.fstat(output.fileno()).st_size != size:
-                raise IOError("Incomplete Telegram document download")
-            output.close()
-            os.replace(partial, path)
-        finally:
+            if writer.downloaded != writer.size or os.fstat(output.fileno()).st_size != writer.size:
+                raise OSError("Incomplete Telegram document download")
+        os.replace(partial, path)
+    finally:
+        if partial is not None:
             partial.unlink(missing_ok=True)
     return str(path)
 
 
-async def download_source_video(client, message, *, file, progress_callback):
-    """Only large ordinary documents opt into two concurrent requests."""
+async def download_source_video(client, message, *, file, progress_callback, profiles=None):
+    """Use 1–4 concurrent requests only for eligible large video documents."""
     document = getattr(message, "document", None)
     if (
         not settings.video_download_parallel
@@ -106,15 +247,43 @@ async def download_source_video(client, message, *, file, progress_callback):
     ):
         return await client.download_media(message, file=file, progress_callback=progress_callback)
 
+    profile = _profile_for(profiles if profiles is not None else {}, document.dc_id)
+    waits = WaitObservation()
+    handler = _WaitLogHandler(waits)
+    telethon_logger = logging.getLogger("telethon.client.users")
+    token = _observation.set(waits)
+    telethon_logger.addHandler(handler)
     logger.info(
-        "VIDEO_PARALLEL_DOWNLOAD | bytes=%s | chunk_bytes=%s | streams=2",
-        document.size, CHUNK_BYTES,
+        "VIDEO_PARALLEL_DOWNLOAD | dc_id=%s | bytes=%s | chunk_bytes=%s | streams=%s",
+        document.dc_id, document.size, CHUNK_BYTES, profile.choose(time.monotonic()),
     )
     try:
-        return await _download_two_ranges(client, document, Path(file), progress_callback)
-    except _REFERENCE_ERRORS:
-        # Public iter_download lacks the message context used by download_media
-        # to refresh an expired reference. Return to the original safe path
-        # only after both streams have closed and the partial file is gone.
-        logger.info("VIDEO_PARALLEL_REFERENCE_FALLBACK | mode=download_media")
-        return await client.download_media(message, file=file, progress_callback=progress_callback)
+        try:
+            return await _download_atomic(client, document, Path(file), progress_callback, profile, waits)
+        except RATE_ERRORS as exc:
+            profile.rate_limited(time.monotonic(), _wait_seconds(exc))
+            raise
+        except _FALLBACK_ERRORS:
+            if waits.count:
+                profile.rate_limited(time.monotonic(), waits.requested_seconds)
+            logger.info("VIDEO_PARALLEL_FALLBACK | dc_id=%s | mode=download_media", document.dc_id)
+            if progress_callback is not None:
+                progress_callback(0, document.size)
+            # Leave observation active for fallback; the same media slot
+            # still owns the operation. No separate retry on FloodWait.
+            try:
+                return await client.download_media(message, file=file, progress_callback=progress_callback)
+            except RATE_ERRORS as exc:
+                profile.rate_limited(time.monotonic(), _wait_seconds(exc))
+                raise
+    finally:
+        if waits.count:
+            profile.rate_limited(time.monotonic(), waits.requested_seconds)
+        telethon_logger.removeHandler(handler)
+        handler.close()
+        _observation.reset(token)
+        logger.info(
+            "VIDEO_DOWNLOAD_DC_SUMMARY | dc_id=%s | observed_flood_waits=%s | "
+            "requested_wait_seconds=%s | next_streams=%s",
+            document.dc_id, waits.count, waits.requested_seconds, profile.streams,
+        )

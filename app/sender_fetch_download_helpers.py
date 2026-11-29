@@ -83,10 +83,10 @@ class SenderFetchDownloadHelpers:
             nonlocal first_progress_at, last_progress_at, max_progress_gap_sec, last_progress_bytes
 
             now = time.monotonic()
-            if current > last_progress_bytes:
-                if first_progress_at is None:
+            if current != last_progress_bytes:
+                if first_progress_at is None and current > 0:
                     first_progress_at = now
-                if last_progress_at is not None:
+                if last_progress_at is not None and current > last_progress_bytes:
                     max_progress_gap_sec = max(max_progress_gap_sec, now - last_progress_at)
                 last_progress_at = now
                 last_progress_bytes = current

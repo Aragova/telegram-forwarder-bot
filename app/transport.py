@@ -148,6 +148,7 @@ class TelethonTransportProxy:
         self._media_policy = build_sender_telethon_media_policy() if isinstance(policy, TransportPolicy) else policy
         self._upload_policy = build_sender_telethon_upload_policy() if isinstance(policy, TransportPolicy) else policy
         self._control_read_timeout_sec = _TELETHON_READ_TIMEOUT_SEC
+        self._video_download_profiles = {}
 
     @property
     def raw(self):
@@ -191,9 +192,13 @@ class TelethonTransportProxy:
             if parallel_video:
                 from app.parallel_video_download import download_source_video
 
-                call = lambda: download_source_video(self._client, *args, **kwargs)
+                async def call():
+                    return await download_source_video(
+                        self._client, *args, **kwargs, profiles=self._video_download_profiles,
+                    )
             else:
-                call = lambda: attr(*args, **kwargs)
+                async def call():
+                    return await attr(*args, **kwargs)
             started = time.monotonic()
             operation = selected_policy.execute(
                 backend="telethon",
