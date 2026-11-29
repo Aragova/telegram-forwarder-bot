@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -49,7 +50,13 @@ class Raw:
         self.peak = 0
         self.streams = []
         self.failure = failure
-        self.download_media = AsyncMock(return_value="legacy")
+        self.download_media = AsyncMock(side_effect=self._native_download)
+
+    async def _native_download(self, message, *, file, progress_callback):
+        Path(file).write_bytes(self.data)
+        if progress_callback is not None:
+            progress_callback(len(self.data), len(self.data))
+        return file
 
     def iter_download(self, document, *, offset, limit, request_size, chunk_size, file_size, dc_id):
         assert request_size == chunk_size == module.CHUNK_BYTES
@@ -114,13 +121,16 @@ def test_expired_reference_falls_back_after_cleanup(data, tmp_path):
 
     async def fallback(*args, **kwargs):
         assert all(s.closed for s in raw.streams)
-        assert not list(tmp_path.iterdir())
-        return "legacy"
+        assert not path.exists()
+        assert Path(kwargs["file"]).suffix == ".part"
+        return await raw._native_download(*args, **kwargs)
 
     raw.download_media.side_effect = fallback
     assert asyncio.run(module.download_source_video(
         raw, message(len(data)), file=str(path), progress_callback=None,
-    )) == "legacy"
+    )) == str(path)
+    assert path.read_bytes() == data
+    assert list(tmp_path.iterdir()) == [path]
     raw.download_media.assert_awaited_once()
 
 
@@ -152,12 +162,15 @@ def test_disabled_and_small_documents_keep_original_download(data, tmp_path, mon
     monkeypatch.setattr(module.settings, "video_download_parallel", False)
     assert asyncio.run(module.download_source_video(
         raw, message(len(data)), file=str(path), progress_callback=None,
-    )) == "legacy"
+    )) == str(path)
+    assert path.read_bytes() == data
+    path.unlink()
     monkeypatch.setattr(module.settings, "video_download_parallel", True)
     monkeypatch.setattr(module, "MIN_PARALLEL_BYTES", len(data) + 1)
     assert asyncio.run(module.download_source_video(
         raw, message(len(data)), file=str(path), progress_callback=None,
-    )) == "legacy"
+    )) == str(path)
+    assert path.read_bytes() == data
     assert raw.download_media.await_count == 2
     assert not raw.streams
 
@@ -182,13 +195,12 @@ def test_cancel_cleans_partial_and_closes_both_streams(data, tmp_path):
 def test_profile_probes_four_then_keeps_only_measured_gain():
     profile = module.DownloadProfile()
     assert profile.choose(0) == 2
-    profile.observe(streams=2, bps=1_000_000, now=1)
-    assert profile.choose(2) == 4
-    profile.observe(streams=4, bps=1_050_000, now=3)
+    assert profile.can_probe(0)
+    profile.confirm_probe(baseline_bps=1_000_000, probe_bps=1_050_000, now=3)
     assert profile.choose(4) == 2
-    assert profile.choose(604) == 2
-    profile.observe(streams=2, bps=1_000_000, now=605)
-    profile.observe(streams=4, bps=2_000_000, now=606)
+    assert not profile.can_probe(4)
+    assert profile.can_probe(604)
+    profile.confirm_probe(baseline_bps=1_000_000, probe_bps=2_000_000, now=606)
     assert profile.choose(607) == 4
 
 
@@ -199,7 +211,7 @@ def test_profile_cooldown_is_scoped_per_dc_and_respects_long_wait():
     slow.rate_limited(100, 600)
     assert slow.choose(699) == 1
     assert fast.choose(699) == 2
-    slow.observe(streams=4, bps=100_000_000, now=699)
+    slow.confirm_probe(baseline_bps=1, probe_bps=100_000_000, now=699)
     assert slow.choose(699) == 1
     assert slow.choose(700) == 2
 
@@ -260,7 +272,7 @@ def test_initialization_error_is_not_masked_by_close(data, tmp_path):
         if stream.offset >= raw.split:
             async def close():
                 stream.closed = True
-                raise AttributeError("_sender")
+                raise AttributeError("missing _sender", name="_sender")
             stream.close = close
         return stream
 
@@ -282,12 +294,14 @@ def test_cdn_redirect_uses_legacy_after_cleanup(data, tmp_path, monkeypatch):
     raw = Raw(data, Redirect())
     async def fallback(*args, **kwargs):
         assert all(stream.closed for stream in raw.streams)
-        assert not list(tmp_path.iterdir())
-        return "legacy"
+        assert not (tmp_path / "video.mp4").exists()
+        return await raw._native_download(*args, **kwargs)
     raw.download_media.side_effect = fallback
+    path = tmp_path / "video.mp4"
     assert asyncio.run(module.download_source_video(
-        raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
-    )) == "legacy"
+        raw, message(len(data)), file=str(path), progress_callback=None,
+    )) == str(path)
+    assert path.read_bytes() == data
 
 
 def test_telethon_cdn_redirect_is_registered_when_available():
@@ -566,4 +580,140 @@ def test_warmup_window_does_not_trigger_probe(monkeypatch, tmp_path):
         progress_callback=None, profiles=profiles,
     ))
     assert profiles[2].streams == 2
-    assert profiles[2].baseline_bps == 0
+
+
+
+@pytest.mark.parametrize("parts", [4, 8, 9, 11])
+def test_unmeasured_probe_never_survives_file(monkeypatch, tmp_path, parts):
+    monkeypatch.setattr(module, "MIN_PARALLEL_BYTES", 1)
+    monkeypatch.setattr(module, "WINDOW_PARTS", 4)
+    monkeypatch.setattr(module.settings, "video_download_parallel", True)
+    content = b"x" * (parts * module.CHUNK_BYTES)
+    profiles = {}
+    raw = Raw(content)
+    asyncio.run(module.download_source_video(
+        raw, message(len(content)), file=str(tmp_path / "video.mp4"),
+        progress_callback=None, profiles=profiles,
+    ))
+    assert profiles[2].streams == 2
+    assert profiles[2].next_probe_at == 0
+    assert raw.peak <= 2
+
+
+def test_no_hardlinks_needed_for_commit(data, tmp_path, monkeypatch):
+    def unsupported(*args, **kwargs):
+        raise OSError("hard links unsupported")
+    monkeypatch.setattr(module.os, "link", unsupported)
+    path = tmp_path / "video.mp4"
+    assert asyncio.run(module.download_source_video(
+        Raw(data), message(len(data)), file=str(path), progress_callback=None,
+    )) == str(path)
+    assert path.read_bytes() == data
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_dc_waiter_does_not_occupy_bulk_slot(data, tmp_path):
+    async def scenario():
+        raw = Raw(data)
+        proxy = wrap_telethon_client(raw, label="test", policy=build_sender_telethon_policy())
+        original = raw.iter_download
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        def blocked(*args, **kwargs):
+            stream = original(*args, **kwargs)
+            next_chunk = stream.__anext__
+
+            class BlockingStream:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    entered.set()
+                    await release.wait()
+                    return await next_chunk()
+
+                async def close(self):
+                    await stream.close()
+
+            return BlockingStream()
+
+        raw.iter_download = blocked
+        first = asyncio.create_task(proxy.download_source_video(
+            message(len(data)), file=str(tmp_path / "one.mp4"), progress_callback=None,
+        ))
+        second = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            second = asyncio.create_task(proxy.download_source_video(
+                message(len(data)), file=str(tmp_path / "two.mp4"), progress_callback=None,
+            ))
+            await asyncio.sleep(0)
+            assert await asyncio.wait_for(proxy.download_media(
+                "small", file=str(tmp_path / "small.mp4"), progress_callback=None,
+            ), 3) == str(tmp_path / "small.mp4")
+            assert not first.done() and not second.done()
+        finally:
+            release.set()
+            await first
+            if second is not None:
+                await second
+
+    asyncio.run(scenario())
+
+
+def test_native_fallback_size_mismatch_never_publishes(data, tmp_path):
+    raw = Raw(data, errors.FileReferenceExpiredError(request=None))
+    async def truncated(*args, **kwargs):
+        Path(kwargs["file"]).write_bytes(b"incomplete")
+        return kwargs["file"]
+    raw.download_media.side_effect = truncated
+    with pytest.raises(OSError, match="Incomplete"):
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    assert not list(tmp_path.iterdir())
+
+
+def test_native_download_rate_limit_cleans_its_staging(data, tmp_path, monkeypatch):
+    monkeypatch.setattr(module.settings, "video_download_parallel", False)
+    raw = Raw(data)
+    async def limited(*args, **kwargs):
+        Path(kwargs["file"]).write_bytes(b"incomplete")
+        raise errors.FloodWaitError(request=None, capture=9)
+    raw.download_media.side_effect = limited
+    with pytest.raises(errors.FloodWaitError):
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    assert not list(tmp_path.iterdir())
+
+
+def test_real_telethon_iterator_byte_ranges_without_network(data, tmp_path):
+    from telethon import TelegramClient, functions
+    from telethon.sessions import MemorySession
+
+    async def scenario():
+        session = MemorySession()
+        session.set_dc(2, "127.0.0.1", 443)
+        client = TelegramClient(session, 12345, "0" * 32)
+        requests = []
+
+        async def call(sender, request, *args, **kwargs):
+            assert isinstance(request, functions.upload.GetFileRequest)
+            requests.append((request.offset, request.limit))
+            await asyncio.sleep(0)
+            return types.upload.File(
+                type=types.storage.FileMp4(), mtime=0,
+                bytes=data[request.offset:request.offset + request.limit],
+            )
+
+        client._call = call
+        path = tmp_path / "video.mp4"
+        assert await module.download_source_video(
+            client, message(len(data)), file=str(path), progress_callback=None,
+        ) == str(path)
+        assert path.read_bytes() == data
+        assert sorted(requests) == [(i * module.CHUNK_BYTES, module.CHUNK_BYTES) for i in range(3)]
+
+    asyncio.run(scenario())

@@ -161,6 +161,7 @@ class SenderFetchDownloadHelpers:
                 except Exception:
                     pass
 
+        owns_staging = False
         try:
             logger.info("📥 Начинаю скачивание исходного видео...")
 
@@ -168,10 +169,8 @@ class SenderFetchDownloadHelpers:
             if client is None:
                 logger.warning("Telethon клиент недоступен для скачивания медиа")
                 return None
-            download = (
-                client.download_source_video if isinstance(client, TelethonTransportProxy)
-                else client.download_media
-            )
+            owns_staging = isinstance(client, TelethonTransportProxy)
+            download = client.download_source_video if owns_staging else client.download_media
             file_path = await download(
                 message,
                 file=str(download_target_path),
@@ -253,10 +252,11 @@ class SenderFetchDownloadHelpers:
             return path
 
         except (FloodWaitError, TransportRateLimited) as exc:
-            try:
-                download_target_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Не удалось удалить незавершённую загрузку: %s", download_target_path)
+            if not owns_staging:
+                try:
+                    download_target_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Не удалось удалить незавершённую загрузку: %s", download_target_path)
             if isinstance(exc, TransportRateLimited):
                 raise
             raise TransportRateLimited(
