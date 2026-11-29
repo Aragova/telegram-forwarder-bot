@@ -68,20 +68,18 @@ class FakeReader:
 
 
 class FakeDb:
-    def get_all_rules(self):
-        return [NS(id=2, created_by=10, source_id="-100111", target_id="-100333")]
+    def __init__(self):
+        self.rule = NS(id=2, created_by=10)
+        self.rule_tenant_id = 1
+        self.campaign_targets = set()
+        self.eligibility_calls = []
 
-    def get_channels(self):
-        return []
-
-    def is_campaign_target(self, target_id):
-        return False
-
-    def get_tenant_by_admin(self, admin):
-        return {"id": 1}
-
-    def get_rule_tenant_id(self, rule):
-        return 1
+    def is_local_video_staging_eligible(self, rule_id, admin_id, chat_id):
+        self.eligibility_calls.append((rule_id, admin_id, chat_id))
+        return (
+            self.rule.id == rule_id and self.rule.created_by == admin_id
+            and self.rule_tenant_id == 1 and chat_id not in self.campaign_targets
+        )
 
 
 @pytest.fixture
@@ -113,6 +111,7 @@ def test_uses_owned_copy_and_deletes_only_intermediate_message(setup):
     assert execute(setup, progress=lambda *args: progress.append(args)) == str(target)
     assert target.read_bytes() == b"abc"
     assert progress == [(3, 3)]
+    assert owner.db.eligibility_calls == [(2, 10, "-100222")]
     assert [call[0] for call in owner.bot.calls] == ["forward", "get_file", "delete"]
     target.unlink()
     assert owner.bot.cache.read_bytes() == b"abc"
@@ -137,7 +136,7 @@ def test_unsafe_staging_never_forwards(setup):
 
 def test_cross_tenant_rule_never_forwards(setup):
     owner, _, _, _ = setup
-    owner.db.get_rule_tenant_id = lambda _: 7
+    owner.db.rule_tenant_id = 7
     assert execute(setup) is None
     assert not owner.bot.calls
 
@@ -415,7 +414,7 @@ def test_primary_rate_limit_takes_precedence_over_cleanup_rate_limit(setup):
 
 def test_campaign_target_is_not_eligible_for_staging(setup):
     owner, _, _, target = setup
-    owner.db.is_campaign_target = lambda target_id: target_id == "-100222"
+    owner.db.campaign_targets.add("-100222")
     assert execute(setup) is None
     assert owner.bot.calls == []
     assert not target.exists()
@@ -448,7 +447,7 @@ def test_real_rule_mapping_enforces_staging_owner(setup, creator):
         "id": 2, "source_id": "-100111", "target_id": "-100333",
         "created_by": creator,
     })
-    owner.db.get_all_rules = lambda: [rule]
+    owner.db.rule = rule
     assert execute(setup) == (str(target) if creator == 10 else None)
     assert bool(owner.bot.calls) is (creator == 10)
 

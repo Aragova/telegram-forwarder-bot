@@ -293,20 +293,26 @@ def test_campaign_scheduled_launches_schema_contains_clean_channel_wait_columns(
     assert "waiting_clean_channel" in sql
 
 
-def test_staging_campaign_target_lookup_covers_both_registries():
+def test_staging_eligibility_uses_one_read_only_query():
     repo = PostgresRepository()
-    for reserved in (True, False):
-        conn = _FakeConn(1, row={"reserved": reserved})
+    for eligible in (True, False):
+        conn = _FakeConn(1, row={"eligible": eligible})
 
         @contextmanager
         def connect():
             yield conn
 
         repo.connect = connect
-        assert repo.is_campaign_target("-100222") is reserved
-        assert "rule_repost_campaign_targets" in conn._cursor.last_sql
-        assert "campaign_scheduled_post_targets" in conn._cursor.last_sql
-        assert conn._cursor.last_params == ("-100222", "-100222")
+        assert repo.is_local_video_staging_eligible(2, 10, "-100222") is eligible
+        sql = conn._cursor.last_sql
+        assert len(conn._cursor.executed_sql) == 1
+        assert "r.created_by = %s" in sql
+        assert "t.owner_admin_id = %s" in sql
+        assert "source_id = %s" in sql and "target_id = %s" in sql
+        assert "channel_id = %s OR channel_id IS NULL" in sql
+        assert "rule_repost_campaign_targets" in sql
+        assert "campaign_scheduled_post_targets" in sql
+        assert conn._cursor.last_params == (2, 10, 10, *("-100222",) * 5)
 
 
 def test_get_all_rules_preserves_persisted_creator():

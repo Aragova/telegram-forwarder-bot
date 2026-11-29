@@ -2638,3 +2638,86 @@ def test_expired_rescan_selection_skips_locked_first_route(repo):
                 assert ids == [second]
                 assert claimed is not None
         assert repo.list_expired_rule_rescans(1, phase="scanning") == [first]
+
+
+def test_local_video_staging_eligibility_is_global_and_owner_scoped(repo):
+    suffix = uuid4().int % 10**10
+    owner = 10**12 + suffix
+    staging = f"-100710{suffix}"
+    source = f"-100720{suffix}"
+    target = f"-100730{suffix}"
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tenants(name,owner_admin_id,created_at) VALUES (%s,%s,'2026-01-01') RETURNING id",
+                (f"staging-{suffix}", owner),
+            )
+            tenant_id = cur.fetchone()["id"]
+            cur.execute(
+                """INSERT INTO routing(source_id,target_id,created_date,created_by,tenant_id,is_active)
+                   VALUES (%s,%s,'2026-01-01',%s,%s,FALSE) RETURNING id""",
+                (source, target, owner, tenant_id),
+            )
+            rule_id = cur.fetchone()["id"]
+    try:
+        assert repo.is_local_video_staging_eligible(rule_id, owner, staging)
+        assert not repo.is_local_video_staging_eligible(rule_id, owner + 1, staging)
+        assert not repo.is_local_video_staging_eligible(-1, owner, staging)
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, source)
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, target)
+
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE routing SET created_by=NULL WHERE id=%s", (rule_id,))
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE routing SET created_by=%s,tenant_id=1 WHERE id=%s", (owner, rule_id))
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE routing SET tenant_id=%s WHERE id=%s", (tenant_id, rule_id))
+                cur.execute(
+                    """INSERT INTO routing(source_id,target_id,created_date,tenant_id,is_active)
+                       VALUES (%s,%s,'2026-01-01',1,FALSE)""",
+                    (staging, f"-100740{suffix}"),
+                )
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM routing WHERE source_id=%s", (staging,))
+                cur.execute(
+                    """INSERT INTO channels(channel_id,thread_id,channel_type,added_date,is_active,tenant_id)
+                       VALUES (%s,17,'target','2026-01-01',FALSE,1)""",
+                    (staging,),
+                )
+        assert repo.is_local_video_staging_eligible(rule_id, owner, staging)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE channels SET is_active=TRUE WHERE channel_id=%s", (staging,))
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM channels WHERE channel_id=%s", (staging,))
+                cur.execute(
+                    "INSERT INTO rule_repost_campaign_targets(rule_id,target_id,is_active) VALUES (0,%s,FALSE)",
+                    (staging,),
+                )
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM rule_repost_campaign_targets WHERE target_id=%s", (staging,))
+                cur.execute(
+                    """INSERT INTO campaign_scheduled_post_targets(scheduled_post_id,rule_id,target_id,is_active)
+                       VALUES (0,0,%s,FALSE)""",
+                    (staging,),
+                )
+        assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM campaign_scheduled_post_targets WHERE target_id=%s", (staging,))
+                cur.execute("DELETE FROM rule_repost_campaign_targets WHERE target_id=%s", (staging,))
+                cur.execute("DELETE FROM channels WHERE channel_id=%s", (staging,))
+                cur.execute("DELETE FROM routing WHERE source_id=%s OR id=%s", (staging, rule_id))
+                cur.execute("DELETE FROM tenants WHERE id=%s", (tenant_id,))

@@ -13103,21 +13103,33 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 row=cur.fetchone()
             conn.commit(); return int(row['id']) if row else None
 
-    def is_campaign_target(self, target_id: str) -> bool:
-        """Reject staging destinations reserved in either campaign target registry."""
+    def is_local_video_staging_eligible(self, rule_id: int, admin_id: int, chat_id: str) -> bool:
+        """Check owner and global staging isolation in one read-only statement."""
         with self.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT EXISTS (
+                        SELECT 1 FROM routing r
+                        JOIN tenants t ON t.id = COALESCE(r.tenant_id, 1)
+                        WHERE r.id = %s AND r.created_by = %s AND t.owner_admin_id = %s
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM routing WHERE source_id = %s
+                        UNION ALL
+                        SELECT 1 FROM routing WHERE target_id = %s
+                        UNION ALL
+                        SELECT 1 FROM channels
+                        WHERE is_active = TRUE AND (channel_id = %s OR channel_id IS NULL)
+                        UNION ALL
                         SELECT 1 FROM rule_repost_campaign_targets WHERE target_id = %s
                         UNION ALL
                         SELECT 1 FROM campaign_scheduled_post_targets WHERE target_id = %s
-                    ) AS reserved
+                    ) AS eligible
                     """,
-                    (str(target_id), str(target_id)),
+                    (int(rule_id), int(admin_id), int(admin_id), *((str(chat_id),) * 5)),
                 )
-                return bool(cur.fetchone()["reserved"])
+                row = cur.fetchone()
+                return bool(row and row["eligible"])
 
     def list_rule_repost_campaign_targets(self, rule_id: int, *, active_only: bool = False) -> list[dict[str, Any]]:
         with self.connect() as conn:

@@ -45,23 +45,6 @@ def _local_endpoint(bot):
         return False
 
 
-def _eligible_rule(db, rule_id, staging):
-    rules = db.get_all_rules()
-    if any(str(staging) in (str(r.source_id), str(r.target_id)) for r in rules):
-        return False
-    # Fail closed if an unexpected repository row is missing its identity.
-    if any(c.get("channel_id") is None or str(c["channel_id"]) == str(staging)
-           for c in db.get_channels()):
-        return False
-    if db.is_campaign_target(str(staging)):
-        return False
-    rule = next((r for r in rules if r.id == rule_id), None)
-    if rule is None or rule.created_by != settings.admin_id:
-        return False
-    tenant = db.get_tenant_by_admin(settings.admin_id)
-    return bool(tenant and db.get_rule_tenant_id(rule_id) == tenant["id"])
-
-
 async def _verify_staging(bot, reader, staging):
     chat = await bot.get_chat(staging, request_timeout=15)
     if (
@@ -203,7 +186,9 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
         return None
 
     try:
-        if not await run_db(_eligible_rule, owner.db, rule_id, staging):
+        if not await run_db(
+            owner.db.is_local_video_staging_eligible, rule_id, settings.admin_id, str(staging),
+        ):
             return None
         logger.info("VIDEO_LOCAL_BOT_API_START | delivery_id=%s | bytes=%s", delivery_id, size)
         if not await _verify_staging(bot, reader, staging):
