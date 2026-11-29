@@ -364,3 +364,46 @@ def test_cleanup_rate_limit_does_not_replace_primary_failure(setup, monkeypatch,
     with pytest.raises(asyncio.CancelledError if cancelled else OSError):
         execute(setup)
     assert not target.exists()
+
+
+@pytest.mark.parametrize("raw_retry", [False, True])
+def test_cleanup_rate_limit_preempts_primary_fallback(setup, raw_retry):
+    owner, _, _, target = setup
+
+    async def get_file(*args, **kwargs):
+        raise TimeoutError("get_file timeout")
+
+    async def delete(*args, **kwargs):
+        if raw_retry:
+            raise TelegramRetryAfter(method=DeleteMessage(chat_id=-100222, message_id=8),
+                                     message="retry", retry_after=60)
+        raise TransportRateLimited(retry_after_seconds=60, backend="bot",
+                                   op_name="delete_message", key="local_video_download")
+
+    owner.bot.get_file = get_file
+    owner.bot.delete_message = delete
+    with pytest.raises(TransportRateLimited) as caught:
+        execute(setup)
+    assert caught.value.retry_after_seconds == 60
+    assert caught.value.op_name == "delete_message"
+    assert not target.exists()
+
+
+def test_primary_rate_limit_takes_precedence_over_cleanup_rate_limit(setup):
+    owner, _, _, target = setup
+
+    async def get_file(*args, **kwargs):
+        raise TransportRateLimited(retry_after_seconds=120, backend="bot",
+                                   op_name="get_file", key="local_video_download")
+
+    async def delete(*args, **kwargs):
+        raise TransportRateLimited(retry_after_seconds=60, backend="bot",
+                                   op_name="delete_message", key="local_video_download")
+
+    owner.bot.get_file = get_file
+    owner.bot.delete_message = delete
+    with pytest.raises(TransportRateLimited) as caught:
+        execute(setup)
+    assert caught.value.retry_after_seconds == 120
+    assert caught.value.op_name == "get_file"
+    assert not target.exists()
