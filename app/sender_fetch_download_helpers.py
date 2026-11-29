@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from pathlib import Path
 
 from telethon.errors import FloodWaitError
@@ -76,7 +77,9 @@ class SenderFetchDownloadHelpers:
         ext = getattr(getattr(message, "file", None), "ext", None) or ".mp4"
         if not str(ext).startswith("."):
             ext = f".{ext}"
-        download_target_path = cache_dir / f"video_src_{delivery_part}_{message_id}_{int(time.time() * 1000)}{ext}"
+        download_target_path = cache_dir / (
+            f"video_src_{delivery_part}_{message_id}_{int(time.time() * 1000)}_{uuid.uuid4().hex}{ext}"
+        )
 
         def progress_callback(current: int, total: int):
             nonlocal last_emit_at, last_emit_percent, last_ui_emit_at
@@ -84,11 +87,13 @@ class SenderFetchDownloadHelpers:
 
             now = time.monotonic()
             if current != last_progress_bytes:
-                if first_progress_at is None and current > 0:
-                    first_progress_at = now
-                if last_progress_at is not None and current > last_progress_bytes:
-                    max_progress_gap_sec = max(max_progress_gap_sec, now - last_progress_at)
-                last_progress_at = now
+                if current > 0:
+                    if first_progress_at is None:
+                        first_progress_at = now
+                    if last_progress_at is not None:
+                        max_progress_gap_sec = max(max_progress_gap_sec, now - last_progress_at)
+                    last_progress_at = now
+                # A reset to zero is display progress, not newly received data.
                 last_progress_bytes = current
             elapsed = max(now - started_at, 0.001)
             speed = current / elapsed if elapsed > 0 else 0.0

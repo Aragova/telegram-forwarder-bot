@@ -208,7 +208,7 @@ def test_adaptive_windows_probe_four_and_preserve_bytes(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "MIN_PARALLEL_BYTES", 1)
     monkeypatch.setattr(module, "WINDOW_PARTS", 4)
     monkeypatch.setattr(module.settings, "video_download_parallel", True)
-    content = b"".join(bytes([i]) * module.CHUNK_BYTES for i in range(9))
+    content = b"".join(bytes([i]) * module.CHUNK_BYTES for i in range(13))
     raw = Raw(content)
     path = tmp_path / "video.mp4"
     profiles = {}
@@ -300,21 +300,17 @@ def test_wait_observation_ignores_other_task_context():
     import logging
 
     observed = module.WaitObservation()
-    handler = module._WaitLogHandler(observed)
+    observer = module._WaitLogFilter(logging.WARNING)
     record = logging.LogRecord(
         "telethon.client.users", logging.INFO, __file__, 1,
         "Sleeping for 2s (0:00:02) on GetFileRequest flood wait", (), None,
     )
-    handler.emit(record)
+    assert not observer.filter(record)
     assert observed.count == 0
-    token = module._observation.set(observed)
-    try:
-        handler.emit(record)
+    with module._observe_waits(observed):
+        assert not observer.filter(record)
         assert observed.count == 1
         assert observed.requested_seconds == 2
-    finally:
-        module._observation.reset(token)
-        handler.close()
 
 
 def test_longest_rate_limit_preserves_real_exception():
@@ -432,3 +428,142 @@ def test_file_io_repeated_cancellation_is_propagated_after_thread_finishes():
         assert finished.is_set()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("prefix", ["Sleeping for", "Sleeping early for"])
+def test_wait_observation_works_at_warning_without_extra_logs(prefix, caplog):
+    import logging
+
+    log = logging.getLogger("telethon.client.users")
+    observed = module.WaitObservation()
+    other = module.WaitObservation()
+    with caplog.at_level(logging.WARNING, logger=log.name):
+        with module._observe_waits(observed):
+            log.info("%s 3s (0:00:03) on GetFileRequest flood wait", prefix)
+            log.info("unrelated informational message")
+            with module._observe_waits(other):
+                log.info("%s 2s (0:00:02) on GetFileRequest flood wait", prefix)
+            log.info("%s 9s (0:00:09) on GetMessagesRequest flood wait", prefix)
+        assert log.getEffectiveLevel() == logging.WARNING
+    assert (observed.count, observed.requested_seconds) == (1, 3)
+    assert (other.count, other.requested_seconds) == (1, 2)
+    assert prefix not in caplog.text
+    assert "unrelated informational message" not in caplog.text
+
+
+def test_double_cancel_waits_for_iterator_close(data, tmp_path):
+    async def scenario():
+        raw = Raw(data)
+        original = raw.iter_download
+        closing = asyncio.Event()
+        release = asyncio.Event()
+
+        def slow_close(*args, **kwargs):
+            stream = original(*args, **kwargs)
+            async def close():
+                closing.set()
+                await release.wait()
+                stream.closed = True
+            stream.close = close
+            return stream
+
+        raw.iter_download = slow_close
+        task = asyncio.create_task(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+        try:
+            await asyncio.wait_for(closing.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert all(stream.closed for stream in raw.streams)
+        assert not list(tmp_path.iterdir())
+
+    asyncio.run(scenario())
+
+
+def test_existing_destination_is_never_replaced(data, tmp_path):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"existing")
+    raw = Raw(data)
+    with pytest.raises(FileExistsError):
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(path), progress_callback=None,
+        ))
+    assert path.read_bytes() == b"existing"
+    assert not raw.streams
+
+
+def test_destination_created_during_publish_survives_cancellation(data, tmp_path, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    path = tmp_path / "video.mp4"
+    original = module._TemporaryDownload.publish
+
+    def blocked_publish(self, size):
+        entered.set()
+        assert release.wait(5)
+        original(self, size)
+
+    monkeypatch.setattr(module._TemporaryDownload, "publish", blocked_publish)
+
+    async def scenario():
+        task = asyncio.create_task(module.download_source_video(
+            Raw(data), message(len(data)), file=str(path), progress_callback=None,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            path.write_bytes(b"other owner")
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert path.read_bytes() == b"other owner"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_same_dc_downloads_share_exclusive_profile(data, tmp_path):
+    async def scenario():
+        raw = Raw(data)
+        profiles = {}
+        profile = module._profile_for(profiles, 2)
+        profile.streams = 4
+        await asyncio.gather(*(
+            module.download_source_video(
+                raw, message(len(data)), file=str(tmp_path / name),
+                progress_callback=None, profiles=profiles,
+            )
+            for name in ("first.mp4", "second.mp4")
+        ))
+        assert raw.peak <= 4
+        assert profile.users == 0
+        assert all(s.closed for s in raw.streams)
+        assert (tmp_path / "first.mp4").read_bytes() == data
+        assert (tmp_path / "second.mp4").read_bytes() == data
+
+    asyncio.run(scenario())
+
+
+def test_warmup_window_does_not_trigger_probe(monkeypatch, tmp_path):
+    monkeypatch.setattr(module, "MIN_PARALLEL_BYTES", 1)
+    monkeypatch.setattr(module, "WINDOW_PARTS", 4)
+    monkeypatch.setattr(module.settings, "video_download_parallel", True)
+    data = b"x" * (4 * module.CHUNK_BYTES)
+    profiles = {}
+    asyncio.run(module.download_source_video(
+        Raw(data), message(len(data)), file=str(tmp_path / "warmup.mp4"),
+        progress_callback=None, profiles=profiles,
+    ))
+    assert profiles[2].streams == 2
+    assert profiles[2].baseline_bps == 0

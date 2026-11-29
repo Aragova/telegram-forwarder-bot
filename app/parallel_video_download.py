@@ -8,7 +8,8 @@ import os
 import re
 import tempfile
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from telethon import errors, types
@@ -50,6 +51,8 @@ class DownloadProfile:
     baseline_bps: float = 0.0
     next_probe_at: float = 0.0
     cooldown_until: float = 0.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    users: int = 0
 
     def choose(self, now: float) -> int:
         if now < self.cooldown_until:
@@ -85,28 +88,61 @@ class WaitObservation:
 
 
 _observation = contextvars.ContextVar("video_download_wait_observation", default=None)
-_WAIT_LOG = re.compile(r"Sleeping for (\d+)s .* on GetFileRequest flood wait")
+_WAIT_LOG = re.compile(r"Sleeping(?: early)? for (\d+)s .* on GetFileRequest flood wait")
 
 
-class _WaitLogHandler(logging.Handler):
-    """Observe Telethon's existing short sleeps, without changing its logger."""
-    def __init__(self, observation: WaitObservation):
+class _WaitLogFilter(logging.Filter):
+    """Observe short waits before preserving the original logging threshold."""
+    def __init__(self, threshold: int):
         super().__init__()
-        self.observation = observation
+        self.threshold = threshold
 
-    def emit(self, record):
-        if _observation.get() is not self.observation:
-            return
-        match = _WAIT_LOG.search(record.getMessage())
-        if match:
-            self.observation.count += 1
-            self.observation.requested_seconds += int(match.group(1))
+    def filter(self, record):
+        observation = _observation.get()
+        if observation is not None:
+            match = _WAIT_LOG.search(record.getMessage())
+            if match:
+                observation.count += 1
+                observation.requested_seconds += int(match.group(1))
+        return record.levelno >= self.threshold
+
+
+_wait_log_users = 0
+_wait_log_filter: _WaitLogFilter | None = None
+_wait_log_original_level = logging.NOTSET
+
+
+@contextmanager
+def _observe_waits(waits: WaitObservation):
+    """Shared logger filter; per-task observations, no extra production logs."""
+    global _wait_log_users, _wait_log_filter, _wait_log_original_level
+    telethon_logger = logging.getLogger("telethon.client.users")
+    if _wait_log_users == 0:
+        _wait_log_original_level = telethon_logger.level
+        threshold = telethon_logger.getEffectiveLevel()
+        _wait_log_filter = _WaitLogFilter(threshold)
+        telethon_logger.addFilter(_wait_log_filter)
+        telethon_logger.setLevel(min(threshold, logging.INFO))
+    _wait_log_users += 1
+    token = _observation.set(waits)
+    try:
+        yield
+    finally:
+        _observation.reset(token)
+        _wait_log_users -= 1
+        if _wait_log_users == 0:
+            telethon_logger.setLevel(_wait_log_original_level)
+            if _wait_log_filter is not None:
+                telethon_logger.removeFilter(_wait_log_filter)
+                _wait_log_filter = None
 
 
 def _profile_for(profiles: dict, dc_id: int) -> DownloadProfile:
-    # Telegram DC IDs are small; cap cache even if invalid input appears.
+    # Never evict a profile that owns or is waiting for its DC lock.
     if dc_id not in profiles and len(profiles) >= 32:
-        profiles.pop(next(iter(profiles)))
+        idle = next((key for key, profile in profiles.items() if not profile.users), None)
+        if idle is not None:
+            profiles.pop(idle)
     return profiles.setdefault(dc_id, DownloadProfile())
 
 
@@ -121,7 +157,7 @@ def _ranges(first: int, stop: int, streams: int):
 
 async def _close_preserving_error(stream, *, failed: bool):
     try:
-        await stream.close()
+        await _await_owned(asyncio.create_task(stream.close()))
     except Exception:
         if not failed:
             raise
@@ -130,7 +166,7 @@ async def _close_preserving_error(stream, *, failed: bool):
         logger.debug("VIDEO_DOWNLOAD_ITERATOR_CLOSE_AFTER_ERROR", exc_info=True)
 
 
-async def _drain_file_io(task: asyncio.Task) -> None:
+async def _drain_file_io(task: asyncio.Future) -> None:
     # asyncio.wait does not cancel its input or raise the thread's exception.
     # A repeated cancellation must unwind only after the operation is done.
     try:
@@ -140,9 +176,8 @@ async def _drain_file_io(task: asyncio.Task) -> None:
             await _drain_file_io(task)
 
 
-async def _file_io(operation, *args):
-    """Drain a running filesystem operation before cancellation releases ownership."""
-    task = asyncio.create_task(asyncio.to_thread(operation, *args))
+async def _await_owned(task: asyncio.Future):
+    """Do not release a resource until its owned operation has settled."""
     try:
         return await asyncio.shield(task)
     finally:
@@ -154,6 +189,10 @@ async def _file_io(operation, *args):
                 task.exception()
 
 
+async def _file_io(operation, *args):
+    return await _await_owned(asyncio.create_task(asyncio.to_thread(operation, *args)))
+
+
 class _TemporaryDownload:
     """Synchronous filesystem primitives, called exclusively via _file_io."""
     def __init__(self, path: Path):
@@ -163,6 +202,8 @@ class _TemporaryDownload:
         self.published = False
 
     def open(self):
+        if os.path.lexists(self.path):
+            raise FileExistsError(self.path)
         self.output = tempfile.NamedTemporaryFile(
             mode="w+b", prefix=self.path.name + ".", suffix=".part",
             dir=self.path.parent, delete=False,
@@ -179,18 +220,21 @@ class _TemporaryDownload:
         if os.fstat(self.output.fileno()).st_size != expected_size:
             raise OSError("Incomplete Telegram document download")
         self.output.close()
-        os.replace(self.partial, self.path)
+        # An exclusive hard link publishes the complete sibling file atomically
+        # without replacing a destination owned by another download.
+        os.link(self.partial, self.path)
         self.published = True
+        self.partial.unlink()
 
     def cleanup(self, *, keep_published: bool):
         try:
             if self.output is not None:
                 self.output.close()
         finally:
-            if self.partial is not None:
-                self.partial.unlink(missing_ok=True)
             if self.published and not keep_published:
                 self.path.unlink(missing_ok=True)
+            if self.partial is not None:
+                self.partial.unlink(missing_ok=True)
 
 
 class _DownloadWriter:
@@ -251,12 +295,20 @@ async def _read_window(client, document, writer, ranges):
         asyncio.create_task(_read_range(client, document, writer, first, stop))
         for first, stop in ranges
     ]
+    group = asyncio.gather(*tasks)
     try:
-        await asyncio.gather(*tasks)
+        # Shield the group so the parent controls the single cancellation
+        # of its ranges. Cleanup must settle even on repeated cancellation.
+        await asyncio.shield(group)
     except BaseException as exc:
         for task in tasks:
-            task.cancel()
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+            if not task.done():
+                task.cancel()
+        try:
+            results = await _await_owned(asyncio.gather(*tasks, return_exceptions=True))
+        finally:
+            if group.done() and not group.cancelled():
+                group.exception()
         if not isinstance(exc, asyncio.CancelledError):
             limit = _longest_rate_limit([exc, *results])
             if isinstance(limit, errors.FloodWaitError):
@@ -281,7 +333,9 @@ async def _download_windows(client, document, writer, profile, waits):
         new_waits = waits.count - wait_count
         if new_waits:
             profile.rate_limited(now, waits.requested_seconds)
-        elif stop - first == WINDOW_PARTS and len(ranges) == streams:
+        elif first > 0 and stop - first == WINDOW_PARTS and len(ranges) == streams:
+            # The first window may include authentication/DC connection setup.
+            # It is not a comparable baseline for a warm four-stream window.
             profile.observe(streams=streams, bps=bps, now=now)
         logger.info(
             "VIDEO_DOWNLOAD_DC_WINDOW | dc_id=%s | streams=%s | bytes=%s | "
@@ -322,11 +376,19 @@ async def download_source_video(client, message, *, file, progress_callback, pro
         return await client.download_media(message, file=file, progress_callback=progress_callback)
 
     profile = _profile_for(profiles if profiles is not None else {}, document.dc_id)
-    waits = WaitObservation()
-    handler = _WaitLogHandler(waits)
-    telethon_logger = logging.getLogger("telethon.client.users")
-    token = _observation.set(waits)
-    telethon_logger.addHandler(handler)
+    profile.users += 1
+    try:
+        # One eligible download per source DC on this proxy. Different DCs
+        # may still use the existing separate media slots.
+        async with profile.lock:
+            waits = WaitObservation()
+            with _observe_waits(waits):
+                return await _download_profiled(client, message, document, file, progress_callback, profile, waits)
+    finally:
+        profile.users -= 1
+
+
+async def _download_profiled(client, message, document, file, progress_callback, profile, waits):
     logger.info(
         "VIDEO_PARALLEL_DOWNLOAD | dc_id=%s | bytes=%s | chunk_bytes=%s | streams=%s",
         document.dc_id, document.size, CHUNK_BYTES, profile.choose(time.monotonic()),
@@ -346,6 +408,8 @@ async def download_source_video(client, message, *, file, progress_callback, pro
             # Leave observation active for fallback; the same media slot
             # still owns the operation. No separate retry on FloodWait.
             try:
+                if await _file_io(os.path.lexists, file):
+                    raise FileExistsError(file)
                 return await client.download_media(message, file=file, progress_callback=progress_callback)
             except RATE_ERRORS as exc:
                 profile.rate_limited(time.monotonic(), _wait_seconds(exc))
@@ -353,9 +417,6 @@ async def download_source_video(client, message, *, file, progress_callback, pro
     finally:
         if waits.count:
             profile.rate_limited(time.monotonic(), waits.requested_seconds)
-        telethon_logger.removeHandler(handler)
-        handler.close()
-        _observation.reset(token)
         logger.info(
             "VIDEO_DOWNLOAD_DC_SUMMARY | dc_id=%s | observed_flood_waits=%s | "
             "requested_wait_seconds=%s | next_streams=%s",
