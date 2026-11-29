@@ -2654,6 +2654,12 @@ def test_local_video_staging_eligibility_is_global_and_owner_scoped(repo):
             )
             tenant_id = cur.fetchone()["id"]
             cur.execute(
+                "INSERT INTO tenants(name,owner_admin_id,created_at) VALUES (%s,%s,'2026-01-01') RETURNING id",
+                (f"staging-foreign-{suffix}", owner + 1),
+            )
+            foreign_tenant_id = cur.fetchone()["id"]
+            assert foreign_tenant_id != tenant_id
+            cur.execute(
                 """INSERT INTO routing(source_id,target_id,created_date,created_by,tenant_id,is_active)
                    VALUES (%s,%s,'2026-01-01',%s,%s,FALSE) RETURNING id""",
                 (source, target, owner, tenant_id),
@@ -2672,15 +2678,18 @@ def test_local_video_staging_eligibility_is_global_and_owner_scoped(repo):
         assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
         with repo.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE routing SET created_by=%s,tenant_id=1 WHERE id=%s", (owner, rule_id))
+                cur.execute("UPDATE routing SET created_by=%s,tenant_id=%s WHERE id=%s",
+                            (owner, foreign_tenant_id, rule_id))
+                cur.execute("SELECT tenant_id FROM routing WHERE id=%s", (rule_id,))
+                assert cur.fetchone()["tenant_id"] == foreign_tenant_id
         assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
         with repo.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("UPDATE routing SET tenant_id=%s WHERE id=%s", (tenant_id, rule_id))
                 cur.execute(
                     """INSERT INTO routing(source_id,target_id,created_date,tenant_id,is_active)
-                       VALUES (%s,%s,'2026-01-01',1,FALSE)""",
-                    (staging, f"-100740{suffix}"),
+                       VALUES (%s,%s,'2026-01-01',%s,FALSE)""",
+                    (staging, f"-100740{suffix}", foreign_tenant_id),
                 )
         assert not repo.is_local_video_staging_eligible(rule_id, owner, staging)
         with repo.connect() as conn:
@@ -2688,8 +2697,8 @@ def test_local_video_staging_eligibility_is_global_and_owner_scoped(repo):
                 cur.execute("DELETE FROM routing WHERE source_id=%s", (staging,))
                 cur.execute(
                     """INSERT INTO channels(channel_id,thread_id,channel_type,added_date,is_active,tenant_id)
-                       VALUES (%s,17,'target','2026-01-01',FALSE,1)""",
-                    (staging,),
+                       VALUES (%s,17,'target','2026-01-01',FALSE,%s)""",
+                    (staging, foreign_tenant_id),
                 )
         assert repo.is_local_video_staging_eligible(rule_id, owner, staging)
         with repo.connect() as conn:
@@ -2720,4 +2729,4 @@ def test_local_video_staging_eligibility_is_global_and_owner_scoped(repo):
                 cur.execute("DELETE FROM rule_repost_campaign_targets WHERE target_id=%s", (staging,))
                 cur.execute("DELETE FROM channels WHERE channel_id=%s", (staging,))
                 cur.execute("DELETE FROM routing WHERE source_id=%s OR id=%s", (staging, rule_id))
-                cur.execute("DELETE FROM tenants WHERE id=%s", (tenant_id,))
+                cur.execute("DELETE FROM tenants WHERE id IN (%s,%s)", (tenant_id, foreign_tenant_id))
