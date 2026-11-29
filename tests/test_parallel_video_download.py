@@ -1014,3 +1014,24 @@ def test_primary_disk_failure_wins_over_rate_limit_but_keeps_cooldown(data, tmp_
     assert 598 <= profiles[2].cooldown_until - module.time.monotonic() <= 600
     raw.download_media.assert_not_awaited()
     assert not list(tmp_path.iterdir())
+
+
+def test_many_cancellations_drain_without_recursion():
+    async def scenario():
+        release = asyncio.Event()
+        owner = asyncio.create_task(release.wait())
+        waiter = asyncio.create_task(module._await_owned(owner))
+        await asyncio.sleep(0)
+        try:
+            for _ in range(1100):
+                waiter.cancel()
+                await asyncio.sleep(0)
+            assert not waiter.done()
+            assert not owner.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 3)
+        assert owner.done() and not owner.cancelled()
+
+    asyncio.run(scenario())
