@@ -717,3 +717,117 @@ def test_real_telethon_iterator_byte_ranges_without_network(data, tmp_path):
         assert sorted(requests) == [(i * module.CHUNK_BYTES, module.CHUNK_BYTES) for i in range(3)]
 
     asyncio.run(scenario())
+
+
+def test_simultaneous_reference_and_flood_wait_preserves_wait(data, tmp_path):
+    async def scenario():
+        raw = Raw(data)
+        original = raw.iter_download
+        started = asyncio.Event()
+        arrived = 0
+
+        def failing(*args, **kwargs):
+            stream = original(*args, **kwargs)
+            offset = kwargs["offset"]
+
+            class FailingStream:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    nonlocal arrived
+                    arrived += 1
+                    if arrived == 2:
+                        started.set()
+                    await started.wait()
+                    if offset == 0:
+                        raise errors.FileReferenceExpiredError(request=None)
+                    raise errors.FloodWaitError(request=None, capture=45)
+
+                async def close(self):
+                    await stream.close()
+
+            return FailingStream()
+
+        raw.iter_download = failing
+        profiles = {}
+        with pytest.raises(errors.FloodWaitError) as caught:
+            await asyncio.wait_for(module.download_source_video(
+                raw, message(len(data)), file=str(tmp_path / "video.mp4"),
+                progress_callback=None, profiles=profiles,
+            ), 3)
+        assert caught.value.seconds == 45
+        assert profiles[2].streams == 1
+        assert all(s.closed for s in raw.streams)
+        raw.download_media.assert_not_awaited()
+        assert not list(tmp_path.iterdir())
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_rpc_waits_for_inflight_requests(data, tmp_path):
+    async def scenario():
+        raw = Raw(data)
+        original = raw.iter_download
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        active = 0
+
+        def blocked(*args, **kwargs):
+            stream = original(*args, **kwargs)
+
+            class BlockingStream:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    nonlocal active
+                    active += 1
+                    if active == 2:
+                        entered.set()
+                    try:
+                        await release.wait()
+                        return await stream.__anext__()
+                    finally:
+                        active -= 1
+
+                async def close(self):
+                    await stream.close()
+
+            return BlockingStream()
+
+        raw.iter_download = blocked
+        profiles = {}
+        task = asyncio.create_task(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"),
+            progress_callback=None, profiles=profiles,
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert active == 2
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert active == 0
+        assert profiles[2].users == 0
+        assert all(s.closed for s in raw.streams)
+        assert not list(tmp_path.iterdir())
+
+    asyncio.run(scenario())
+
+
+def test_failed_atomic_replace_removes_only_owned_reservation(data, tmp_path, monkeypatch):
+    def fail_replace(*args, **kwargs):
+        raise OSError("rename failure")
+    monkeypatch.setattr(module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="rename failure"):
+        asyncio.run(module.download_source_video(
+            Raw(data), message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    assert not list(tmp_path.iterdir())

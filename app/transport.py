@@ -5,7 +5,10 @@ import inspect
 import logging
 import time
 
+from telethon.errors import FloodWaitError
+
 from app.transport_policy import (
+    TransportRateLimited,
     TransportPolicy,
     build_sender_telethon_read_policy,
     build_sender_telethon_media_policy,
@@ -192,13 +195,22 @@ class TelethonTransportProxy:
             op_name=name,
             func=call,
         )
-        completed_bulk_download = False
+        bulk_outcome = None
         try:
             if lane == "control":
                 result = await asyncio.wait_for(operation, timeout=self._control_read_timeout_sec)
             else:
                 result = await operation
-                completed_bulk_download = lane == "bulk" and bool(result)
+                if lane == "bulk" and result:
+                    bulk_outcome = "COMPLETED"
+        except asyncio.CancelledError:
+            if lane == "bulk":
+                bulk_outcome = "CANCELLED"
+            raise
+        except (FloodWaitError, TransportRateLimited):
+            if lane == "bulk":
+                bulk_outcome = "DEFERRED"
+            raise
         except asyncio.TimeoutError:
             if lane == "control":
                 logger.warning(
@@ -209,10 +221,10 @@ class TelethonTransportProxy:
         finally:
             elapsed = time.monotonic() - started
             if elapsed >= 3.0:
-                if completed_bulk_download:
+                if bulk_outcome is not None:
                     logger.info(
-                        "TELETHON_BULK_COMPLETED | lane=%s | op=%s | elapsed_sec=%.1f",
-                        lane, name, elapsed,
+                        "TELETHON_BULK_%s | lane=%s | op=%s | elapsed_sec=%.1f",
+                        bulk_outcome, lane, name, elapsed,
                     )
                 else:
                     logger.warning(

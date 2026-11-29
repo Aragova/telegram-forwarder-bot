@@ -283,3 +283,27 @@ def test_failed_bulk_download_still_logs_slow_rpc(monkeypatch, caplog):
         asyncio.run(proxy.download_media("video"))
     assert "TELETHON_TRANSPORT_SLOW" in caplog.text
     assert "TELETHON_BULK_COMPLETED" not in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "deferred"])
+def test_expected_bulk_interruptions_do_not_log_slow_rpc(outcome, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+    from telethon.errors import FloodWaitError
+    from app import transport
+
+    class Raw:
+        async def download_media(self, *_args, **_kwargs):
+            if outcome == "cancelled":
+                raise asyncio.CancelledError()
+            raise FloodWaitError(request=None, capture=20)
+
+    ticks = iter([1.0, 123.0])
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    proxy = wrap_telethon_client(Raw(), policy=FakePolicy(), label="sender.telethon")
+    error = asyncio.CancelledError if outcome == "cancelled" else FloodWaitError
+    with caplog.at_level(logging.INFO, logger="forwarder.transport"):
+        with pytest.raises(error):
+            asyncio.run(proxy.download_media("video"))
+    assert "TELETHON_BULK_" + outcome.upper() in caplog.text
+    assert "TELETHON_TRANSPORT_SLOW" not in caplog.text
