@@ -291,3 +291,19 @@ def test_campaign_scheduled_launches_schema_contains_clean_channel_wait_columns(
     assert "clean_channel_last_reason" in sql
     assert "clean_channel_policy_json" in sql
     assert "waiting_clean_channel" in sql
+
+
+def test_staging_campaign_target_lookup_covers_both_registries():
+    repo = PostgresRepository()
+    for reserved in (True, False):
+        conn = _FakeConn(1, row={"reserved": reserved})
+
+        @contextmanager
+        def connect():
+            yield conn
+
+        repo.connect = connect
+        assert repo.is_campaign_target("-100222") is reserved
+        assert "rule_repost_campaign_targets" in conn._cursor.last_sql
+        assert "campaign_scheduled_post_targets" in conn._cursor.last_sql
+        assert conn._cursor.last_params == ("-100222", "-100222")

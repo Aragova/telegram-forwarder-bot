@@ -9,7 +9,7 @@ import pytest
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.methods import DeleteMessage
+from aiogram.methods import DeleteMessage, ForwardMessage, GetChat, GetFile
 from app import local_bot_api_video_download as local
 from app import parallel_video_download as parallel
 from app.bot_api_session import create_bot_api_session
@@ -72,6 +72,9 @@ class FakeDb:
 
     def get_channels(self):
         return []
+
+    def is_campaign_target(self, target_id):
+        return False
 
     def get_tenant_by_admin(self, admin):
         return {"id": 1}
@@ -406,4 +409,32 @@ def test_primary_rate_limit_takes_precedence_over_cleanup_rate_limit(setup):
         execute(setup)
     assert caught.value.retry_after_seconds == 120
     assert caught.value.op_name == "get_file"
+    assert not target.exists()
+
+
+def test_campaign_target_is_not_eligible_for_staging(setup):
+    owner, _, _, target = setup
+    owner.db.is_campaign_target = lambda target_id: target_id == "-100222"
+    assert execute(setup) is None
+    assert owner.bot.calls == []
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("operation,method", [
+    ("get_chat", GetChat(chat_id=-100222)),
+    ("forward_message", ForwardMessage(chat_id=-100222, from_chat_id=-100111, message_id=9)),
+    ("get_file", GetFile(file_id="id")),
+])
+def test_raw_bot_retry_after_reports_actual_operation(setup, operation, method):
+    owner, _, _, target = setup
+
+    async def wait(*args, **kwargs):
+        raise TelegramRetryAfter(method=method, message="retry", retry_after=60)
+
+    setattr(owner.bot, operation, wait)
+    with pytest.raises(TransportRateLimited) as caught:
+        execute(setup)
+    assert caught.value.retry_after_seconds == 60
+    assert caught.value.backend == "bot"
+    assert caught.value.op_name == operation
     assert not target.exists()

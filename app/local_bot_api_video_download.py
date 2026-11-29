@@ -53,6 +53,8 @@ def _eligible_rule(db, rule_id, staging):
     if any(c.get("channel_id") is None or str(c["channel_id"]) == str(staging)
            for c in db.get_channels()):
         return False
+    if db.is_campaign_target(str(staging)):
+        return False
     rule = next((r for r in rules if r.id == rule_id), None)
     if rule is None or rule.created_by != settings.admin_id:
         return False
@@ -219,9 +221,17 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
             op_name="local_video_staging", key="local_video_download",
         ) from exc
     except TelegramRetryAfter as exc:
+        operation = {
+            "getChat": "get_chat",
+            "getChatMemberCount": "get_chat_member_count",
+            "getChatMember": "get_chat_member",
+            "forwardMessage": "forward_message",
+            "getFile": "get_file",
+            "deleteMessage": "delete_message",
+        }.get(getattr(exc.method, "__api_method__", None), "local_video_staging")
         raise TransportRateLimited(
             retry_after_seconds=max(1, int(exc.retry_after)), backend="bot",
-            op_name="get_file", key="local_video_download",
+            op_name=operation, key="local_video_download",
         ) from exc
     except Exception as exc:
         logger.info(

@@ -13102,6 +13102,22 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 row=cur.fetchone()
             conn.commit(); return int(row['id']) if row else None
 
+    def is_campaign_target(self, target_id: str) -> bool:
+        """Reject staging destinations reserved in either campaign target registry."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM rule_repost_campaign_targets WHERE target_id = %s
+                        UNION ALL
+                        SELECT 1 FROM campaign_scheduled_post_targets WHERE target_id = %s
+                    ) AS reserved
+                    """,
+                    (str(target_id), str(target_id)),
+                )
+                return bool(cur.fetchone()["reserved"])
+
     def list_rule_repost_campaign_targets(self, rule_id: int, *, active_only: bool = False) -> list[dict[str, Any]]:
         with self.connect() as conn:
             with conn.cursor() as cur:
