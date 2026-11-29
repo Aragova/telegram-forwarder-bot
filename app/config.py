@@ -42,6 +42,7 @@ class Settings:
     min_free_space_gb: float = float(os.getenv("MIN_FREE_SPACE_GB", "0.5") or 0.5)
     max_temp_size_gb: float = float(os.getenv("MAX_TEMP_SIZE_GB", "5") or 5)
     max_concurrent_jobs: int = int(os.getenv("MAX_CONCURRENT_JOBS", "2") or 2)
+    video_download_bot_api_staging_chat_id: str = os.getenv("VIDEO_DOWNLOAD_BOT_API_STAGING_CHAT_ID", "").strip()
     video_download_parallel: bool = (os.getenv("VIDEO_DOWNLOAD_PARALLEL", "").strip() or "true").lower() in {"1", "true", "yes", "on"}
 
     target_width: int = int(os.getenv("TARGET_WIDTH", "1280") or 1280)

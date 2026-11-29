@@ -291,3 +291,41 @@ def test_campaign_scheduled_launches_schema_contains_clean_channel_wait_columns(
     assert "clean_channel_last_reason" in sql
     assert "clean_channel_policy_json" in sql
     assert "waiting_clean_channel" in sql
+
+
+def test_staging_eligibility_uses_one_read_only_query():
+    repo = PostgresRepository()
+    for eligible in (True, False):
+        conn = _FakeConn(1, row={"eligible": eligible})
+
+        @contextmanager
+        def connect():
+            yield conn
+
+        repo.connect = connect
+        assert repo.is_local_video_staging_eligible(2, 10, "-100222") is eligible
+        sql = conn._cursor.last_sql
+        assert len(conn._cursor.executed_sql) == 1
+        assert "r.created_by = %s" in sql
+        assert "t.owner_admin_id = %s" in sql
+        assert "source_id = %s" in sql and "target_id = %s" in sql
+        assert "channel_id = %s OR channel_id IS NULL" in sql
+        assert "rule_repost_campaign_targets" in sql
+        assert "campaign_scheduled_post_targets" in sql
+        assert conn._cursor.last_params == (2, 10, 10, *("-100222",) * 5)
+
+
+def test_get_all_rules_preserves_persisted_creator():
+    repo = PostgresRepository()
+    rows = [
+        {"id": 1, "source_id": "-1001", "target_id": "-1002", "created_by": 12345},
+        {"id": 2, "source_id": "-1003", "target_id": "-1004", "created_by": None},
+        {"id": 3, "source_id": "-1005", "target_id": "-1006"},
+    ]
+
+    @contextmanager
+    def _connect():
+        yield _FakeConn(3, rows=rows)
+
+    repo.connect = _connect
+    assert [rule.created_by for rule in repo.get_all_rules()] == [12345, None, None]

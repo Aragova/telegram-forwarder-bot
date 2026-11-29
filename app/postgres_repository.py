@@ -184,6 +184,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             target_id=str(data["target_id"]),
             target_thread_id=data.get("target_thread_id"),
             interval=int(data.get("interval") or 0),
+            created_by=int(data["created_by"]) if data.get("created_by") is not None else None,
             schedule_mode=data.get("schedule_mode", "interval"),
             fixed_times_json=data.get("fixed_times_json"),
             is_active=bool(data.get("is_active")),
@@ -13116,6 +13117,34 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 cur.execute("""INSERT INTO rule_repost_campaign_targets(rule_id,target_id,target_thread_id,title,created_by) VALUES (%s,%s,%s,%s,%s) ON CONFLICT (rule_id,target_id,COALESCE(target_thread_id,-1)) DO NOTHING RETURNING id""", (int(rule_id), str(target_id), target_thread_id, title, created_by))
                 row=cur.fetchone()
             conn.commit(); return int(row['id']) if row else None
+
+    def is_local_video_staging_eligible(self, rule_id: int, admin_id: int, chat_id: str) -> bool:
+        """Check owner and global staging isolation in one read-only statement."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM routing r
+                        JOIN tenants t ON t.id = COALESCE(r.tenant_id, 1)
+                        WHERE r.id = %s AND r.created_by = %s AND t.owner_admin_id = %s
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM routing WHERE source_id = %s
+                        UNION ALL
+                        SELECT 1 FROM routing WHERE target_id = %s
+                        UNION ALL
+                        SELECT 1 FROM channels
+                        WHERE is_active = TRUE AND (channel_id = %s OR channel_id IS NULL)
+                        UNION ALL
+                        SELECT 1 FROM rule_repost_campaign_targets WHERE target_id = %s
+                        UNION ALL
+                        SELECT 1 FROM campaign_scheduled_post_targets WHERE target_id = %s
+                    ) AS eligible
+                    """,
+                    (int(rule_id), int(admin_id), int(admin_id), *((str(chat_id),) * 5)),
+                )
+                row = cur.fetchone()
+                return bool(row and row["eligible"])
 
     def list_rule_repost_campaign_targets(self, rule_id: int, *, active_only: bool = False) -> list[dict[str, Any]]:
         with self.connect() as conn:
