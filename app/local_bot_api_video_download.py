@@ -183,16 +183,21 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
     try:
         if not await run_db(_eligible_rule, owner.db, rule_id, staging):
             return None
+        logger.info("VIDEO_LOCAL_BOT_API_START | delivery_id=%s | bytes=%s", delivery_id, size)
         if not await _verify_staging(bot, reader, staging):
             logger.warning("VIDEO_LOCAL_BOT_API_STAGING_UNSAFE | delivery_id=%s", delivery_id)
             return None
-        logger.info("VIDEO_LOCAL_BOT_API_START | delivery_id=%s | bytes=%s", delivery_id, size)
         staging_entity = await _resolve_staging(reader, staging)
         source_path = await _borrow_cache_path(
             bot, reader, staging, source, message, document, staging_entity,
         )
-    except (TransportRateLimited, FloodWaitError, _CacheFilesystemError):
+    except (TransportRateLimited, _CacheFilesystemError):
         raise
+    except FloodWaitError as exc:
+        raise TransportRateLimited(
+            retry_after_seconds=max(1, int(exc.seconds)), backend="telethon",
+            op_name="local_video_staging", key="local_video_download",
+        ) from exc
     except TelegramRetryAfter as exc:
         raise TransportRateLimited(
             retry_after_seconds=max(1, int(exc.retry_after)), backend="bot",

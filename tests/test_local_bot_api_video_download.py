@@ -12,7 +12,8 @@ from app import local_bot_api_video_download as local
 from app import parallel_video_download as parallel
 from app.bot_api_session import create_bot_api_session
 from app.transport import BotTransportProxy
-from app.transport_policy import build_sender_bot_policy
+from app.transport_policy import TransportRateLimited, build_sender_bot_policy
+from telethon.errors import FloodWaitError
 
 
 class FakeBot:
@@ -293,4 +294,25 @@ def test_unauthorized_reader_never_forwards(setup):
     reader.get_me = get_me
     assert execute(setup) is None
     assert not owner.bot.calls
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("operation", ["get_me", "get_input_entity", "get_messages"])
+def test_staging_flood_wait_defers_with_correct_diagnostics(setup, caplog, operation):
+    owner, reader, _, target = setup
+
+    async def wait(*args, **kwargs):
+        raise FloodWaitError(request=None, capture=60)
+
+    setattr(reader, operation, wait)
+    with caplog.at_level("INFO", logger="forwarder"):
+        with pytest.raises(TransportRateLimited) as caught:
+            execute(setup)
+    assert caught.value.retry_after_seconds == 60
+    assert caught.value.backend == "telethon"
+    assert caught.value.op_name == "local_video_staging"
+    assert "VIDEO_LOCAL_BOT_API_START" in caplog.text
+    assert "VIDEO_LOCAL_BOT_API_FALLBACK" not in caplog.text
+    expected = ["forward", "delete"] if operation == "get_messages" else []
+    assert [call[0] for call in owner.bot.calls] == expected
     assert not target.exists()
