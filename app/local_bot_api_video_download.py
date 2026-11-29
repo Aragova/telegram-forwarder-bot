@@ -96,6 +96,7 @@ async def _resolve_staging(reader, staging):
 
 async def _borrow_cache_path(bot, reader, staging, source, message, document, staging_entity):
     staged = None
+    primary_failed = False
     try:
         await assert_delivery_job_current()
         forwarded = await bot.forward_message(
@@ -128,11 +129,27 @@ async def _borrow_cache_path(bot, reader, staging, source, message, document, st
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != document.size:
             return None
         return path
+    except BaseException:
+        # Cleanup must not replace a primary failure or cancellation.
+        primary_failed = True
+        raise
     finally:
         if staged is not None:
             try:
                 if not await bot.delete_message(staging, staged, request_timeout=15):
                     logger.warning("VIDEO_LOCAL_BOT_API_STAGING_DELETE_FAILED | message_id=%s", staged)
+            except (TransportRateLimited, TelegramRetryAfter) as exc:
+                logger.warning(
+                    "VIDEO_LOCAL_BOT_API_STAGING_DELETE_FAILED | message_id=%s | error_type=%s",
+                    staged, type(exc).__name__,
+                )
+                if not primary_failed:
+                    if isinstance(exc, TransportRateLimited):
+                        raise
+                    raise TransportRateLimited(
+                        retry_after_seconds=max(1, int(exc.retry_after)), backend="bot",
+                        op_name="delete_message", key="local_video_download",
+                    ) from exc
             except Exception as exc:
                 # The channel must have auto-delete enabled, also covering an
                 # uncertain forward result or process crash.

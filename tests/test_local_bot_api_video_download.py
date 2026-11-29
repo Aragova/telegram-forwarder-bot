@@ -8,6 +8,8 @@ from types import SimpleNamespace as NS
 import pytest
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.methods import DeleteMessage
 from app import local_bot_api_video_download as local
 from app import parallel_video_download as parallel
 from app.bot_api_session import create_bot_api_session
@@ -315,4 +317,50 @@ def test_staging_flood_wait_defers_with_correct_diagnostics(setup, caplog, opera
     assert "VIDEO_LOCAL_BOT_API_FALLBACK" not in caplog.text
     expected = ["forward", "delete"] if operation == "get_messages" else []
     assert [call[0] for call in owner.bot.calls] == expected
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("raw_retry", [False, True])
+@pytest.mark.parametrize("wrong_size", [False, True])
+def test_staging_cleanup_rate_limit_defers_instead_of_fallback(setup, raw_retry, wrong_size):
+    owner, _, _, target = setup
+    if wrong_size:
+        owner.bot.media_size = 4
+
+    async def delete(*args, **kwargs):
+        if raw_retry:
+            raise TelegramRetryAfter(method=DeleteMessage(chat_id=-100222, message_id=8),
+                                     message="retry", retry_after=60)
+        raise TransportRateLimited(retry_after_seconds=60, backend="bot",
+                                   op_name="delete_message", key="local_video_download")
+
+    owner.bot.delete_message = delete
+    with pytest.raises(TransportRateLimited) as caught:
+        execute(setup)
+    assert caught.value.retry_after_seconds == 60
+    assert caught.value.op_name == "delete_message"
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_cleanup_rate_limit_does_not_replace_primary_failure(setup, monkeypatch, cancelled):
+    owner, _, _, target = setup
+    cache = owner.bot.cache
+    original = Path.stat
+
+    async def delete(*args, **kwargs):
+        raise TransportRateLimited(retry_after_seconds=60, backend="bot",
+                                   op_name="delete_message", key="local_video_download")
+
+    def stat_error(path, *args, **kwargs):
+        if path == cache:
+            if cancelled:
+                raise asyncio.CancelledError()
+            raise PermissionError(errno.EACCES, "private-token", str(cache))
+        return original(path, *args, **kwargs)
+
+    owner.bot.delete_message = delete
+    monkeypatch.setattr(Path, "stat", stat_error)
+    with pytest.raises(asyncio.CancelledError if cancelled else OSError):
+        execute(setup)
     assert not target.exists()
