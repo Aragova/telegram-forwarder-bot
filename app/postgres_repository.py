@@ -1519,6 +1519,21 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     ON routing(source_id, source_thread_id, is_active)
                     """
                 )
+                # Global staging-channel exclusion checks must not scan
+                # every tenant's routes or historical campaign targets.
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_routing_target_lookup ON routing(target_id)")
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_channels_active_channel_lookup "
+                    "ON channels(channel_id) WHERE is_active = TRUE"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_rule_repost_campaign_targets_target "
+                    "ON rule_repost_campaign_targets(target_id)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_campaign_scheduled_post_targets_target "
+                    "ON campaign_scheduled_post_targets(target_id)"
+                )
                 cur.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_routing_next_run
