@@ -7,6 +7,7 @@ from pathlib import Path
 from telethon.errors import FloodWaitError
 
 from .transport_policy import TransportRateLimited
+from .transport import TelethonTransportProxy
 
 from .config import settings
 from .runtime_utils import run_db
@@ -162,7 +163,11 @@ class SenderFetchDownloadHelpers:
             if client is None:
                 logger.warning("Telethon клиент недоступен для скачивания медиа")
                 return None
-            file_path = await client.download_media(
+            download = (
+                client.download_source_video if isinstance(client, TelethonTransportProxy)
+                else client.download_media
+            )
+            file_path = await download(
                 message,
                 file=str(download_target_path),
                 progress_callback=progress_callback,

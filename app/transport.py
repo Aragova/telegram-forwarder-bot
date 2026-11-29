@@ -161,6 +161,12 @@ class TelethonTransportProxy:
             func=lambda: self._client(*args, **kwargs),
         )
 
+    async def download_source_video(self, message, *, file, progress_callback):
+        return await self.download_media(
+            message, file=file, progress_callback=progress_callback,
+            _parallel_source_video=True,
+        )
+
     def __getattr__(self, name: str):
         attr = getattr(self._client, name)
 
@@ -181,12 +187,19 @@ class TelethonTransportProxy:
                 selected_policy = self._policy
                 lane = "send"
 
+            parallel_video = name == "download_media" and kwargs.pop("_parallel_source_video", False)
+            if parallel_video:
+                from app.parallel_video_download import download_source_video
+
+                call = lambda: download_source_video(self._client, *args, **kwargs)
+            else:
+                call = lambda: attr(*args, **kwargs)
             started = time.monotonic()
             operation = selected_policy.execute(
                 backend="telethon",
                 key=f"{self._label}.{name}",
                 op_name=name,
-                func=lambda: attr(*args, **kwargs),
+                func=call,
             )
             completed_bulk_download = False
             try:
