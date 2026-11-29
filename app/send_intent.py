@@ -1,6 +1,7 @@
 """Per-delivery publication fence and durable MTProto request identity."""
 from __future__ import annotations
 
+from asyncio import sleep
 import hashlib
 import json
 import logging
@@ -129,7 +130,45 @@ def _check_fence(intent: PublicationIntent) -> None:
         raise PublicationAlreadyAttempted("Previous publication must be reconciled; no alternate send")
 
 
+# Short explicit Telegram rejections are safe to retry in-place for campaigns.
+# Keep worker-owned delivery deferral and long waits outside this hotfix.
+_CAMPAIGN_WAIT_BUDGET_SECONDS = 120
+_CAMPAIGN_MAX_WAITS = 8
+
+
 async def run_with_cooldown(call, *, account_scope, backend, op_name, peer_scope=None):
+    intent = _intent.get()
+    kwargs = dict(account_scope=account_scope, backend=backend, op_name=op_name, peer_scope=peer_scope)
+    if intent is None or intent.kind != "campaign" or not account_scope:
+        return await _run_with_cooldown_once(call, **kwargs)
+
+    budget = _CAMPAIGN_WAIT_BUDGET_SECONDS
+    for attempt in range(_CAMPAIGN_MAX_WAITS + 1):
+        ordinal = intent.ordinal
+        try:
+            return await _run_with_cooldown_once(call, **kwargs)
+        except (TransportRateLimited, TelegramRetryAfter, FloodWaitError, SlowModeWaitError) as exc:
+            # Unknown/partially accepted writes must never be replayed.
+            if intent.blocked or intent.uncertain:
+                raise
+            if isinstance(exc, TransportRateLimited):
+                delay = max(1, exc.retry_after_seconds)
+            elif isinstance(exc, TelegramRetryAfter):
+                delay = max(1, int(exc.retry_after)) + 1
+            else:
+                delay = max(1, int(exc.seconds)) + 1
+            if delay > budget or attempt == _CAMPAIGN_MAX_WAITS:
+                raise
+            # A definitive RPC rejection consumed the ordinal in _bind_identity.
+            # Retry the same request with exactly the same durable random IDs.
+            intent.ordinal = ordinal
+            budget -= delay
+            logger.info("CAMPAIGN_PUBLICATION_COOLDOWN | key=%s | wait=%s", intent.key, delay)
+            await sleep(delay)
+    raise AssertionError("Unreachable campaign cooldown retry state")
+
+
+async def _run_with_cooldown_once(call, *, account_scope, backend, op_name, peer_scope=None):
     intent = _intent.get()
     if intent is None or not account_scope:
         return await call()

@@ -2730,3 +2730,63 @@ def test_local_video_staging_eligibility_is_global_and_owner_scoped(repo):
                 cur.execute("DELETE FROM channels WHERE channel_id=%s", (staging,))
                 cur.execute("DELETE FROM routing WHERE source_id=%s OR id=%s", (staging, rule_id))
                 cur.execute("DELETE FROM tenants WHERE id IN (%s,%s)", (tenant_id, foreign_tenant_id))
+
+
+def test_local_video_staging_global_absence_probes_use_indexes(repo):
+    # Populate the actual tables with varied IDs, then let PostgreSQL choose
+    # its natural plan for an absent staging ID. Roll back all synthetic rows.
+    prefix = f"staging-plan-{uuid4().hex}-"
+    missing = prefix + "absent"
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SAVEPOINT staging_plan")
+            try:
+                cur.execute(
+                    """INSERT INTO routing(source_id,target_id,created_date,is_active)
+                       SELECT %s || 'source-' || n, %s || n, '2026-01-01', FALSE
+                       FROM generate_series(1,10000) AS n""",
+                    (prefix, prefix),
+                )
+                cur.execute(
+                    """INSERT INTO channels(channel_id,channel_type,added_date,is_active)
+                       SELECT %s || n, 'target', '2026-01-01', TRUE
+                       FROM generate_series(1,10000) AS n""",
+                    (prefix,),
+                )
+                cur.execute(
+                    """INSERT INTO rule_repost_campaign_targets(rule_id,target_id,is_active)
+                       SELECT 0, %s || n, FALSE FROM generate_series(1,10000) AS n""",
+                    (prefix,),
+                )
+                cur.execute(
+                    """INSERT INTO campaign_scheduled_post_targets(scheduled_post_id,rule_id,target_id,is_active)
+                       SELECT 0, 0, %s || n, FALSE FROM generate_series(1,10000) AS n""",
+                    (prefix,),
+                )
+                cur.execute("ANALYZE routing, channels, rule_repost_campaign_targets, campaign_scheduled_post_targets")
+                cur.execute(
+                    """EXPLAIN (FORMAT JSON) SELECT NOT EXISTS (
+                           SELECT 1 FROM routing WHERE source_id = %s
+                           UNION ALL
+                           SELECT 1 FROM routing WHERE target_id = %s
+                           UNION ALL
+                           SELECT 1 FROM channels
+                           WHERE is_active = TRUE AND (channel_id = %s OR channel_id IS NULL)
+                           UNION ALL
+                           SELECT 1 FROM rule_repost_campaign_targets WHERE target_id = %s
+                           UNION ALL
+                           SELECT 1 FROM campaign_scheduled_post_targets WHERE target_id = %s
+                       )""",
+                    (missing,) * 5,
+                )
+                plan = json.dumps(cur.fetchone()["QUERY PLAN"])
+                for index in (
+                    "idx_routing_target_lookup",
+                    "idx_channels_active_channel_lookup",
+                    "idx_rule_repost_campaign_targets_target",
+                    "idx_campaign_scheduled_post_targets_target",
+                ):
+                    assert index in plan, plan
+            finally:
+                cur.execute("ROLLBACK TO SAVEPOINT staging_plan")
+                cur.execute("RELEASE SAVEPOINT staging_plan")
