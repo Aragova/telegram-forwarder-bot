@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from pathlib import Path
 
 from telethon.errors import FloodWaitError
 
 from .transport_policy import TransportRateLimited
+from .transport import TelethonTransportProxy
 
 from .config import settings
 from .runtime_utils import run_db
@@ -56,6 +58,10 @@ class SenderFetchDownloadHelpers:
         source_message_id: int | None = None,
     ):
         started_at = time.monotonic()
+        first_progress_at: float | None = None
+        last_progress_at: float | None = None
+        max_progress_gap_sec = 0.0
+        last_progress_bytes = 0
         last_emit_at = 0.0
         last_emit_percent = -1
         last_ui_emit_at = 0.0
@@ -71,12 +77,24 @@ class SenderFetchDownloadHelpers:
         ext = getattr(getattr(message, "file", None), "ext", None) or ".mp4"
         if not str(ext).startswith("."):
             ext = f".{ext}"
-        download_target_path = cache_dir / f"video_src_{delivery_part}_{message_id}_{int(time.time() * 1000)}{ext}"
+        download_target_path = cache_dir / (
+            f"video_src_{delivery_part}_{message_id}_{int(time.time() * 1000)}_{uuid.uuid4().hex}{ext}"
+        )
 
         def progress_callback(current: int, total: int):
             nonlocal last_emit_at, last_emit_percent, last_ui_emit_at
+            nonlocal first_progress_at, last_progress_at, max_progress_gap_sec, last_progress_bytes
 
             now = time.monotonic()
+            if current != last_progress_bytes:
+                if current > 0:
+                    if first_progress_at is None:
+                        first_progress_at = now
+                    if last_progress_at is not None:
+                        max_progress_gap_sec = max(max_progress_gap_sec, now - last_progress_at)
+                    last_progress_at = now
+                # A reset to zero is display progress, not newly received data.
+                last_progress_bytes = current
             elapsed = max(now - started_at, 0.001)
             speed = current / elapsed if elapsed > 0 else 0.0
             percent = int((current / total) * 100) if total else 0
@@ -143,6 +161,7 @@ class SenderFetchDownloadHelpers:
                 except Exception:
                     pass
 
+        owns_staging = False
         try:
             logger.info("📥 Начинаю скачивание исходного видео...")
 
@@ -150,7 +169,9 @@ class SenderFetchDownloadHelpers:
             if client is None:
                 logger.warning("Telethon клиент недоступен для скачивания медиа")
                 return None
-            file_path = await client.download_media(
+            owns_staging = isinstance(client, TelethonTransportProxy)
+            download = client.download_source_video if owns_staging else client.download_media
+            file_path = await download(
                 message,
                 file=str(download_target_path),
                 progress_callback=progress_callback,
@@ -174,7 +195,14 @@ class SenderFetchDownloadHelpers:
                 logger.warning("Не удалось скачать исходное видео: файл пустой")
                 return None
 
-            elapsed_total = time.monotonic() - started_at
+            finished_at = time.monotonic()
+            elapsed_total = finished_at - started_at
+            first_progress_sec = (
+                first_progress_at - started_at if first_progress_at is not None else None
+            )
+            transfer_elapsed_sec = (
+                finished_at - first_progress_at if first_progress_at is not None else None
+            )
             avg_speed = file_size / elapsed_total if elapsed_total > 0 else 0.0
 
             logger.info(
@@ -182,6 +210,14 @@ class SenderFetchDownloadHelpers:
                 _format_bytes_ru(file_size),
                 elapsed_total,
                 _format_speed_ru(avg_speed),
+            )
+
+            logger.info(
+                "VIDEO_DOWNLOAD_TIMING | delivery_id=%s | elapsed_sec=%.3f | "
+                "first_progress_sec=%s | transfer_after_first_progress_sec=%s | "
+                "max_progress_gap_sec=%.3f",
+                delivery_id, elapsed_total, first_progress_sec, transfer_elapsed_sec,
+                max_progress_gap_sec,
             )
 
             if delivery_id is not None and rule_id is not None:
@@ -203,6 +239,9 @@ class SenderFetchDownloadHelpers:
                             "total_bytes": file_size,
                             "downloaded_human": _format_bytes_ru(file_size),
                             "elapsed_sec": round(elapsed_total, 2),
+                            "first_progress_sec": round(first_progress_sec, 3) if first_progress_sec is not None else None,
+                            "transfer_after_first_progress_sec": round(transfer_elapsed_sec, 3) if transfer_elapsed_sec is not None else None,
+                            "max_progress_gap_sec": round(max_progress_gap_sec, 3),
                             "avg_speed_bytes_per_sec": round(avg_speed, 2),
                             "avg_speed_human": _format_speed_ru(avg_speed),
                         },
@@ -213,10 +252,11 @@ class SenderFetchDownloadHelpers:
             return path
 
         except (FloodWaitError, TransportRateLimited) as exc:
-            try:
-                download_target_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Не удалось удалить незавершённую загрузку: %s", download_target_path)
+            if not owns_staging:
+                try:
+                    download_target_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Не удалось удалить незавершённую загрузку: %s", download_target_path)
             if isinstance(exc, TransportRateLimited):
                 raise
             raise TransportRateLimited(

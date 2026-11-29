@@ -5,7 +5,10 @@ import inspect
 import logging
 import time
 
+from telethon.errors import FloodWaitError
+
 from app.transport_policy import (
+    TransportRateLimited,
     TransportPolicy,
     build_sender_telethon_read_policy,
     build_sender_telethon_media_policy,
@@ -148,6 +151,7 @@ class TelethonTransportProxy:
         self._media_policy = build_sender_telethon_media_policy() if isinstance(policy, TransportPolicy) else policy
         self._upload_policy = build_sender_telethon_upload_policy() if isinstance(policy, TransportPolicy) else policy
         self._control_read_timeout_sec = _TELETHON_READ_TIMEOUT_SEC
+        self._video_download_profiles = {}
 
     @property
     def raw(self):
@@ -161,55 +165,81 @@ class TelethonTransportProxy:
             func=lambda: self._client(*args, **kwargs),
         )
 
-    def __getattr__(self, name: str):
-        attr = getattr(self._client, name)
+    async def download_source_video(self, message, *, file, progress_callback):
+        from app.parallel_video_download import download_source_video
 
-        if not callable(attr):
-            return attr
+        return await download_source_video(
+            self._client, message, file=file, progress_callback=progress_callback,
+            profiles=self._video_download_profiles,
+            execute=lambda call: self._execute_telethon("download_media", call),
+        )
 
-        async def _wrapped(*args, **kwargs):
-            if name in _TELETHON_CONTROL_OPS:
-                selected_policy = self._read_policy
-                lane = "control"
-            elif name in _TELETHON_MEDIA_OPS:
-                selected_policy = self._media_policy
-                lane = "bulk"
-            elif name == "send_file":
-                selected_policy = self._upload_policy
-                lane = "upload"
+    async def _execute_telethon(self, name, call):
+        if name in _TELETHON_CONTROL_OPS:
+            selected_policy = self._read_policy
+            lane = "control"
+        elif name in _TELETHON_MEDIA_OPS:
+            selected_policy = self._media_policy
+            lane = "bulk"
+        elif name == "send_file":
+            selected_policy = self._upload_policy
+            lane = "upload"
+        else:
+            selected_policy = self._policy
+            lane = "send"
+
+        started = time.monotonic()
+        operation = selected_policy.execute(
+            backend="telethon",
+            key=f"{self._label}.{name}",
+            op_name=name,
+            func=call,
+        )
+        bulk_outcome = None
+        try:
+            if lane == "control":
+                result = await asyncio.wait_for(operation, timeout=self._control_read_timeout_sec)
             else:
-                selected_policy = self._policy
-                lane = "send"
-
-            started = time.monotonic()
-            operation = selected_policy.execute(
-                backend="telethon",
-                key=f"{self._label}.{name}",
-                op_name=name,
-                func=lambda: attr(*args, **kwargs),
-            )
-            try:
-                if lane == "control":
-                    # Safe to cancel READ operations. Never wrap sends or
-                    # uploads in this timeout: acceptance may be ambiguous.
-                    result = await asyncio.wait_for(operation, timeout=self._control_read_timeout_sec)
-                else:
-                    result = await operation
-            except asyncio.TimeoutError:
-                if lane == "control":
-                    logger.warning(
-                        "TELETHON_CONTROL_READ_TIMEOUT | op=%s | timeout_sec=%s | action=free_control_slot",
-                        name, self._control_read_timeout_sec,
+                result = await operation
+                if lane == "bulk" and result:
+                    bulk_outcome = "COMPLETED"
+        except asyncio.CancelledError:
+            if lane == "bulk":
+                bulk_outcome = "CANCELLED"
+            raise
+        except (FloodWaitError, TransportRateLimited):
+            if lane == "bulk":
+                bulk_outcome = "DEFERRED"
+            raise
+        except asyncio.TimeoutError:
+            if lane == "control":
+                logger.warning(
+                    "TELETHON_CONTROL_READ_TIMEOUT | op=%s | timeout_sec=%s | action=free_control_slot",
+                    name, self._control_read_timeout_sec,
+                )
+            raise
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= 3.0:
+                if bulk_outcome is not None:
+                    logger.info(
+                        "TELETHON_BULK_%s | lane=%s | op=%s | elapsed_sec=%.1f",
+                        bulk_outcome, lane, name, elapsed,
                     )
-                raise
-            finally:
-                elapsed = time.monotonic() - started
-                if elapsed >= 3.0:
+                else:
                     logger.warning(
                         "TELETHON_TRANSPORT_SLOW | lane=%s | op=%s | elapsed_sec=%.1f",
                         lane, name, elapsed,
                     )
-            return result
+        return result
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._client, name)
+        if not callable(attr):
+            return attr
+
+        async def _wrapped(*args, **kwargs):
+            return await self._execute_telethon(name, lambda: attr(*args, **kwargs))
 
         return _wrapped
 

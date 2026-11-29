@@ -228,6 +228,10 @@ def test_download_video_source_success_smoke(monkeypatch, tmp_path):
     assert any(event["event_type"] == "video_download_completed" for event in owner.logged_events)
     assert owner.scheduled_events[-1]["extra"]["stage"] == "download"
     assert owner.logged_events[-1]["extra"]["stage"] == "download"
+    timing = owner.logged_events[-1]["extra"]
+    assert timing["first_progress_sec"] is not None
+    assert timing["transfer_after_first_progress_sec"] is not None
+    assert timing["max_progress_gap_sec"] == 0.0
 
 
 def test_download_video_source_no_path_smoke(monkeypatch, tmp_path, caplog):
@@ -374,3 +378,35 @@ def test_source_download_without_reader_logs_explicit_warning_and_skips_rpc(monk
     assert result is None
     assert "Telethon клиент недоступен для скачивания медиа" in caplog.text
     assert not list(settings.media_cache_path.iterdir())
+
+
+def test_download_progress_reset_keeps_gap_between_positive_updates(monkeypatch, tmp_path):
+    import types
+    from app import sender_fetch_download_helpers as helper_module
+
+    async def fake_run_db(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(helper_module, "run_db", fake_run_db)
+    monkeypatch.setattr(helper_module.settings, "base_dir_raw", str(tmp_path))
+    monkeypatch.setattr(helper_module.settings, "media_cache_dir", "cache")
+    ticks = iter([1.0, 2.0, 12.0, 17.0, 18.0])
+    monkeypatch.setattr(helper_module, "time", types.SimpleNamespace(
+        monotonic=lambda: next(ticks), time=lambda: 100.0,
+    ))
+
+    class FallbackDownload:
+        async def download_media(self, message, file, progress_callback):
+            progress_callback(50, 100)
+            progress_callback(0, 100)
+            progress_callback(100, 100)
+            Path(file).write_bytes(b"x" * 100)
+            return file
+
+    owner = _owner(FallbackDownload())
+    result = asyncio.run(helper_module.SenderFetchDownloadHelpers(owner).download_video_source(
+        types.SimpleNamespace(id=55), delivery_id=1, rule_id=2,
+    ))
+    assert result is not None
+    timing = owner.logged_events[-1]["extra"]
+    assert timing["max_progress_gap_sec"] == 15.0
