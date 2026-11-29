@@ -502,3 +502,108 @@ def test_custom_emoji_fallback_is_bounded_and_fail_closed(failure):
         assert len(client.calls) == (2 if failure in {"twice", "fallback_timeout"} else 1)
 
     asyncio.run(scenario())
+
+
+def test_campaign_fifty_albums_survive_floodwait_with_same_random_ids(monkeypatch):
+    class CampaignRepository(MemoryRepository):
+        def get_or_create_campaign_mtproto_random_ids(self, key, ordinal, fingerprint, count):
+            return self.get_or_create_mtproto_random_ids(key, ordinal, fingerprint, count)
+
+    class RawAlbumTelethon(RawTelethon):
+        async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
+            self.calls.append((request.peer.channel_id, tuple(m.random_id for m in request.multi_media)))
+            if len(self.calls) == 11:
+                raise FloodWaitError(request=request, capture=5)
+            return object()
+
+    async def scenario():
+        repo = CampaignRepository()
+        client = publication_client_class(RawAlbumTelethon)()
+        waits = []
+
+        async def fake_sleep(seconds):
+            waits.append(seconds)
+            repo.waits.clear()
+
+        monkeypatch.setattr("app.send_intent.sleep", fake_sleep)
+        media = types.InputMediaDocument(id=types.InputDocument(id=1, access_hash=2, file_reference=b"ref"))
+        for channel in range(1, 51):
+            request = functions.messages.SendMultiMediaRequest(
+                peer=types.InputPeerChannel(channel, 10),
+                multi_media=[types.InputSingleMedia(media=media, message="one"),
+                             types.InputSingleMedia(media=media, message="two")],
+            )
+            intent = PublicationIntent(repo, str(channel), kind="campaign")
+            with publication_scope(intent):
+                await client(request)
+            assert intent.ordinal == 1
+        assert waits == [6]
+        assert len(client.calls) == 51
+        assert client.calls[10] == client.calls[11]
+        assert len(repo.ids) == 50
+        assert [peer for peer, _ in client.calls] == list(range(1, 12)) + list(range(11, 51))
+
+    asyncio.run(scenario())
+
+
+def test_campaign_bot_waits_for_existing_cooldown_and_explicit_retry_after(monkeypatch):
+    async def scenario():
+        repo = MemoryRepository()
+        repo.waits["bot:7"] = 3
+        raw = RawBot()
+        raw.error = TelegramRetryAfter(method=SendMessage(chat_id=1, text="x"),
+                                       message="rate limited", retry_after=2)
+        bot = _bot(raw)
+        waits = []
+
+        async def fake_sleep(seconds):
+            waits.append(seconds)
+            repo.waits.clear()
+            if len(waits) == 2:
+                raw.error = None
+
+        monkeypatch.setattr("app.send_intent.sleep", fake_sleep)
+        with publication_scope(PublicationIntent(repo, "campaign", kind="campaign")):
+            result = await bot.send_message(chat_id=1, text="x")
+        assert result.message_id == 2
+        assert waits == [3, 3]
+        assert raw.calls == 2
+
+    asyncio.run(scenario())
+
+
+def test_campaign_unknown_outcome_is_not_retried(monkeypatch):
+    async def scenario():
+        raw = RawBot()
+        raw.error = TimeoutError("lost response")
+        bot = _bot(raw)
+        intent = PublicationIntent(MemoryRepository(), "campaign", kind="campaign")
+
+        async def forbidden_sleep(_seconds):
+            pytest.fail("Unknown publication must not be retried")
+
+        monkeypatch.setattr("app.send_intent.sleep", forbidden_sleep)
+        with publication_scope(intent), pytest.raises(TimeoutError):
+            await bot.send_message(chat_id=1, text="x")
+        assert intent.uncertain and intent.blocked
+        assert raw.calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_campaign_excessive_shared_cooldown_still_prevents_rpc(monkeypatch):
+    async def scenario():
+        repo = MemoryRepository()
+        repo.waits["bot:7"] = 121
+        raw = RawBot()
+
+        async def forbidden_sleep(_seconds):
+            pytest.fail("Wait exceeds hotfix budget")
+
+        monkeypatch.setattr("app.send_intent.sleep", forbidden_sleep)
+        with publication_scope(PublicationIntent(repo, "campaign", kind="campaign")):
+            with pytest.raises(TransportRateLimited):
+                await _bot(raw).send_message(chat_id=1, text="x")
+        assert raw.calls == 0
+
+    asyncio.run(scenario())
