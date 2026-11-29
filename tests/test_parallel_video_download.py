@@ -314,3 +314,90 @@ def test_wait_observation_ignores_other_task_context():
     finally:
         module._observation.reset(token)
         handler.close()
+
+
+def test_longest_rate_limit_preserves_real_exception():
+    from app.transport_policy import TransportRateLimited
+
+    short = errors.FloodWaitError(request=None, capture=5)
+    long = TransportRateLimited(
+        retry_after_seconds=45, backend="telethon", op_name="download_media", key="test",
+    )
+    assert module._longest_rate_limit([ValueError("other"), short, long, None]) is long
+    assert module._longest_rate_limit([short]) is short
+    assert module._longest_rate_limit([None, ValueError("other")]) is None
+
+
+def test_cancel_during_disk_write_drains_thread_before_cleanup(data, tmp_path, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    original = module._TemporaryDownload.write
+    cleanup = module._TemporaryDownload.cleanup
+
+    def blocked_write(self, offset, chunk):
+        entered.set()
+        assert release.wait(5)
+        original(self, offset, chunk)
+        finished.set()
+
+    def checked_cleanup(self, **kwargs):
+        assert finished.is_set()
+        return cleanup(self, **kwargs)
+
+    monkeypatch.setattr(module._TemporaryDownload, "write", blocked_write)
+    monkeypatch.setattr(module._TemporaryDownload, "cleanup", checked_cleanup)
+
+    async def scenario():
+        raw = Raw(data)
+        task = asyncio.create_task(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+        assert all(stream.closed for stream in raw.streams)
+        assert not list(tmp_path.iterdir())
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_temp_open_removes_owned_file(data, tmp_path, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    original = module._TemporaryDownload.open
+
+    def blocked_open(self):
+        original(self)
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(module._TemporaryDownload, "open", blocked_open)
+
+    async def scenario():
+        task = asyncio.create_task(module.download_source_video(
+            Raw(data), message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not list(tmp_path.iterdir())
+
+    asyncio.run(scenario())

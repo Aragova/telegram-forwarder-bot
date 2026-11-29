@@ -130,21 +130,81 @@ async def _close_preserving_error(stream, *, failed: bool):
         logger.debug("VIDEO_DOWNLOAD_ITERATOR_CLOSE_AFTER_ERROR", exc_info=True)
 
 
+async def _file_io(operation, *args):
+    """Drain a running filesystem operation before cancellation releases ownership."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Cancelling the await does not stop a thread. Keep ownership until
+        # it exits, including when shutdown requests cancellation twice.
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+class _TemporaryDownload:
+    """Synchronous filesystem primitives, called exclusively via _file_io."""
+    def __init__(self, path: Path):
+        self.path = path
+        self.partial: Path | None = None
+        self.output = None
+        self.published = False
+
+    def open(self):
+        self.output = tempfile.NamedTemporaryFile(
+            mode="w+b", prefix=self.path.name + ".", suffix=".part",
+            dir=self.path.parent, delete=False,
+        )
+        self.partial = Path(self.output.name)
+
+    def write(self, offset: int, chunk) -> None:
+        self.output.seek(offset)
+        if self.output.write(chunk) != len(chunk):
+            raise OSError("Incomplete local file write")
+
+    def publish(self, expected_size: int):
+        self.output.flush()
+        if os.fstat(self.output.fileno()).st_size != expected_size:
+            raise OSError("Incomplete Telegram document download")
+        self.output.close()
+        os.replace(self.partial, self.path)
+        self.published = True
+
+    def cleanup(self, *, keep_published: bool):
+        try:
+            if self.output is not None:
+                self.output.close()
+        finally:
+            if self.partial is not None:
+                self.partial.unlink(missing_ok=True)
+            if self.published and not keep_published:
+                self.path.unlink(missing_ok=True)
+
+
 class _DownloadWriter:
-    def __init__(self, output, size: int, progress_callback):
+    def __init__(self, output: _TemporaryDownload, size: int, progress_callback):
         self.output = output
         self.size = size
         self.progress_callback = progress_callback
         self.downloaded = 0
+        self._write_lock = asyncio.Lock()
 
-    def write(self, offset: int, chunk) -> None:
-        # No await between seek/write: the event-loop owns this cursor.
-        self.output.seek(offset)
-        if self.output.write(chunk) != len(chunk):
-            raise OSError("Incomplete local file write")
-        self.downloaded += len(chunk)
-        if self.progress_callback is not None:
-            self.progress_callback(self.downloaded, self.size)
+    async def write(self, offset: int, chunk) -> None:
+        # Hold the lock across both seek/write and cancellation drainage.
+        # No other range can change the shared cursor during a disk write.
+        async with self._write_lock:
+            await _file_io(self.output.write, offset, chunk)
+            self.downloaded += len(chunk)
+            if self.progress_callback is not None:
+                self.progress_callback(self.downloaded, self.size)
 
 
 async def _read_range(client, document, writer: _DownloadWriter, first: int, stop: int):
@@ -160,7 +220,7 @@ async def _read_range(client, document, writer: _DownloadWriter, first: int, sto
             expected = min(CHUNK_BYTES, writer.size - offset)
             if offset >= stop * CHUNK_BYTES or expected <= 0 or len(chunk) != expected:
                 raise OSError("Unexpected Telegram download chunk size or offset")
-            writer.write(offset, chunk)
+            await writer.write(offset, chunk)
             offset += expected
         if offset != min(stop * CHUNK_BYTES, writer.size):
             raise OSError("Telegram download range ended prematurely")
@@ -171,6 +231,15 @@ async def _read_range(client, document, writer: _DownloadWriter, first: int, sto
 
 def _wait_seconds(exc):
     return max(1, int(getattr(exc, "retry_after_seconds", getattr(exc, "seconds", 1))))
+
+
+def _longest_rate_limit(exceptions) -> errors.FloodWaitError | TransportRateLimited | None:
+    selected = None
+    for item in exceptions:
+        if isinstance(item, (errors.FloodWaitError, TransportRateLimited)):
+            if selected is None or _wait_seconds(item) > _wait_seconds(selected):
+                selected = item
+    return selected
 
 
 async def _read_window(client, document, writer, ranges):
@@ -185,9 +254,11 @@ async def _read_window(client, document, writer, ranges):
             task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         if not isinstance(exc, asyncio.CancelledError):
-            limits = [item for item in [exc, *results] if isinstance(item, RATE_ERRORS)]
-            if limits:
-                raise max(limits, key=_wait_seconds)
+            limit = _longest_rate_limit([exc, *results])
+            if isinstance(limit, errors.FloodWaitError):
+                raise limit
+            if isinstance(limit, TransportRateLimited):
+                raise limit
         raise
 
 
@@ -217,21 +288,20 @@ async def _download_windows(client, document, writer, profile, waits):
 
 
 async def _download_atomic(client, document, path, progress_callback, profile, waits):
-    partial = None
+    output = _TemporaryDownload(path)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w+b", prefix=path.name + ".", suffix=".part", dir=path.parent, delete=False,
-        ) as output:
-            partial = Path(output.name)
-            writer = _DownloadWriter(output, int(document.size), progress_callback)
-            await _download_windows(client, document, writer, profile, waits)
-            output.flush()
-            if writer.downloaded != writer.size or os.fstat(output.fileno()).st_size != writer.size:
-                raise OSError("Incomplete Telegram document download")
-        os.replace(partial, path)
-    finally:
-        if partial is not None:
-            partial.unlink(missing_ok=True)
+        await _file_io(output.open)
+        writer = _DownloadWriter(output, int(document.size), progress_callback)
+        await _download_windows(client, document, writer, profile, waits)
+        if writer.downloaded != writer.size:
+            raise OSError("Incomplete Telegram document download")
+        await _file_io(output.publish, writer.size)
+    except BaseException:
+        try:
+            await _file_io(lambda: output.cleanup(keep_published=False))
+        except Exception:
+            logger.exception("VIDEO_DOWNLOAD_PARTIAL_CLEANUP_FAILED")
+        raise
     return str(path)
 
 
