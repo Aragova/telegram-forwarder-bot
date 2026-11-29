@@ -510,7 +510,7 @@ def _copy_verified_cache(source, partial, expected_size, metadata):
     """Copy from one verified descriptor, with bounded reads and no path reopen."""
     try:
         # O_NONBLOCK also prevents a substituted FIFO from blocking the worker.
-        borrowed = open(source, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK))
+        borrowed = open(source, "rb", opener=lambda path, flags: os.open(path, flags | getattr(os, "O_NONBLOCK", 0)))
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         raise CacheFileChanged("Файл кеша Bot API изменился") from None
     with borrowed:

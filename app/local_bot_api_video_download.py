@@ -122,7 +122,7 @@ async def _borrow_cache_path(bot, reader, staging, source, message, document, st
         if not path.is_absolute():
             return None
         try:
-            metadata = path.stat()
+            metadata = await asyncio.to_thread(path.stat)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
@@ -228,7 +228,7 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
             "forwardMessage": "forward_message",
             "getFile": "get_file",
             "deleteMessage": "delete_message",
-        }.get(getattr(exc.method, "__api_method__", None), "local_video_staging")
+        }.get(getattr(getattr(exc, "method", None), "__api_method__", None), "local_video_staging")
         raise TransportRateLimited(
             retry_after_seconds=max(1, int(exc.retry_after)), backend="bot",
             op_name=operation, key="local_video_download",

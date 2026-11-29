@@ -493,3 +493,43 @@ def test_cache_mutation_during_copy_is_rejected(setup, monkeypatch):
     assert checks == 2
     assert not target.exists()
     assert set(target.parent.iterdir()) == {cache}
+
+
+def test_cache_copy_without_nonblock_flag(setup, monkeypatch):
+    monkeypatch.delattr(parallel.os, "O_NONBLOCK", raising=False)
+    _, _, _, target = setup
+    assert execute(setup) == str(target)
+    assert target.read_bytes() == b"abc"
+
+
+def test_retry_after_without_method_uses_staging_operation(setup):
+    owner, _, _, _ = setup
+
+    async def wait(*args, **kwargs):
+        exc = TelegramRetryAfter(method=GetChat(chat_id=-100222), message="retry", retry_after=60)
+        del exc.method
+        raise exc
+
+    owner.bot.get_chat = wait
+    with pytest.raises(TransportRateLimited) as caught:
+        execute(setup)
+    assert caught.value.op_name == "local_video_staging"
+
+
+def test_cache_stat_runs_off_event_loop(setup, monkeypatch):
+    import threading
+
+    owner, _, _, target = setup
+    main_thread = threading.get_ident()
+    cache = owner.bot.cache
+    original = Path.stat
+    threads = []
+
+    def track(path, *args, **kwargs):
+        if path == cache:
+            threads.append(threading.get_ident())
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", track)
+    assert execute(setup) == str(target)
+    assert threads and all(thread != main_thread for thread in threads)
