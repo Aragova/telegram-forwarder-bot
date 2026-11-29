@@ -636,7 +636,6 @@ class RepostAlbumDelivery:
                     post_rows_by_message_id.get(int(getattr(m, "id")))
                     for m in source_messages
                 ],
-                is_self_loop=is_self_loop,
             )
 
         if len(source_messages) != len(message_ids):

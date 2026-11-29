@@ -478,3 +478,37 @@ def test_album_terminal_fence_survives_second_delivery_write_failure():
     assert result["accepted"] is False
     assert all(row["status"] == "faulty" for row in repo.rows.values())
     owner._send_album_one_by_one.assert_awaited_once()
+
+
+def test_builder_album_caption_extraction_uses_real_sender_contract():
+    """Empty captions return None and exercise the second extraction call."""
+    from app.sender import SenderService
+
+    sender = SenderService.__new__(SenderService)
+    rows = [
+        {"delivery_id": 100 + i, "message_id": 10 + i}
+        for i in range(3)
+    ]
+    for self_loop in (False, True):
+        for caption in ("", "Original caption"):
+            owner = _AlbumOwner(verify_ok=True)
+            owner._is_self_loop_rule = lambda _rule: self_loop
+            owner._get_album_primary_text = sender._get_album_primary_text
+            messages = [
+                SimpleNamespace(id=10 + i, raw_text=caption if i == 1 else "", entities=[])
+                for i in range(3)
+            ]
+            owner.fetch_album.return_value = messages
+            target = "-1001" if self_loop else "-1002"
+
+            assert sender._get_album_primary_text(messages, rows) == (caption or None)
+            assert asyncio.run(RepostAlbumDelivery(owner).deliver(
+                SimpleNamespace(id=14), rows, "-1001", target, None,
+                idempotency_key="ka",
+            )) is True
+            owner.copy_album.assert_not_awaited()
+            owner.reupload_album.assert_awaited_once()
+            assert owner.reupload_album.call_args.kwargs["is_self_loop"] is self_loop
+            assert owner.reupload_album.call_args.kwargs["messages"] == messages
+            owner.mark_album.assert_called_once()
+            assert owner.mark_album.call_args.kwargs["sent_message_ids"] == [100, 101, 102]
