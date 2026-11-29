@@ -220,7 +220,7 @@ def test_adaptive_windows_probe_four_and_preserve_bytes(monkeypatch, tmp_path):
     assert all(s.closed for s in raw.streams)
 
 
-def test_short_flood_log_reduces_next_window_and_does_not_affect_other_tasks(monkeypatch, tmp_path, caplog):
+def test_short_flood_log_reduces_next_window(monkeypatch, tmp_path, caplog):
     import logging
 
     monkeypatch.setattr(module, "MIN_PARALLEL_BYTES", 1)
@@ -239,6 +239,7 @@ def test_short_flood_log_reduces_next_window_and_does_not_affect_other_tasks(mon
 
     raw.iter_download = with_wait
     profiles = {}
+    caplog.set_level(logging.INFO, logger="forwarder")
     with caplog.at_level(logging.INFO, logger="telethon.client.users"):
         asyncio.run(module.download_source_video(
             raw, message(len(content)), file=str(tmp_path / "video.mp4"),
@@ -292,3 +293,24 @@ def test_telethon_cdn_redirect_is_registered_when_available():
     redirect = getattr(module.telethon_downloads, "_CdnRedirect", None)
     if redirect is not None:
         assert redirect in module._FALLBACK_ERRORS
+
+
+def test_wait_observation_ignores_other_task_context():
+    import logging
+
+    observed = module.WaitObservation()
+    handler = module._WaitLogHandler(observed)
+    record = logging.LogRecord(
+        "telethon.client.users", logging.INFO, __file__, 1,
+        "Sleeping for 2s (0:00:02) on GetFileRequest flood wait", (), None,
+    )
+    handler.emit(record)
+    assert observed.count == 0
+    token = module._observation.set(observed)
+    try:
+        handler.emit(record)
+        assert observed.count == 1
+        assert observed.requested_seconds == 2
+    finally:
+        module._observation.reset(token)
+        handler.close()
