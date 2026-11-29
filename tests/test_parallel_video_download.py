@@ -739,7 +739,7 @@ def test_simultaneous_reference_and_flood_wait_preserves_wait(data, tmp_path):
                     arrived += 1
                     if arrived == 2:
                         started.set()
-                    await started.wait()
+                    await asyncio.wait_for(started.wait(), 1)
                     if offset == 0:
                         raise errors.FileReferenceExpiredError(request=None)
                     raise errors.FloodWaitError(request=None, capture=45)
