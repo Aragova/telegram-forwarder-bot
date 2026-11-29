@@ -831,3 +831,109 @@ def test_failed_atomic_replace_removes_only_owned_reservation(data, tmp_path, mo
             Raw(data), message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
         ))
     assert not list(tmp_path.iterdir())
+
+
+def test_fallback_is_blocked_when_iterator_close_fails(data, tmp_path):
+    raw = Raw(data, errors.FileReferenceExpiredError(request=None))
+    original = raw.iter_download
+    def failed_close(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        if stream.offset >= raw.split:
+            async def close():
+                raise RuntimeError("sender return failed")
+            stream.close = close
+        return stream
+    raw.iter_download = failed_close
+    with pytest.raises(module._RangeCleanupFailed) as caught:
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    assert isinstance(caught.value.__cause__, errors.FileReferenceExpiredError)
+    raw.download_media.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
+
+
+def test_disk_failure_is_not_masked_by_iterator_close(data, tmp_path, monkeypatch):
+    import errno
+
+    raw = Raw(data)
+    original = raw.iter_download
+    def failed_close(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        async def close():
+            raise KeyError("sender missing")
+        stream.close = close
+        return stream
+    def failed_write(*args):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    raw.iter_download = failed_close
+    monkeypatch.setattr(module._TemporaryDownload, "write", failed_write)
+    with pytest.raises(OSError) as caught:
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    assert caught.value.errno == errno.ENOSPC
+    raw.download_media.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
+
+
+def test_successful_range_close_failure_is_not_success(data, tmp_path):
+    raw = Raw(data)
+    original = raw.iter_download
+    def failed_close(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        async def close():
+            raise RuntimeError("close failed")
+        stream.close = close
+        return stream
+    raw.iter_download = failed_close
+    with pytest.raises(RuntimeError, match="close failed"):
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    raw.download_media.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
+
+
+def test_wait_log_matches_installed_telethon_formatter():
+    import logging
+    from telethon.client import users
+    from telethon.tl.functions.upload import GetFileRequest
+
+    request = GetFileRequest(location=None, offset=0, limit=module.CHUNK_BYTES)
+    waits = module.WaitObservation()
+    observer = module._WaitLogFilter(logging.WARNING)
+    with module._observe_waits(waits):
+        for early in (False, True):
+            fmt, *args = users._fmt_flood(20, request, early=early)
+            record = logging.LogRecord(
+                users.__name__, logging.INFO, __file__, 1, fmt, tuple(args), None,
+            )
+            observer.filter(record)
+    assert waits.count == 2
+    assert waits.requested_seconds == 40
+    assert waits.longest_seconds == 20
+
+
+def test_cooldown_uses_longest_wait_not_cumulative_total(data, tmp_path):
+    import logging
+
+    raw = Raw(data)
+    original = raw.iter_download
+    profiles = {}
+    def with_wait(*args, **kwargs):
+        if kwargs["offset"] == 0:
+            for _ in range(20):
+                logging.getLogger("telethon.client.users").info(
+                    "Sleeping for 20s (0:00:20) on GetFileRequest flood wait"
+                )
+        return original(*args, **kwargs)
+    raw.iter_download = with_wait
+    asyncio.run(module.download_source_video(
+        raw, message(len(data)), file=str(tmp_path / "video.mp4"),
+        progress_callback=None, profiles=profiles,
+    ))
+    profile = profiles[2]
+    assert profile.streams == 1
+    assert 298 <= profile.cooldown_until - module.time.monotonic() <= 300

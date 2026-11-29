@@ -79,6 +79,7 @@ class DownloadProfile:
 class WaitObservation:
     count: int = 0
     requested_seconds: int = 0
+    longest_seconds: int = 0
     explicit_seconds: int = 0
 
 
@@ -98,7 +99,9 @@ class _WaitLogFilter(logging.Filter):
             match = _WAIT_LOG.search(record.getMessage())
             if match:
                 observation.count += 1
-                observation.requested_seconds += int(match.group(1))
+                seconds = int(match.group(1))
+                observation.requested_seconds += seconds
+                observation.longest_seconds = max(observation.longest_seconds, seconds)
         return record.levelno >= self.threshold
 
 
@@ -150,21 +153,27 @@ def _ranges(first: int, stop: int, streams: int):
     ]
 
 
-async def _close_preserving_error(stream, failure):
+class _RangeCleanupFailed(RuntimeError):
+    """A failed close must not authorize fallback to another download."""
+
+
+async def _close_preserving_error(stream, failure, cleanup_errors):
     try:
         await stream.close()
-    except AttributeError as exc:
+    except Exception as exc:
         # Telethon 1.x may fail before _sender exists. Do not mask the
         # original initialization error by trying to return a missing sender.
-        if failure is not None and getattr(exc, "name", None) == "_sender" and not hasattr(stream, "_sender"):
+        if (
+            failure is not None and isinstance(exc, AttributeError)
+            and getattr(exc, "name", None) == "_sender" and not hasattr(stream, "_sender")
+        ):
             return
-        if not isinstance(failure, RATE_ERRORS):
-            raise
+        # Keep both outcomes until the coordinator selects an error.
+        # A successful range with a failed close is not a successful range.
+        cleanup_errors.append(exc)
         logger.warning("VIDEO_DOWNLOAD_ITERATOR_CLOSE_FAILED", exc_info=True)
-    except Exception:
-        if not isinstance(failure, RATE_ERRORS):
+        if failure is None:
             raise
-        logger.warning("VIDEO_DOWNLOAD_ITERATOR_CLOSE_FAILED", exc_info=True)
 
 
 async def _drain_file_io(task: asyncio.Future) -> None:
@@ -293,7 +302,7 @@ class _DownloadWriter:
                 self.progress_callback(self.downloaded, self.size)
 
 
-async def _read_range(client, document, writer: _DownloadWriter, first: int, stop: int, stopped: asyncio.Event):
+async def _read_range(client, document, writer: _DownloadWriter, first: int, stop: int, stopped: asyncio.Event, cleanup_errors):
     if stopped.is_set():
         return
     offset = first * CHUNK_BYTES
@@ -327,7 +336,7 @@ async def _read_range(client, document, writer: _DownloadWriter, first: int, sto
         stopped.set()
         raise
     finally:
-        await _close_preserving_error(stream, failure)
+        await _close_preserving_error(stream, failure, cleanup_errors)
 
 
 def _wait_seconds(exc):
@@ -343,9 +352,9 @@ def _longest_rate_limit(exceptions) -> errors.FloodWaitError | TransportRateLimi
     return selected
 
 
-async def _run_range(client, document, writer, first, stop, stopped):
+async def _run_range(client, document, writer, first, stop, stopped, cleanup_errors):
     try:
-        await _read_range(client, document, writer, first, stop, stopped)
+        await _read_range(client, document, writer, first, stop, stopped, cleanup_errors)
     except BaseException:
         stopped.set()
         raise
@@ -353,8 +362,9 @@ async def _run_range(client, document, writer, first, stop, stopped):
 
 async def _read_window(client, document, writer, ranges, waits):
     stopped = asyncio.Event()
+    cleanup_errors: list[Exception] = []
     group = asyncio.gather(*(
-        _run_range(client, document, writer, first, stop, stopped)
+        _run_range(client, document, writer, first, stop, stopped, cleanup_errors)
         for first, stop in ranges
     ), return_exceptions=True)
     try:
@@ -366,11 +376,11 @@ async def _read_window(client, document, writer, ranges, waits):
                 await _drain_file_io(group)
         finally:
             if group.done() and not group.cancelled():
-                limit = _longest_rate_limit(group.result())
+                limit = _longest_rate_limit([*group.result(), *cleanup_errors])
                 if limit is not None:
                     waits.explicit_seconds = max(waits.explicit_seconds, _wait_seconds(limit))
     # Only after all children settle can we select an error or retry.
-    limit = _longest_rate_limit(results)
+    limit = _longest_rate_limit([*results, *cleanup_errors])
     if isinstance(limit, errors.FloodWaitError):
         raise limit
     if isinstance(limit, TransportRateLimited):
@@ -379,6 +389,12 @@ async def _read_window(client, document, writer, ranges, waits):
     for result in results:
         if isinstance(result, BaseException) and not isinstance(result, _FALLBACK_ERRORS):
             raise result
+    if cleanup_errors:
+        # Preserve the original fallback-eligible exception as the cause,
+        # but do not start another transfer when resource release failed.
+        original = next((item for item in results if isinstance(item, _FALLBACK_ERRORS)), None)
+        failure = _RangeCleanupFailed("Telegram range cleanup failed; fallback blocked")
+        raise failure from (original if original is not None else cleanup_errors[0])
     for result in results:
         if isinstance(result, BaseException):
             raise result
@@ -404,7 +420,7 @@ async def _download_windows(client, document, writer, profile, waits):
         bps = (writer.downloaded - before) / max(now - start, 0.001)
         new_waits = waits.count - wait_count
         if new_waits:
-            profile.rate_limited(now, waits.requested_seconds)
+            profile.rate_limited(now, waits.longest_seconds)
             baseline = None
         elif probing:
             profile.confirm_probe(baseline_bps=baseline, probe_bps=bps, now=now)
@@ -513,7 +529,7 @@ async def _download_profiled(client, message, document, file, progress_callback,
             raise
         finally:
             if waits.count or waits.explicit_seconds:
-                profile.rate_limited(time.monotonic(), max(waits.requested_seconds, waits.explicit_seconds))
+                profile.rate_limited(time.monotonic(), max(waits.longest_seconds, waits.explicit_seconds))
             logger.info(
                 "VIDEO_DOWNLOAD_DC_SUMMARY | dc_id=%s | observed_flood_waits=%s | "
                 "requested_wait_seconds=%s | explicit_wait_seconds=%s | next_streams=%s",
