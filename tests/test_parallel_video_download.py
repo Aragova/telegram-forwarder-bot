@@ -179,14 +179,36 @@ def test_cancel_cleans_partial_and_closes_both_streams(data, tmp_path):
     async def scenario():
         raw = Raw(data)
         path = tmp_path / "video.mp4"
+        ready = asyncio.Event()
+        original = raw.iter_download
+
+        def observed(*args, **kwargs):
+            stream = original(*args, **kwargs)
+            if len(raw.streams) == 2:
+                ready.set()
+            return stream
+
+        raw.iter_download = observed
         task = asyncio.create_task(module.download_source_video(
             raw, message(len(data)), file=str(path), progress_callback=None,
         ))
-        while len(raw.streams) < 2:
-            await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        readiness = asyncio.create_task(ready.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {task, readiness}, timeout=3, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if task in done:
+                await task
+                pytest.fail("download completed before cancellation")
+            assert readiness in done, "range initialization timed out"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            readiness.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, readiness, return_exceptions=True)
         assert all(s.closed for s in raw.streams)
         assert not list(tmp_path.iterdir())
     asyncio.run(scenario())
