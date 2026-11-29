@@ -401,3 +401,33 @@ def test_cancel_during_temp_open_removes_owned_file(data, tmp_path, monkeypatch)
         assert not list(tmp_path.iterdir())
 
     asyncio.run(scenario())
+
+
+def test_file_io_repeated_cancellation_is_propagated_after_thread_finishes():
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def operation():
+        entered.set()
+        assert release.wait(5)
+        finished.set()
+
+    async def scenario():
+        task = asyncio.create_task(module._file_io(operation))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+    asyncio.run(scenario())

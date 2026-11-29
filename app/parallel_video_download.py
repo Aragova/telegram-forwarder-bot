@@ -130,24 +130,28 @@ async def _close_preserving_error(stream, *, failed: bool):
         logger.debug("VIDEO_DOWNLOAD_ITERATOR_CLOSE_AFTER_ERROR", exc_info=True)
 
 
+async def _drain_file_io(task: asyncio.Task) -> None:
+    # asyncio.wait does not cancel its input or raise the thread's exception.
+    # A repeated cancellation must unwind only after the operation is done.
+    try:
+        await asyncio.wait({task})
+    finally:
+        if not task.done():
+            await _drain_file_io(task)
+
+
 async def _file_io(operation, *args):
     """Drain a running filesystem operation before cancellation releases ownership."""
     task = asyncio.create_task(asyncio.to_thread(operation, *args))
     try:
         return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # Cancelling the await does not stop a thread. Keep ownership until
-        # it exits, including when shutdown requests cancellation twice.
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not task.cancelled():
-            task.exception()
-        raise
+    finally:
+        try:
+            if not task.done():
+                await _drain_file_io(task)
+        finally:
+            if task.done() and not task.cancelled():
+                task.exception()
 
 
 class _TemporaryDownload:
