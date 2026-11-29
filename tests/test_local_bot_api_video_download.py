@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 
 from aiogram import Bot
 from app import local_bot_api_video_download as local
+from app import parallel_video_download as parallel
 from app.bot_api_session import create_bot_api_session
 from app.transport import BotTransportProxy
 from app.transport_policy import build_sender_bot_policy
@@ -213,3 +216,63 @@ def test_cold_staging_entity_cache_warmed_before_forward(setup):
     reader.get_dialogs = get_dialogs
     assert execute(setup) == str(target)
     assert warmed == [True]
+
+
+@pytest.mark.parametrize("error_number", [errno.EACCES, errno.EIO])
+def test_cache_stat_error_is_not_a_fallback_and_does_not_expose_path(setup, monkeypatch, error_number):
+    owner, _, _, target = setup
+    cache = owner.bot.cache
+    original = Path.stat
+
+    def fail_cache_stat(path, *args, **kwargs):
+        if path == cache:
+            raise OSError(error_number, "private-token", str(cache))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_cache_stat)
+    with pytest.raises(OSError) as caught:
+        execute(setup)
+    assert caught.value.errno == error_number
+    assert caught.value.filename is None
+    assert "private-token" not in str(caught.value)
+    assert str(cache) not in str(caught.value)
+    assert [call[0] for call in owner.bot.calls] == ["forward", "get_file", "delete"]
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("cache_state", ["missing", "wrong_size", "directory"])
+def test_unverified_cache_allows_fallback(setup, cache_state):
+    owner, _, _, target = setup
+    cache = owner.bot.cache
+    if cache_state == "missing":
+        cache.unlink()
+    elif cache_state == "wrong_size":
+        cache.write_bytes(b"abcd")
+    else:
+        cache.unlink()
+        cache.mkdir()
+    assert execute(setup) is None
+    assert [call[0] for call in owner.bot.calls] == ["forward", "get_file", "delete"]
+    assert not target.exists()
+
+
+def test_cache_copy_error_is_sanitized_and_cleans_partial(setup, monkeypatch):
+    owner, _, _, target = setup
+    cache = owner.bot.cache
+    before = set(target.parent.iterdir())
+
+    def fail_copy(source, partial):
+        assert source == cache
+        Path(partial).write_bytes(b"a")
+        raise PermissionError(errno.EACCES, "private-token", str(source))
+
+    monkeypatch.setattr(parallel.shutil, "copyfile", fail_copy)
+    with pytest.raises(PermissionError) as caught:
+        execute(setup)
+    assert caught.value.errno == errno.EACCES
+    assert caught.value.filename is None
+    assert "private-token" not in str(caught.value)
+    assert str(cache) not in str(caught.value)
+    assert cache.read_bytes() == b"abc"
+    assert set(target.parent.iterdir()) == before
+    assert [call[0] for call in owner.bot.calls] == ["forward", "get_file", "delete"]

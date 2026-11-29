@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,6 +24,10 @@ from .transport_policy import TransportRateLimited
 
 logger = logging.getLogger("forwarder")
 MAX_LOCAL_VIDEO_BYTES = 2_000_000_000
+
+
+class _CacheFilesystemError(OSError):
+    """Operational cache failure; never retry through another transport."""
 
 
 def _local_endpoint(bot):
@@ -103,7 +108,16 @@ async def _borrow_cache_path(bot, reader, staging, source, message, document, st
         if not result.file_path:
             return None
         path = Path(result.file_path)
-        if not path.is_absolute() or not path.is_file() or path.stat().st_size != document.size:
+        if not path.is_absolute():
+            return None
+        try:
+            metadata = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            # Bot API cache paths may contain credentials; do not log them.
+            raise _CacheFilesystemError(exc.errno, "Не удалось проверить файл кеша Bot API") from None
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != document.size:
             return None
         return path
     finally:
@@ -169,7 +183,7 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
         source_path = await _borrow_cache_path(
             bot, reader, staging, source, message, document, staging_entity,
         )
-    except (TransportRateLimited, FloodWaitError):
+    except (TransportRateLimited, FloodWaitError, _CacheFilesystemError):
         raise
     except TelegramRetryAfter as exc:
         raise TransportRateLimited(

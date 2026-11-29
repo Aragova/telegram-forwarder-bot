@@ -504,7 +504,11 @@ async def copy_local_video_to_owned_path(source: Path, path: Path, expected_size
     try:
         await _file_io(output.open)
         partial = await _file_io(output.prepare_legacy)
-        await _file_io(shutil.copyfile, source, partial)
+        try:
+            await _file_io(shutil.copyfile, source, partial)
+        except OSError as exc:
+            # The borrowed cache filename may contain the bot token.
+            raise OSError(exc.errno, "Не удалось скопировать файл кеша Bot API") from None
         await _file_io(output.publish, expected_size)
         completed = True
         return str(path)
