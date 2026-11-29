@@ -961,3 +961,34 @@ def test_close_only_error_cannot_mask_other_range_primary_failure(data, tmp_path
         assert caught.value is primary
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("rate_from_close", [False, True])
+def test_primary_disk_failure_wins_over_rate_limit_but_keeps_cooldown(data, tmp_path, monkeypatch, reverse, rate_from_close):
+    import errno
+
+    primary = OSError(errno.ENOSPC, "disk full")
+    flood = errors.FloodWaitError(request=None, capture=600)
+
+    async def synthetic_range(client, document, writer, first, stop, stopped, cleanup_errors):
+        if (first == 0) != reverse:
+            raise primary
+        if rate_from_close:
+            cleanup_errors.append(flood)
+            return
+        raise flood
+
+    monkeypatch.setattr(module, "_run_range", synthetic_range)
+    raw = Raw(data)
+    profiles = {}
+    with pytest.raises(OSError) as caught:
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"),
+            progress_callback=None, profiles=profiles,
+        ))
+    assert caught.value is primary
+    assert profiles[2].streams == 1
+    assert 598 <= profiles[2].cooldown_until - module.time.monotonic() <= 600
+    raw.download_media.assert_not_awaited()
+    assert not list(tmp_path.iterdir())

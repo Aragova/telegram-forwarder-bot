@@ -377,16 +377,20 @@ async def _read_window(client, document, writer, ranges, waits):
                 limit = _longest_rate_limit([*group.result(), *cleanup_errors])
                 if limit is not None:
                     waits.explicit_seconds = max(waits.explicit_seconds, _wait_seconds(limit))
-    # Only after all children settle can we select an error or retry.
+    # The cooldown was recorded independently above, even on cancellation.
+    # Report cancellation and primary non-recoverable failures before a
+    # rate-limit deferral; a deferral must not hide a local disk failure.
+    for result in results:
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(result, (*RATE_ERRORS, *_FALLBACK_ERRORS)):
+            raise result
     limit = _longest_rate_limit([*results, *cleanup_errors])
     if isinstance(limit, errors.FloodWaitError):
         raise limit
     if isinstance(limit, TransportRateLimited):
         raise limit
-    # A local write/cleanup error must not be disguised as a CDN fallback.
-    for result in results:
-        if isinstance(result, BaseException) and not isinstance(result, _FALLBACK_ERRORS):
-            raise result
     if cleanup_errors:
         # Close-only failures are considered after all primary failures,
         # independently of range order. A close failure must never authorize
