@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -175,17 +175,18 @@ async def _close_preserving_error(stream, failure, cleanup_errors):
 
 
 async def _drain_file_io(task: asyncio.Future) -> None:
-    # asyncio.wait does not cancel its input or raise the thread's exception.
-    # Remember cancellation without unbounded recursion; re-raise only when
-    # the resource owner has actually finished.
-    cancellation: asyncio.CancelledError | None = None
-    while not task.done():
+    # asyncio.wait never cancels the owned task. Preserve the original
+    # cancellation and delay only subsequent cancellation deliveries while
+    # its owner settles; the finally block always propagates the original.
+    try:
+        await asyncio.wait({task})
+    except asyncio.CancelledError:
         try:
-            await asyncio.wait({task})
-        except asyncio.CancelledError as exc:
-            cancellation = exc
-    if cancellation is not None:
-        raise cancellation
+            while not task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({task})
+        finally:
+            raise
 
 
 async def _await_owned(task: asyncio.Future):
