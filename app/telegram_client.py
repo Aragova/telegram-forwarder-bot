@@ -2,6 +2,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from telethon import TelegramClient
+from telethon.crypto import aes
 from .config import settings
 
 logger = logging.getLogger("forwarder")
@@ -33,9 +34,17 @@ class ReactionClientInfo:
     fixed_reactions: list[str]
 
 
+def log_telethon_crypto_backend() -> None:
+    if getattr(aes, "cryptg", None) is not None:
+        logger.info("TELETHON_CRYPTO_BACKEND | backend=cryptg")
+    else:
+        logger.warning("TELETHON_CRYPTO_BACKEND | backend=fallback | cryptg unavailable")
+
+
 async def create_telethon_client(*, publication_repository=None) -> TelegramClient:
     from .send_intent import publication_client_class
 
+    log_telethon_crypto_backend()
     client = publication_client_class(TelegramClient)(
         settings.session_name,
         settings.api_id,

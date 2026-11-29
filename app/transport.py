@@ -188,6 +188,7 @@ class TelethonTransportProxy:
                 op_name=name,
                 func=lambda: attr(*args, **kwargs),
             )
+            completed_bulk_download = False
             try:
                 if lane == "control":
                     # Safe to cancel READ operations. Never wrap sends or
@@ -195,6 +196,7 @@ class TelethonTransportProxy:
                     result = await asyncio.wait_for(operation, timeout=self._control_read_timeout_sec)
                 else:
                     result = await operation
+                    completed_bulk_download = lane == "bulk" and bool(result)
             except asyncio.TimeoutError:
                 if lane == "control":
                     logger.warning(
@@ -205,10 +207,16 @@ class TelethonTransportProxy:
             finally:
                 elapsed = time.monotonic() - started
                 if elapsed >= 3.0:
-                    logger.warning(
-                        "TELETHON_TRANSPORT_SLOW | lane=%s | op=%s | elapsed_sec=%.1f",
-                        lane, name, elapsed,
-                    )
+                    if completed_bulk_download:
+                        logger.info(
+                            "TELETHON_BULK_COMPLETED | lane=%s | op=%s | elapsed_sec=%.1f",
+                            lane, name, elapsed,
+                        )
+                    else:
+                        logger.warning(
+                            "TELETHON_TRANSPORT_SLOW | lane=%s | op=%s | elapsed_sec=%.1f",
+                            lane, name, elapsed,
+                        )
             return result
 
         return _wrapped

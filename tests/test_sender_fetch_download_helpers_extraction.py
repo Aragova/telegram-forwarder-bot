@@ -228,6 +228,10 @@ def test_download_video_source_success_smoke(monkeypatch, tmp_path):
     assert any(event["event_type"] == "video_download_completed" for event in owner.logged_events)
     assert owner.scheduled_events[-1]["extra"]["stage"] == "download"
     assert owner.logged_events[-1]["extra"]["stage"] == "download"
+    timing = owner.logged_events[-1]["extra"]
+    assert timing["first_progress_sec"] is not None
+    assert timing["transfer_after_first_progress_sec"] is not None
+    assert timing["max_progress_gap_sec"] == 0.0
 
 
 def test_download_video_source_no_path_smoke(monkeypatch, tmp_path, caplog):
