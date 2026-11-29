@@ -5,7 +5,11 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from aiogram import Bot
 from app import local_bot_api_video_download as local
+from app.bot_api_session import create_bot_api_session
+from app.transport import BotTransportProxy
+from app.transport_policy import build_sender_bot_policy
 
 
 class FakeBot:
@@ -49,6 +53,9 @@ class FakeReader:
     async def get_me(self):
         return NS(id=10)
 
+    async def get_input_entity(self, chat):
+        return chat
+
     async def get_messages(self, chat, ids):
         return NS(document=NS(id=self.document_id))
 
@@ -85,7 +92,7 @@ def execute(setup, **kwargs):
     owner, reader, message, target = setup
     return asyncio.run(local.try_local_bot_api_video(
         owner, reader, message, target,
-        rule_id=2, source_channel="-100111", source_message_id=9,
+        rule_id=2, source_channel=kwargs.get("source_channel", "-100111"), source_message_id=9,
         delivery_id=1, progress_callback=kwargs.get("progress"),
     ))
 
@@ -155,3 +162,54 @@ def test_failed_owned_copy_preserves_existing_destination_and_cache(setup):
         execute(setup)
     assert target.read_bytes() == b"other"
     assert owner.bot.cache.read_bytes() == b"abc"
+
+def test_real_aiogram_proxy_session_is_local():
+    async def run():
+        session = create_bot_api_session("http://127.0.0.1:8081")
+        bot = Bot("123456:fake-token", session=session)
+        try:
+            proxy = BotTransportProxy(bot, label="test", policy=build_sender_bot_policy())
+            assert local._local_endpoint(proxy)
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_non_loopback_is_rejected():
+    bot = NS(session=NS(api=NS(is_local=True, base="http://remote.invalid")))
+    assert not local._local_endpoint(bot)
+
+
+def test_username_source_uses_verified_numeric_peer(setup):
+    owner, _, message, target = setup
+    message.chat = NS(username="Source")
+    assert execute(setup, source_channel="@source") == str(target)
+    assert owner.bot.calls[0][1]["from_chat_id"] == -100111
+
+
+def test_username_mismatch_never_forwards(setup):
+    owner, _, message, _ = setup
+    message.chat = NS(username="different")
+    assert execute(setup, source_channel="@source") is None
+    assert owner.bot.calls == []
+
+
+def test_cold_staging_entity_cache_warmed_before_forward(setup):
+    owner, reader, _, target = setup
+    warmed = []
+
+    async def get_entity(chat):
+        if not warmed:
+            raise ValueError("entity not cached")
+        return chat
+
+    async def get_dialogs(*, limit):
+        assert limit == 100
+        assert not owner.bot.calls
+        warmed.append(True)
+
+    reader.get_input_entity = get_entity
+    reader.get_dialogs = get_dialogs
+    assert execute(setup) == str(target)
+    assert warmed == [True]

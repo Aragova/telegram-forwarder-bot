@@ -5,6 +5,7 @@ channel may be used. Never return or remove the Bot API server's borrowed file.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,6 +18,7 @@ from .delivery_job_fence import assert_delivery_job_current
 from .parallel_video_download import copy_local_video_to_owned_path
 from .runtime_utils import run_db
 from .send_intent import current_publication_intent
+from .transport import BotTransportProxy
 from .transport_policy import TransportRateLimited
 
 logger = logging.getLogger("forwarder")
@@ -24,7 +26,8 @@ MAX_LOCAL_VIDEO_BYTES = 2_000_000_000
 
 
 def _local_endpoint(bot):
-    api = getattr(getattr(bot, "session", None), "api", None)
+    raw = bot.raw if isinstance(bot, BotTransportProxy) else bot
+    api = getattr(getattr(raw, "session", None), "api", None)
     if not getattr(api, "is_local", False):
         return False
     url = urlsplit(getattr(api, "base", ""))
@@ -35,7 +38,9 @@ def _eligible_rule(db, rule_id, staging):
     rules = db.get_all_rules()
     if any(str(staging) in (str(r.source_id), str(r.target_id)) for r in rules):
         return False
-    if any(str(c["channel_id"]) == str(staging) for c in db.get_channels()):
+    # Fail closed if an unexpected repository row is missing its identity.
+    if any(c.get("channel_id") is None or str(c["channel_id"]) == str(staging)
+           for c in db.get_channels()):
         return False
     rule = next((r for r in rules if r.id == rule_id), None)
     if rule is None or rule.created_by != settings.admin_id:
@@ -66,7 +71,17 @@ async def _verify_staging(bot, reader, staging):
     )
 
 
-async def _borrow_cache_path(bot, reader, staging, source, message, document):
+async def _resolve_staging(reader, staging):
+    """Warm a cold entity cache before forwarding, without a full dialog scan."""
+    try:
+        return await reader.get_input_entity(staging)
+    except ValueError:
+        # iter_dialogs/get_dialogs use the read account; cap both work and time.
+        await asyncio.wait_for(reader.get_dialogs(limit=100), timeout=15)
+        return await reader.get_input_entity(staging)
+
+
+async def _borrow_cache_path(bot, reader, staging, source, message, document, staging_entity):
     staged = None
     try:
         await assert_delivery_job_current()
@@ -80,7 +95,7 @@ async def _borrow_cache_path(bot, reader, staging, source, message, document):
             return None
         # Compare the actual forwarded Telegram document identity, not just size:
         # the source could have been edited between the original read and forward.
-        checked = await reader.get_messages(staging, ids=staged)
+        checked = await reader.get_messages(staging_entity, ids=staged)
         if getattr(getattr(checked, "document", None), "id", None) != document.id:
             return None
         await assert_delivery_job_current()
@@ -122,12 +137,22 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
     if not _local_endpoint(bot) or getattr(message, "noforwards", False):
         return None
     try:
-        staging, source = int(configured), int(source_channel)
+        staging = int(configured)
     except (TypeError, ValueError):
         return None
+    source = getattr(message, "chat_id", None)
+    if not isinstance(source, int):
+        return None
+    source_text = str(source_channel or "")
+    if source_text.lstrip("-").isdigit():
+        if int(source_text) != source:
+            return None
+    else:
+        username = getattr(getattr(message, "chat", None), "username", None)
+        if not username or source_text.removeprefix("@").casefold() != username.casefold():
+            return None
     if (
         staging >= 0 or staging == source
-        or source != getattr(message, "chat_id", None)
         or source_message_id != getattr(message, "id", None)
         or not isinstance(getattr(document, "id", None), int)
     ):
@@ -140,7 +165,10 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
             logger.warning("VIDEO_LOCAL_BOT_API_STAGING_UNSAFE | delivery_id=%s", delivery_id)
             return None
         logger.info("VIDEO_LOCAL_BOT_API_START | delivery_id=%s | bytes=%s", delivery_id, size)
-        source_path = await _borrow_cache_path(bot, reader, staging, source, message, document)
+        staging_entity = await _resolve_staging(reader, staging)
+        source_path = await _borrow_cache_path(
+            bot, reader, staging, source, message, document, staging_entity,
+        )
     except (TransportRateLimited, FloodWaitError):
         raise
     except TelegramRetryAfter as exc:
