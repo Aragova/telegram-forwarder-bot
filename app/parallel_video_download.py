@@ -172,8 +172,6 @@ async def _close_preserving_error(stream, failure, cleanup_errors):
         # A successful range with a failed close is not a successful range.
         cleanup_errors.append(exc)
         logger.warning("VIDEO_DOWNLOAD_ITERATOR_CLOSE_FAILED", exc_info=True)
-        if failure is None:
-            raise
 
 
 async def _drain_file_io(task: asyncio.Future) -> None:
@@ -390,11 +388,16 @@ async def _read_window(client, document, writer, ranges, waits):
         if isinstance(result, BaseException) and not isinstance(result, _FALLBACK_ERRORS):
             raise result
     if cleanup_errors:
-        # Preserve the original fallback-eligible exception as the cause,
-        # but do not start another transfer when resource release failed.
+        # Close-only failures are considered after all primary failures,
+        # independently of range order. A close failure must never authorize
+        # a second transfer, even when it has a fallback-eligible type.
         original = next((item for item in results if isinstance(item, _FALLBACK_ERRORS)), None)
-        failure = _RangeCleanupFailed("Telegram range cleanup failed; fallback blocked")
-        raise failure from (original if original is not None else cleanup_errors[0])
+        close_error = cleanup_errors[0]
+        if original is None and not isinstance(close_error, _FALLBACK_ERRORS):
+            raise close_error
+        raise _RangeCleanupFailed("Telegram range cleanup failed; fallback blocked") from (
+            original if original is not None else close_error
+        )
     for result in results:
         if isinstance(result, BaseException):
             raise result

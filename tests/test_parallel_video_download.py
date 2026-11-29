@@ -838,7 +838,7 @@ def test_fallback_is_blocked_when_iterator_close_fails(data, tmp_path):
     original = raw.iter_download
     def failed_close(*args, **kwargs):
         stream = original(*args, **kwargs)
-        if stream.offset >= raw.split:
+        if stream.offset == module.CHUNK_BYTES:
             async def close():
                 raise RuntimeError("sender return failed")
             stream.close = close
@@ -937,3 +937,27 @@ def test_cooldown_uses_longest_wait_not_cumulative_total(data, tmp_path):
     profile = profiles[2]
     assert profile.streams == 1
     assert 298 <= profile.cooldown_until - module.time.monotonic() <= 300
+
+
+def test_close_only_error_cannot_mask_other_range_primary_failure(data, tmp_path):
+    async def scenario():
+        raw = Raw(data)
+        ready = asyncio.Event()
+        primary = OSError("primary disk failure")
+        cleanup = KeyError("close-only failure")
+
+        async def synthetic_range(client, document, writer, first, stop, stopped, cleanup_errors):
+            if first == 0:
+                cleanup_errors.append(cleanup)
+                ready.set()
+                return
+            await ready.wait()
+            raise primary
+
+        from unittest.mock import patch
+        with patch.object(module, "_run_range", synthetic_range):
+            with pytest.raises(OSError) as caught:
+                await module._read_window(raw, message(len(data)), None, [(0, 1), (1, 3)], module.WaitObservation())
+        assert caught.value is primary
+
+    asyncio.run(scenario())
