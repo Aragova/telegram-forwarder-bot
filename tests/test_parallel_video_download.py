@@ -257,10 +257,11 @@ def test_initialization_error_is_not_masked_by_close(data, tmp_path):
 
     def broken_close(*args, **kwargs):
         stream = original(*args, **kwargs)
-        async def close():
-            stream.closed = True
-            raise AttributeError("_sender")
-        stream.close = close
+        if stream.offset >= raw.split:
+            async def close():
+                stream.closed = True
+                raise AttributeError("_sender")
+            stream.close = close
         return stream
 
     raw.iter_download = broken_close
