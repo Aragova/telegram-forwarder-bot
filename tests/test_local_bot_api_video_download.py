@@ -276,3 +276,21 @@ def test_cache_copy_error_is_sanitized_and_cleans_partial(setup, monkeypatch):
     assert cache.read_bytes() == b"abc"
     assert set(target.parent.iterdir()) == before
     assert [call[0] for call in owner.bot.calls] == ["forward", "get_file", "delete"]
+
+
+@pytest.mark.parametrize("base", [None, 123, "http://[invalid", ""])
+def test_invalid_local_endpoint_is_rejected(base):
+    bot = NS(session=NS(api=NS(is_local=True, base=base)))
+    assert not local._local_endpoint(bot)
+
+
+def test_unauthorized_reader_never_forwards(setup):
+    owner, reader, _, target = setup
+
+    async def get_me():
+        return None
+
+    reader.get_me = get_me
+    assert execute(setup) is None
+    assert not owner.bot.calls
+    assert not target.exists()

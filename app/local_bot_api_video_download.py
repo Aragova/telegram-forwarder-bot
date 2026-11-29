@@ -35,8 +35,14 @@ def _local_endpoint(bot):
     api = getattr(getattr(raw, "session", None), "api", None)
     if not getattr(api, "is_local", False):
         return False
-    url = urlsplit(getattr(api, "base", ""))
-    return url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"}
+    base = getattr(api, "base", None)
+    if not isinstance(base, str):
+        return False
+    try:
+        url = urlsplit(base)
+        return url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"}
+    except ValueError:
+        return False
 
 
 def _eligible_rule(db, rule_id, staging):
@@ -66,6 +72,8 @@ async def _verify_staging(bot, reader, staging):
     if await bot.get_chat_member_count(staging, request_timeout=15) != 2:
         return False
     user = await reader.get_me()
+    if user is None:
+        return False
     creator = await bot.get_chat_member(staging, user.id, request_timeout=15)
     member = await bot.get_chat_member(staging, bot.id, request_timeout=15)
     return (
