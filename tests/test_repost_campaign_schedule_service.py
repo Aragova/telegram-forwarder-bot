@@ -15,7 +15,7 @@ from app.repost_campaign_schedule_service import (
 class FR:
     def __init__(self):
         self.rows=[]
-        self.rule=type("Rule", (), {"repost_campaign_top_time_enabled": True, "repost_campaign_top_time_seconds": 7200})()
+        self.rule=type("Rule", (), {"repost_campaign_top_time_enabled": True, "repost_campaign_top_time_seconds": 7200, "target_id": "-1001", "target_thread_id": None})()
         self.claim=[]
         self.launches={}
         self.events=[]
@@ -29,6 +29,9 @@ class FR:
 
     def get_rule(self, rule_id):
         return self.rule
+
+    def get_saved_post(self, saved_post_id):
+        return {"id": saved_post_id, "content_json": {"kind": "text", "text": "Advertisement"}}
 
     def reset_stuck_campaign_scheduled_launches(self, **kw):
         now=datetime.now(timezone.utc)
@@ -50,30 +53,32 @@ class FR:
         return self.reset_result
 
     def claim_due_campaign_scheduled_launches(self, **kw):
-        return self.claim
+        batch = self.claim[:kw.get("limit", 5)]
+        self.claim = self.claim[len(batch):]
+        return batch
 
     def get_campaign_scheduled_launch(self, scheduled_launch_id):
         return self.launches.get(int(scheduled_launch_id), {})
 
-    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id, campaign_run_id):
+    def set_campaign_scheduled_launch_campaign_run_id(self, scheduled_launch_id, campaign_run_id, owner=None):
         self.events.append(("set_run_id", int(scheduled_launch_id), int(campaign_run_id)))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id), "status": "processing"})
         row["campaign_run_id"] = int(campaign_run_id)
         return True
 
-    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id, *, error_text):
+    def mark_campaign_scheduled_launch_failed(self, scheduled_launch_id, *, error_text, owner=None):
         self.events.append(("failed", int(scheduled_launch_id), error_text))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(status="failed", error_text=error_text)
         return True
 
-    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id, *, campaign_run_id):
+    def mark_campaign_scheduled_launch_launched(self, scheduled_launch_id, *, campaign_run_id, owner=None):
         self.events.append(("launched", int(scheduled_launch_id), int(campaign_run_id)))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(status="launched", campaign_run_id=int(campaign_run_id))
         return True
 
-    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id, *, error_text, campaign_run_id=None):
+    def mark_campaign_scheduled_launch_needs_review(self, scheduled_launch_id, *, error_text, campaign_run_id=None, owner=None):
         self.events.append(("needs_review", int(scheduled_launch_id), error_text, campaign_run_id))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(status="needs_review", error_text=error_text)
@@ -81,7 +86,7 @@ class FR:
             row["campaign_run_id"] = int(campaign_run_id)
         return True
 
-    def mark_campaign_scheduled_launch_waiting_clean_channel(self, scheduled_launch_id, *, next_retry_at, reason=None, policy_snapshot=None):
+    def mark_campaign_scheduled_launch_waiting_clean_channel(self, scheduled_launch_id, *, next_retry_at, reason=None, policy_snapshot=None, owner=None):
         self.events.append(("waiting_clean_channel", int(scheduled_launch_id), next_retry_at, reason, policy_snapshot))
         row = self.launches.setdefault(int(scheduled_launch_id), {"id": int(scheduled_launch_id)})
         row.update(
@@ -156,6 +161,10 @@ def test_schedule_campaign_launch_saves_row_not_launch_now():
     repo=FR(); rt=RT(); svc=RepostCampaignScheduleService(repo=repo,campaign_runtime=rt)
     res=svc.schedule_campaign_launch(rule_id=1, scheduled_at_utc=datetime(2026,5,9,15,0,tzinfo=timezone.utc), created_by=7)
     assert res.ok and repo.rows
+    snapshot = repo.rows[0]["preview"]["launch_snapshot"]
+    assert snapshot["version"] == 1
+    assert snapshot["content"]["text"] == "Advertisement"
+    assert snapshot["targets"][0]["target_id"] == "-1001"
 
 
 def test_schedule_campaign_launch_old_behavior_rejects_not_ready_without_policy():
@@ -394,3 +403,44 @@ def test_scheduled_launch_loop_propagates_stop_event_to_claim_boundary():
     asyncio.run(run_repost_campaign_scheduled_launch_loop(
         runtime=Probe(), stop_event=stop, interval_seconds=0.01, worker_id="w"
     ))
+
+
+
+def test_schedule_records_content_fingerprint_and_topic():
+    from app.repost_campaign_runtime_service import campaign_content_fingerprint
+
+    repo = FR()
+    repo.rule.target_thread_id = 42
+    svc = RepostCampaignScheduleService(repo=repo, campaign_runtime=RT())
+    res = svc.schedule_campaign_launch(
+        rule_id=1, scheduled_at_utc=datetime(2026, 5, 9, 15, 0, tzinfo=timezone.utc))
+    assert res.ok
+    preview = repo.rows[0]["preview"]
+    assert preview["main_target_thread_id"] == 42
+    assert preview["content_sha256"] == campaign_content_fingerprint(repo.get_saved_post(10))
+
+
+def test_confirmation_digest_changes_when_post_or_recipient_changes():
+    from app.repost_campaign_schedule_service import schedule_confirmation_digest
+    when = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    post = {"content_json": {"kind":"text","text":"original"}}
+    readiness = {"saved_post_id": 1, "show_seconds": 60, "main_target_id":"-1001","main_target_thread_id":None,"ready_extra_targets":[]}
+    kwargs = dict(rule_id=1, scheduled_at_utc=when, saved_post=post, readiness=readiness,
+                  top_time={"enabled":False,"seconds":0})
+    digest = schedule_confirmation_digest(**kwargs)
+    assert digest != schedule_confirmation_digest(**{**kwargs,"saved_post":{"content_json":{"kind":"text","text":"changed"}}})
+    assert digest != schedule_confirmation_digest(**{**kwargs,"readiness":{**readiness,"main_target_thread_id":42}})
+
+
+def test_schedule_alias_rejected_with_actionable_reason_before_confirmation():
+    repo = FR()
+    runtime = RT(readiness={"can_launch": True, "saved_post_id": 10,
+        "show_seconds": 3600, "main_target_id": "@channel",
+        "ready_extra_targets": []})
+    service = RepostCampaignScheduleService(repo=repo, campaign_runtime=runtime)
+    policy = service.build_confirmable_schedule_policy(
+        rule_id=1, scheduled_at_utc=datetime.now(timezone.utc) + timedelta(hours=1))
+    assert not policy["can_schedule"]
+    assert "@username" in policy["blocking_text"]
+    assert "числов" in policy["blocking_text"]
+    assert not policy.get("confirmation_digest")

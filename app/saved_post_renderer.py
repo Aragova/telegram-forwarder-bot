@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from app.telethon_delivery_resolver import recover_album_ids_by_scan, verify_raw_album_ids
 from app.telegram_publication import botapi_publication_ids, publication_pairs, publication_candidate_mask, verified_published_message
-from app.send_intent import current_publication_intent, _definite_rejection, PublicationWriteUnavailable
+from app.send_intent import current_publication_intent, _definite_rejection, PublicationWriteUnavailable, PublicationOwnerLost
 from app.transport_policy import TransportRateLimited
 from app.runtime_utils import run_db
 from pathlib import Path
@@ -159,6 +159,13 @@ class SavedPostRenderer:
                 premium_required,
             )
             return result
+        except PublicationOwnerLost:
+            intent = current_publication_intent()
+            if intent and intent.possible_write:
+                return SavedPostRenderResult(False, method+"_unverified", kind,
+                    error_text="Результат предыдущей отправки требует сверки", accepted=True, manual_review_required=True)
+            return SavedPostRenderResult(False, "owner_lost", kind,
+                error_text="Владение запуском потеряно до отправки")
         except SavedPostSentUnverifiedError as exc:
             self.logger.warning(
                 "SAVED_POST_RENDER_SEND_UNVERIFIED | chat_id=%s | kind=%s | method=%s | target_id=%s | raw_ids=%s | verified_ids=%s | reason=%s",
@@ -214,6 +221,9 @@ class SavedPostRenderer:
 
 
 async def _publish_rpc(send, target, method, **kwargs):
+    intent = current_publication_intent()
+    if intent and intent.owner_lost is not None and intent.owner_lost():
+        raise PublicationOwnerLost("Campaign owner lost during preparation")
     try:
         return await send(**kwargs)
     except (PublicationWriteUnavailable, TransportRateLimited):
@@ -536,7 +546,7 @@ async def send_saved_post_content_via_telethon(
                     chat_id=chat_id,
                     content=content,
                 )
-            except SavedPostSentUnverifiedError:
+            except (SavedPostSentUnverifiedError, PublicationOwnerLost):
                 raise
             except Exception as source_exc:
                 intent = current_publication_intent()

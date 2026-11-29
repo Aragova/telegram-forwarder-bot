@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from html import escape
+
 from aiogram import Dispatcher
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -82,7 +84,7 @@ async def _build_repost_campaign_schedule_policy_preview(
     service = _build_repost_campaign_schedule_service(ctx)
     try:
         policy_state = await ctx.run_db(
-            lambda: service.build_scheduled_launch_policy_state(
+            lambda: service.build_confirmable_schedule_policy(
                 rule_id=rule_id,
                 scheduled_at_utc=scheduled_at_utc,
             )
@@ -161,7 +163,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
         if not await ctx.ensure_rule_callback_access(callback, rule_id):
             return
         runtime = _build_repost_campaign_schedule_service(ctx)
-        result = runtime.cancel_scheduled_launch(scheduled_launch_id=launch_id, cancelled_by=callback.from_user.id if callback.from_user else None)
+        result = await ctx.run_db(runtime.cancel_scheduled_launch, scheduled_launch_id=launch_id, cancelled_by=callback.from_user.id if callback.from_user else None)
         text, kb = build_repost_campaign_scheduled_launch_cancel_result_view(rule_id=rule_id, ok=result.ok)
         await ctx.edit_message_text_safe(message=callback.message, text=text, reply_markup=kb)
         await ctx.answer_callback_safe_once(callback)
@@ -172,7 +174,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
         if not await ctx.ensure_rule_callback_access(callback, rule_id):
             return
         runtime = build_repost_campaign_runtime(ctx)
-        readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+        readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
         text, kb = build_repost_campaign_schedule_current_view(rule_id=rule_id, readiness=readiness)
         await ctx.edit_message_text_safe(message=callback.message, text=text, reply_markup=kb)
 
@@ -190,7 +192,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
             return
         try:
             runtime = build_repost_campaign_runtime(ctx)
-            readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+            readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
             text, keyboard = build_repost_campaign_schedule_current_view(rule_id=rule_id, readiness=readiness)
             if ctx.should_answer_new_message_for_callback(callback):
                 await ctx.send_message_safe(chat_id=callback.from_user.id, text=text, reply_markup=keyboard)
@@ -208,7 +210,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
         if not await ctx.ensure_rule_callback_access(callback, rule_id):
             return
         runtime = build_repost_campaign_runtime(ctx)
-        readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+        readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
         text, kb = build_repost_campaign_schedule_wizard_step1_view(rule_id=rule_id, readiness=readiness)
         await ctx.edit_message_text_safe(message=callback.message, text=text, reply_markup=kb)
 
@@ -218,7 +220,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
         if not await ctx.ensure_rule_callback_access(callback, rule_id):
             return
         runtime = build_repost_campaign_runtime(ctx)
-        readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+        readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
         if not (bool(readiness.get("saved_post_id")) and readiness.get("saved_post_exists") is not False):
             text, kb = build_repost_campaign_schedule_wizard_step1_view(rule_id=rule_id, readiness=readiness)
         else:
@@ -231,7 +233,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
         if not await ctx.ensure_rule_callback_access(callback, rule_id):
             return
         runtime = build_repost_campaign_runtime(ctx)
-        readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+        readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
         text, kb = build_repost_campaign_schedule_wizard_step3_view(rule_id=rule_id, readiness=readiness)
         await ctx.edit_message_text_safe(message=callback.message, text=text, reply_markup=kb)
 
@@ -252,7 +254,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
         if not await ctx.ensure_rule_callback_access(callback, rule_id):
             return
         runtime = build_repost_campaign_runtime(ctx)
-        readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+        readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
         if int(readiness.get("show_seconds") or 0) <= 0:
             text, kb = build_repost_campaign_schedule_wizard_step3_view(rule_id=rule_id, readiness=readiness)
         else:
@@ -277,7 +279,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
             pick_local = (local + timedelta(days=1)).replace(hour=18, minute=0, second=0, microsecond=0)
         scheduled_at_utc = (pick_local - timedelta(hours=3)).replace(tzinfo=timezone.utc)
         runtime = build_repost_campaign_runtime(ctx)
-        readiness = runtime.build_campaign_launch_readiness(rule_id=rule_id)
+        readiness = await ctx.run_db(lambda: runtime.build_campaign_launch_readiness(rule_id=rule_id))
         if int(readiness.get("show_seconds") or 0) <= 0:
             text, kb = build_repost_campaign_schedule_wizard_step3_view(rule_id=rule_id, readiness=readiness)
         else:
@@ -310,12 +312,13 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
             ),
         )
 
-    @dp.callback_query(lambda c: c.data.startswith("rule_repost_campaign_schedule_confirm:"))
+    @dp.callback_query(lambda c: c.data.startswith(("rule_repost_campaign_schedule_confirm:", "cs_ok:")))
     async def handle_rule_repost_campaign_schedule_confirm(callback: CallbackQuery):
         try:
-            _, rule_id_text, epoch_text = (callback.data or "").split(":", 2)
-            rule_id = int(rule_id_text)
-            epoch = int(epoch_text)
+            parts = (callback.data or "").split(":")
+            rule_id = int(parts[1])
+            epoch = int(parts[2])
+            confirmed_digest = parts[3] if parts[0] == "cs_ok" and len(parts) == 4 else None
         except Exception:
             await ctx.answer_callback_safe(callback, "Ошибка данных", show_alert=True)
             return
@@ -331,7 +334,7 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
         service = _build_repost_campaign_schedule_service(ctx)
         try:
             policy_state = await ctx.run_db(
-                lambda: service.build_scheduled_launch_policy_state(rule_id=rule_id, scheduled_at_utc=scheduled_at_utc)
+                lambda: service.build_confirmable_schedule_policy(rule_id=rule_id, scheduled_at_utc=scheduled_at_utc)
             )
         except Exception as exc:
             ctx.logger.warning(
@@ -385,6 +388,15 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
             await ctx.edit_message_text_safe(message=callback.message, text=text, reply_markup=kb)
             await ctx.answer_callback_safe_once(callback)
             return
+        if not confirmed_digest or confirmed_digest != policy_state.get("confirmation_digest"):
+            _clear_schedule_policy_ack(ctx, callback)
+            _set_schedule_policy_ack(ctx, callback, rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, action=action)
+            text, kb = build_repost_campaign_schedule_preview_view(
+                rule_id=rule_id, readiness=policy_state.get("base_readiness") or {},
+                scheduled_at_utc=scheduled_at_utc, scheduled_policy=policy_state)
+            await ctx.edit_message_text_safe(message=callback.message, text="⚠️ Проверьте актуальные параметры кампании.\n\n"+text, reply_markup=kb)
+            await ctx.answer_callback_safe_once(callback)
+            return
         if action == "schedule_with_overlap_warning":
             if not _has_schedule_policy_ack(ctx, callback, rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, action=action):
                 _set_schedule_policy_ack(ctx, callback, rule_id=rule_id, scheduled_at_utc=scheduled_at_utc, action=action)
@@ -399,20 +411,25 @@ def register_repost_campaign_schedule_handlers(dp: Dispatcher, ctx: RepostCampai
                 await ctx.answer_callback_safe_once(callback)
                 return
             ctx.logger.info("REPOST_CAMPAIGN_SCHEDULE_OVERLAP_WARNING_ACK_ACCEPTED | rule_id=%s | epoch=%s", rule_id, epoch)
-        result = service.schedule_campaign_launch(
+        result = await ctx.run_db(lambda: service.schedule_campaign_launch(
             rule_id=rule_id,
             scheduled_at_utc=scheduled_at_utc,
             created_by=callback.from_user.id if callback.from_user else None,
             scheduled_policy=policy_state,
-        )
+            expected_confirmation=confirmed_digest,
+        ))
         if result.ok:
             _clear_schedule_policy_ack(ctx, callback)
             row = await ctx.run_db(ctx.db.get_campaign_scheduled_launch, int((result.extra or {}).get("scheduled_launch_id")))
             text, kb = build_repost_campaign_schedule_result_view(rule_id=rule_id, scheduled_launch=row or {})
             ctx.logger.info("REPOST_CAMPAIGN_SCHEDULE_CREATE_DONE | rule_id=%s | action=%s", rule_id, action)
+        elif (result.extra or {}).get("confirmation_changed"):
+            text, kb, _ = await _build_repost_campaign_schedule_policy_preview(ctx=ctx, rule_id=rule_id, scheduled_at_utc=scheduled_at_utc)
+            text = "⚠️ Параметры рекламы изменились. Проверьте их повторно.\n\n"+text
         else:
             readiness = (result.extra or {}).get("launch_readiness") or policy_state.get("base_readiness") or {}
             text, kb = build_repost_campaign_schedule_preview_view(rule_id=rule_id, readiness=readiness, scheduled_at_utc=scheduled_at_utc, scheduled_policy=policy_state)
+            text = "⚠️ " + escape(result.error_text or "Не удалось сохранить расписание") + "\n\n" + text
             ctx.logger.warning("REPOST_CAMPAIGN_SCHEDULE_CREATE_FAILED | rule_id=%s | action=%s | error=%s", rule_id, action, result.error_text)
         await ctx.edit_message_text_safe(message=callback.message, text=text, reply_markup=kb)
         await ctx.answer_callback_safe_once(callback)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -11,11 +13,67 @@ from app.repost_campaign_service import build_campaign_delete_after_iso, format_
 from app.repost_campaign_top_time import normalize_repost_campaign_top_time_settings
 from app.repost_campaign_view_model import format_campaign_error_text, format_campaign_datetime_text
 from app.saved_post_renderer import normalize_telethon_target, SavedPostRenderResult
-from app.send_intent import PublicationIntent, publication_scope
+from app.send_intent import PublicationIntent, publication_scope, PublicationOwnerLost
 from app.runtime_utils import run_db
 from app.telegram_publication import publication_pairs, verified_published_message
 from app.telethon_authoritative_resolver import TelethonAuthoritativeMessageResolver
 from app.saved_posts_service import get_saved_post_short_description
+
+
+def campaign_content_fingerprint(saved_post: dict[str, Any]) -> str:
+    content = saved_post.get("content_json") or saved_post.get("content") or {}
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def parse_campaign_schedule_preview(raw: Any) -> dict[str, Any] | None:
+    """Accept JSONB objects and serialized JSON; reject malformed/non-object values."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _scheduled_snapshot_matches(expected: dict[str, Any], *, saved_post_id: int, show_seconds: int,
+                                saved_post: dict[str, Any], targets: list[dict[str, Any]]) -> bool:
+    """Never silently substitute another post, duration or target in a due launch."""
+    preview = parse_campaign_schedule_preview(expected.get("preview_json"))
+    if preview is None or not preview.get("main_target_id"):
+        return False
+    extras = preview.get("ready_extra_targets")
+    if not isinstance(extras, list):
+        return False
+    try:
+        if int(expected["saved_post_id"]) != saved_post_id or int(expected["show_seconds"]) != show_seconds:
+            return False
+        # Missing historical topic is not evidence of an approved non-topic send.
+        if "main_target_thread_id" not in preview:
+            return False
+        planned = {(str(preview["main_target_id"]), preview.get("main_target_thread_id"))}
+        planned.update((str(row["target_id"]), row.get("target_thread_id")) for row in extras)
+        current = {(str(row["target_id"]), row.get("target_thread_id")) for row in targets}
+        if planned != current:
+            return False
+        digest = preview.get("content_sha256")
+        return digest is None or digest == campaign_content_fingerprint(saved_post)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _public_campaign_blocker(blocker: dict[str, Any], *, rule_id: int) -> dict[str, Any]:
+    if blocker.get("rule_id") == rule_id:
+        return dict(blocker)
+    return {"target_id": blocker["target_id"], "target_thread_id": blocker.get("target_thread_id")}
+
+
+def campaign_destination_blocker_text(blocker: dict[str, Any]) -> str:
+    topic = f", тема №{blocker['target_thread_id']}" if blocker.get("target_thread_id") is not None else ""
+    detail = ""
+    if blocker.get("rule_id") is not None and blocker.get("run_id") is not None:
+        detail = f": правило №{blocker['rule_id']}, кампания №{blocker['run_id']}"
+    return f"Получатель {blocker['target_id']}{topic} занят{detail}. Проверьте активное размещение."
 
 
 def _build_failed_campaign_message_delete_fields(render_method: str | None) -> tuple[str, str | None]:
@@ -41,7 +99,7 @@ def build_telegram_message_url(*, target_id: int | str, message_id: int | None, 
     if target.startswith("-"):
         return f"https://t.me/c/{target.lstrip('-')}/{int(message_id)}"
     if target:
-        return f"https://t.me/{target}/{int(message_id)}"
+        return f"https://t.me/{target.lstrip('@')}/{int(message_id)}"
     return None
 
 
@@ -87,21 +145,30 @@ class RepostCampaignRuntimeService:
         self.telethon_client = telethon_client
         self.logger = logger_ or logging.getLogger("forwarder")
 
-    async def _send_claimed(self, message_id, target_id, thread_id, content):
+    async def _resolve_campaign_target(self, target_id, content):
+        """Resolve aliases with the actual sender before any reservation."""
+        if not str(target_id).startswith("@"):
+            return target_id
+        if self.renderer.detect_render_method(content) == "telethon_builder":
+            from telethon import utils
+            entity = await self.telethon_client.get_entity(target_id)
+            canonical = utils.get_peer_id(entity)
+        else:
+            chat = await self.renderer.bot.get_chat(target_id)
+            canonical = chat.id
+        if type(canonical) is not int or canonical == 0:
+            raise ValueError("Invalid resolved Telegram peer")
+        return canonical
+
+    async def _send_claimed(self, message_id, target_id, thread_id, content, *, require_clean_channel=False, distinguish_owner_loss=False, owner_lost_event=None, before_publish=None, launch_owner=None):
         claim_kwargs = {"render_mode": None}
+        if require_clean_channel:
+            claim_kwargs["require_clean_channel"] = True
         if str(target_id).startswith("@"):
             # Resolve via the selected sender before claiming/sending; never trust
             # a peer ID extracted only from an unverified send response.
             try:
-                if self.renderer.detect_render_method(content) == "telethon_builder":
-                    from telethon import utils
-                    entity = await self.telethon_client.get_entity(target_id)
-                    canonical = utils.get_peer_id(entity)
-                else:
-                    chat = await self.renderer.bot.get_chat(target_id)
-                    canonical = chat.id
-                if type(canonical) is not int or canonical == 0:
-                    raise ValueError("Invalid resolved Telegram peer")
+                canonical = await self._resolve_campaign_target(target_id, content)
             except Exception:
                 self.logger.exception("CAMPAIGN_TARGET_RESOLUTION_FAILED | target=%s", target_id)
                 error_text = "Не удалось установить точный ID получателя до отправки"
@@ -121,12 +188,28 @@ class RepostCampaignRuntimeService:
                 )
             claim_kwargs["canonical_target_id"] = canonical
             target_id = canonical
-        if not await run_db(self.repo.mark_campaign_run_message_sending,message_id,**claim_kwargs):
+        if distinguish_owner_loss:
+            claim_kwargs["distinguish_owner_loss"] = True
+        if launch_owner is not None:
+            claim_kwargs["launch_owner"] = launch_owner
+        claim = await run_db(self.repo.mark_campaign_run_message_sending,message_id,**claim_kwargs)
+        if claim == "owner_lost":
+            return SavedPostRenderResult(False,"owner_lost",str(content.get("kind") or "text"),
+                error_text="Владение запуском потеряно")
+        if not claim:
             return SavedPostRenderResult(False,"blocked",str(content.get("kind") or "text"),
                 error_text="Предыдущая публикация не подтверждена или уже обрабатывается")
-        intent = PublicationIntent(self.repo,str(message_id),kind="campaign",target_thread_id=thread_id)
+        if owner_lost_event is not None and owner_lost_event.is_set():
+            await run_db(self.repo.cancel_claimed_campaign_before_rpc, message_id)
+            return SavedPostRenderResult(False,"owner_lost",str(content.get("kind") or "text"),
+                error_text="Владение запуском потеряно до отправки")
+        intent = PublicationIntent(self.repo,str(message_id),kind="campaign",target_thread_id=thread_id,
+            before_publish=before_publish, owner_lost=owner_lost_event.is_set if owner_lost_event is not None else None)
         with publication_scope(intent):
             result = await self.renderer.send(chat_id=target_id,content=content)
+        if result.method == "owner_lost" and not intent.possible_write:
+            await run_db(self.repo.cancel_claimed_campaign_before_rpc, message_id)
+            return result
         ids = getattr(result,"message_ids",None) or ([result.message_id] if result.kind!="album" else [])
         if result.ok and (not publication_pairs(ids,ids) or result.message_id!=ids[0]
                           or (result.kind!="album" and len(ids)!=1)):
@@ -533,67 +616,53 @@ class RepostCampaignRuntimeService:
         )
 
     async def preview_saved_post_in_main_target(
-        self,
-        *,
-        rule_id: int,
-        admin_chat_id: int | str,
-        reply_markup: Any | None = None,
+        self, *, rule_id: int, admin_chat_id: int | str, reply_markup: Any | None = None,
     ) -> RepostCampaignActionResult:
-        _ = admin_chat_id, reply_markup
-        loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="preview_saved_post_in_main_target")
-        if isinstance(loaded, RepostCampaignActionResult):
-            return loaded
+        """A real channel preview is a durable test placement, not UI state."""
+        _ = reply_markup
+        result = await self.test_send_saved_post_to_main_target(rule_id=rule_id, admin_id=int(admin_chat_id), preview_only=True)
+        return replace(result, action="preview_saved_post_in_main_target")
 
-        rule, saved_post = loaded
-        saved_post_id = int(getattr(rule, "repost_campaign_saved_post_id"))
-        target_id = getattr(rule, "target_id", None)
-        if not target_id:
-            return RepostCampaignActionResult(
-                ok=False,
-                action="preview_saved_post_in_main_target",
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                error_text="У правила не задан основной канал получателя",
-            )
-        content = saved_post.get("content_json") or saved_post.get("content") or {}
-        render_result = await self.renderer.send(chat_id=target_id, content=content, reply_markup=None)
-        if not render_result.ok:
-            return RepostCampaignActionResult(
-                ok=False,
-                action="preview_saved_post_in_main_target",
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                target_id=str(target_id),
-                method=render_result.method,
-                kind=render_result.kind,
-                error_text=render_result.error_text,
-                premium_required=render_result.premium_required,
-            )
-        message_ids = getattr(render_result, "message_ids", None)
-        preview_url = build_telegram_message_url(target_id=target_id, message_id=render_result.message_id, username=getattr(rule, "target_username", None))
-        return RepostCampaignActionResult(
-            ok=True,
-            action="preview_saved_post_in_main_target",
-            rule_id=rule_id,
-            saved_post_id=saved_post_id,
-            target_id=str(target_id),
-            message_id=render_result.message_id,
-            method=render_result.method,
-            kind=render_result.kind,
-            premium_required=render_result.premium_required,
-            extra={
-                "rule_id": rule_id,
-                "saved_post_id": saved_post.get("id"),
-                "target_id": str(target_id),
-                "target_title": getattr(rule, "target_title", None) or str(target_id),
-                "kind": content.get("kind"),
-                "method": render_result.method,
-                "message_id": render_result.message_id,
-                "message_ids": message_ids,
-                "preview_url": preview_url,
-                "render_result": render_result.to_dict(),
-            },
+    async def delete_persisted_preview(
+        self, *, rule_id: int, run_message_id: int, admin_id: int,
+    ) -> RepostCampaignActionResult:
+        action = "delete_preview_messages"
+        message = await run_db(self.repo.get_campaign_run_message, run_message_id)
+        run = await run_db(self.repo.get_campaign_run, int(message["run_id"])) if message else None
+        if (not message or not run or int(run.get("rule_id") or 0) != rule_id
+                or int(message.get("rule_id") or 0) != rule_id
+                or run.get("run_type") != "test" or int(run.get("started_by") or 0) != admin_id):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Предпросмотр не найден или не относится к этому запуску")
+        if message.get("send_status") != "sent" or message.get("publication_review_required"):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="ID предпросмотра не подтверждены, требуется сверка")
+        ids = self._extract_sent_message_ids(message)
+        if not publication_pairs(ids, ids):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Нет подтверждённых ID предпросмотра")
+        if message.get("delete_status") == "deleted":
+            return RepostCampaignActionResult(ok=True, action=action, rule_id=rule_id,
+                                               extra={"message_ids": ids, "already_deleted": True})
+        if len(ids) > 1 and not hasattr(self.deleter, "delete_messages"):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Сервис удаления альбомов недоступен")
+        result = await self.delete_preview_messages(
+            target_id=message["target_id"], message_ids=ids, render_mode=message.get("render_mode"),
         )
+        if not result.ok and len(ids) > 1:
+            # A batch failure does not establish which IDs remain; retry separately.
+            for mid in ids:
+                single = await self.delete_preview_messages(
+                    target_id=message["target_id"], message_ids=[mid], render_mode=message.get("render_mode"),
+                )
+                if not single.ok:
+                    return replace(single, rule_id=rule_id)
+            result = replace(result, ok=True, error_text=None)
+        if result.ok and not await run_db(self.repo.mark_campaign_run_message_deleted, run_message_id):
+            return RepostCampaignActionResult(ok=False, action=action, rule_id=rule_id,
+                                               error_text="Статус предпросмотра изменился, требуется сверка")
+        return replace(result, rule_id=rule_id)
 
     async def delete_preview_messages(
         self,
@@ -617,8 +686,11 @@ class RepostCampaignRuntimeService:
                 delete_result = await self.deleter.delete_messages(target_id=target_id, message_ids=ids, render_mode=render_mode)
             else:
                 delete_result = await self.deleter.delete_message(target_id=target_id, message_id=ids[0], render_mode=render_mode)
-            if not getattr(delete_result, "ok", False):
-                error_text = getattr(delete_result, "error_text", None) or "Не удалось удалить предпросмотр"
+            error_text = getattr(delete_result, "error_text", None) or "Не удалось удалить предпросмотр"
+            # Only an exact missing-message result for one ID establishes absence;
+            # a missing chat, rights error or batch failure is not confirmation.
+            absent = len(ids) == 1 and "message to delete not found" in error_text.lower()
+            if not getattr(delete_result, "ok", False) and not absent:
                 self.logger.warning("REPOST_CAMPAIGN_PREVIEW_DELETE_FAILED | target_id=%s | message_ids=%s | error=%s", target_id, ids, error_text)
                 return RepostCampaignActionResult(
                     ok=False,
@@ -665,7 +737,7 @@ class RepostCampaignRuntimeService:
                 extra={"target_id": str(target_id), "message_id": message_id, "message_ids": ids, "render_mode": render_mode},
             )
 
-    async def test_send_saved_post_to_main_target(self, *, rule_id: int, admin_id: int | None = None) -> RepostCampaignActionResult:
+    async def test_send_saved_post_to_main_target(self, *, rule_id: int, admin_id: int | None = None, preview_only: bool = False) -> RepostCampaignActionResult:
         loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="test_send_saved_post")
         if isinstance(loaded, RepostCampaignActionResult):
             return loaded
@@ -691,6 +763,7 @@ class RepostCampaignRuntimeService:
             show_seconds=show_seconds,
             started_by=admin_id,
             targets_total=1,
+            **({"preview_only": True} if preview_only else {}),
         )
         if run_id is None:
             return RepostCampaignActionResult(
@@ -811,7 +884,18 @@ class RepostCampaignRuntimeService:
             method=render_result.method,
             kind=render_result.kind,
             premium_required=render_result.premium_required,
-            extra={"campaign_run_id": run_id, "campaign_run_message_id": run_message_id},
+            extra={
+                "campaign_run_id": run_id, "campaign_run_message_id": run_message_id,
+                "rule_id": rule_id, "saved_post_id": saved_post_id, "target_id": str(target_id),
+                "target_title": getattr(rule, "target_title", None) or str(target_id),
+                "kind": render_result.kind, "method": render_result.method,
+                "message_id": render_result.message_id,
+                "message_ids": getattr(render_result, "message_ids", None) or [render_result.message_id],
+                "preview_url": build_telegram_message_url(
+                    target_id=target_id, message_id=render_result.message_id,
+                    username=getattr(rule, "target_username", None),
+                ),
+            },
         )
 
     def _normalize_snapshot_targets(self, *, rule, targets_snapshot: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -889,6 +973,88 @@ class RepostCampaignRuntimeService:
         await run_db(self.repo.update_campaign_run_status, run_id, status=status, render_mode=last_render_mode, targets_success=targets_success, targets_failed=targets_failed, error_text=error_text, report={"scheduled_post_id": scheduled_post_id, "launch_source": "vip_scheduled_post", "targets_total": len(targets), "targets_success": targets_success, "targets_failed": targets_failed, "run_type": run_type}, finish=True)
         return RepostCampaignActionResult(ok=status in {"sent", "partial"}, action="launch_campaign_from_snapshot", rule_id=rule_id, saved_post_id=saved_post_id, error_text=(error_text or "Не удалось запустить запланированный пост") if status == "failed" else None, extra={"campaign_run_id": run_id, "scheduled_post_id": scheduled_post_id, "status": status, "targets_total": len(targets), "targets_success": targets_success, "targets_failed": targets_failed})
 
+    def _load_campaign_schedule_snapshot(self, *, rule_id: int, expected_schedule: dict[str, Any]):
+        """Read only the approved snapshot; current rule existence and mode remain safety gates."""
+        try:
+            preview = parse_campaign_schedule_preview(expected_schedule["preview_json"])
+            if preview is None:
+                raise ValueError("snapshot preview")
+            snapshot = preview["launch_snapshot"]
+            if snapshot["version"] != 1 or not isinstance(snapshot["content"], dict):
+                raise ValueError("snapshot version/content")
+            if int(expected_schedule.get("rule_id", rule_id)) != rule_id:
+                raise ValueError("snapshot rule")
+            post_id = int(expected_schedule["saved_post_id"])
+            show_seconds = int(expected_schedule["show_seconds"])
+            if post_id <= 0 or show_seconds <= 0:
+                raise ValueError("snapshot duration/post")
+            rule = self.repo.get_rule(rule_id)
+            if not rule or str(getattr(rule, "mode", "") or "").lower() != "repost":
+                return None, "Правило удалено или режим репоста выключен"
+            if not self.repo.get_saved_post(post_id):
+                return None, "Запланированный рекламный пост удалён или архивирован"
+            content = snapshot["content"]
+            if campaign_content_fingerprint({"content_json": content}) != preview["content_sha256"]:
+                raise ValueError("snapshot content fingerprint")
+            raw_targets = snapshot["targets"]
+            if not isinstance(raw_targets, list) or not raw_targets:
+                raise ValueError("snapshot targets")
+            if any(not isinstance(t, dict) or str(int(t["target_id"])) != str(t["target_id"])
+                   or int(t["target_id"]) == 0 or t.get("target_kind") not in {"main", "extra"}
+                   for t in raw_targets):
+                raise ValueError("snapshot target identity")
+            targets = self._normalize_snapshot_targets(rule=rule, targets_snapshot=raw_targets)
+            if len([t for t in targets if t["target_kind"] == "main"]) != 1:
+                raise ValueError("snapshot main target")
+            if not _scheduled_snapshot_matches(
+                expected_schedule, saved_post_id=post_id, show_seconds=show_seconds,
+                saved_post={"content_json": content}, targets=targets,
+            ):
+                raise ValueError("snapshot target fingerprint")
+            return (rule, {"id": post_id, "content_json": content}, post_id, show_seconds, targets), None
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None, "Сохранённые параметры расписания повреждены. Проверьте расписание."
+
+    def build_campaign_snapshot_readiness(self, *, rule_id: int, expected_schedule: dict[str, Any]) -> dict[str, Any]:
+        loaded, error = self._load_campaign_schedule_snapshot(rule_id=rule_id, expected_schedule=expected_schedule)
+        if loaded is None:
+            return {"can_launch": False, "snapshot_error": error}
+        _, _, post_id, show_seconds, targets = loaded
+        blockers = self.repo.list_basic_campaign_destination_blockers(
+            rule_id=rule_id, saved_post_id=post_id, targets=targets, require_clean_channel=True,
+        )
+        blockers = [_public_campaign_blocker(b, rule_id=rule_id) for b in blockers]
+        return {
+            "ok": True, "can_launch": True, "saved_post_id": post_id, "show_seconds": show_seconds,
+            "main_target_id": targets[0]["target_id"], "main_target_thread_id": targets[0]["target_thread_id"],
+            "ready_extra_targets": targets[1:], "will_send_total": len(targets), "will_skip_total": 0,
+            "extra_ready": len(targets)-1, "extra_paused": 0, "extra_problem": 0,
+            "destination_blockers": blockers,
+            "warnings": [campaign_destination_blocker_text(b) for b in blockers],
+        }
+
+    async def _renew_campaign_owner(self, *, run_id: int, run_type: str, launch_owner: dict[str, Any]) -> bool:
+        try:
+            return bool(await run_db(self.repo.renew_basic_campaign_run_owner,
+                                     run_id=run_id, run_type=run_type, launch_owner=launch_owner))
+        except Exception:
+            self.logger.exception("CAMPAIGN_OWNER_RENEW_FAILED | run_id=%s", run_id)
+            return False
+
+    async def _campaign_owner_heartbeat(self, *, run_id: int, run_type: str,
+                                        launch_owner: dict[str, Any], stop: asyncio.Event,
+                                        lost: asyncio.Event) -> None:
+        interval = max(1, min(30, int(launch_owner.get("ttl_seconds", 300)) // 3))
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                pass
+            if not await self._renew_campaign_owner(run_id=run_id, run_type=run_type, launch_owner=launch_owner):
+                lost.set()
+                return
+
     async def launch_campaign_now(
         self,
         *,
@@ -899,8 +1065,22 @@ class RepostCampaignRuntimeService:
         force_ignore_clean_channel: bool = False,
         ignore_active_placement_block: bool = False,
         top_time_snapshot: dict[str, Any] | None = None,
+        expected_schedule: dict[str, Any] | None = None,
+        launch_owner: dict[str, Any] | None = None,
+        resume_run_id: int | None = None,
     ) -> RepostCampaignActionResult:
+        if resume_run_id is not None:
+            return await self._resume_basic_campaign_run(rule_id=rule_id, run_type=run_type,
+                run_id=resume_run_id, launch_owner=launch_owner)
         manual_launch_policy: dict[str, Any] | None = None
+        preview = parse_campaign_schedule_preview((expected_schedule or {}).get("preview_json"))
+        if run_type == "scheduled" and expected_schedule is not None and preview is None:
+            return RepostCampaignActionResult(
+                ok=False, action="launch_campaign", rule_id=rule_id,
+                error_text="Сохранённые параметры расписания повреждены. Проверьте расписание.",
+                extra={"scheduled_snapshot_changed": True},
+            )
+        has_snapshot = run_type == "scheduled" and preview is not None and "launch_snapshot" in preview
         if run_type == "manual":
             manual_launch_policy = await run_db(self.build_manual_launch_policy_state,
                 rule_id=rule_id,
@@ -990,7 +1170,17 @@ class RepostCampaignRuntimeService:
                     delete_problem_total,
                 )
         else:
-            readiness = await run_db(self.build_campaign_launch_readiness,rule_id=rule_id)
+            settings = await run_db(self.repo.get_rule_repost_campaign_clean_channel_settings, rule_id)
+            ignore_active_placement_block = (
+                run_type == "scheduled" and bool(settings and settings.get("ok"))
+                and settings.get("enabled") is False
+            )
+            if has_snapshot:
+                readiness = await run_db(self.build_campaign_snapshot_readiness, rule_id=rule_id,
+                                         expected_schedule=expected_schedule)
+            else:
+                readiness = await run_db(self.build_campaign_launch_readiness, rule_id=rule_id,
+                                         include_active_placement_block=not ignore_active_placement_block)
 
         if run_type != "manual" and not ignore_active_placement_block and (readiness.get("active_placement") or int(readiness.get("delete_failed") or 0) > 0):
             return RepostCampaignActionResult(
@@ -1011,19 +1201,28 @@ class RepostCampaignRuntimeService:
                 action="launch_campaign",
                 rule_id=rule_id,
                 saved_post_id=readiness.get("saved_post_id"),
-                error_text="Кампания не готова к запуску",
+                error_text=readiness.get("snapshot_error") or "Кампания не готова к запуску",
                 extra={
+                    "scheduled_snapshot_changed": bool(readiness.get("snapshot_error")),
                     "launch_readiness": readiness,
                     "block_reasons": readiness.get("block_reasons") or [],
                     "warnings": readiness.get("warnings") or [],
                 },
             )
-        loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="launch_campaign")
-        if isinstance(loaded, RepostCampaignActionResult):
-            return loaded
-        rule, saved_post = loaded
-        saved_post_id = int(getattr(rule, "repost_campaign_saved_post_id"))
-        show_seconds = int(getattr(rule, "repost_campaign_show_seconds", 0) or 0)
+        if has_snapshot:
+            loaded, error = await run_db(self._load_campaign_schedule_snapshot, rule_id=rule_id,
+                                        expected_schedule=expected_schedule)
+            if loaded is None:
+                return RepostCampaignActionResult(ok=False, action="launch_campaign", rule_id=rule_id,
+                    error_text=error, extra={"scheduled_snapshot_changed": True})
+            rule, saved_post, saved_post_id, show_seconds, targets = loaded
+        else:
+            loaded = await run_db(self._get_repost_rule_and_saved_post,rule_id=rule_id, action="launch_campaign")
+            if isinstance(loaded, RepostCampaignActionResult):
+                return loaded
+            rule, saved_post = loaded
+            saved_post_id = int(getattr(rule, "repost_campaign_saved_post_id"))
+            show_seconds = int(getattr(rule, "repost_campaign_show_seconds", 0) or 0)
         if top_time_snapshot is None:
             top_time_snapshot = self._build_top_time_snapshot_from_rule(rule)
         else:
@@ -1040,193 +1239,329 @@ class RepostCampaignRuntimeService:
                 error_text="Срок показа не задан",
             )
 
-        main_key = (str(getattr(rule, "target_id", "")), getattr(rule, "target_thread_id", None))
-        targets: list[dict[str, Any]] = [{
-            "target_kind": "main",
-            "target_id": main_key[0],
-            "target_thread_id": main_key[1],
-            "target_title": getattr(rule, "target_title", None) or "Основной канал",
-        }]
-        seen = {main_key}
-        extra_targets = readiness.get("ready_extra_targets") or []
-        for row in extra_targets:
-            key = (str(row.get("target_id") or ""), row.get("target_thread_id"))
-            if key in seen:
-                self.logger.info(
-                    "REPOST_CAMPAIGN_TARGET_DUPLICATE_SKIPPED | rule_id=%s | target_id=%s | target_thread_id=%s | target_kind=%s | target_title=%s",
-                    rule_id, key[0], key[1], "extra", row.get("title") or row.get("target_id"),
-                )
-                continue
-            seen.add(key)
-            targets.append({
-                "target_kind": "extra",
-                "target_id": key[0],
-                "target_thread_id": key[1],
-                "target_title": row.get("title") or row.get("target_id"),
-            })
+        if not has_snapshot:
+            main_key = (str(getattr(rule, "target_id", "")), getattr(rule, "target_thread_id", None))
+            targets: list[dict[str, Any]] = [{
+                "target_kind": "main",
+                "target_id": main_key[0],
+                "target_thread_id": main_key[1],
+                "target_title": getattr(rule, "target_title", None) or "Основной канал",
+            }]
+            seen = {main_key}
+            extra_targets = readiness.get("ready_extra_targets") or []
+            for row in extra_targets:
+                key = (str(row.get("target_id") or ""), row.get("target_thread_id"))
+                if key in seen:
+                    self.logger.info(
+                        "REPOST_CAMPAIGN_TARGET_DUPLICATE_SKIPPED | rule_id=%s | target_id=%s | target_thread_id=%s | target_kind=%s | target_title=%s",
+                        rule_id, key[0], key[1], "extra", row.get("title") or row.get("target_id"),
+                    )
+                    continue
+                seen.add(key)
+                targets.append({
+                    "target_kind": "extra",
+                    "target_id": key[0],
+                    "target_thread_id": key[1],
+                    "target_title": row.get("title") or row.get("target_id"),
+                })
 
-        run_id = await run_db(self.repo.create_campaign_run,
-            rule_id=rule_id,
-            saved_post_id=saved_post_id,
-            run_type=run_type,
-            status="sending",
-            show_seconds=show_seconds,
-            started_by=admin_id,
-            targets_total=len(targets),
+        else:
+            main_key = (targets[0]['target_id'], targets[0]['target_thread_id'])
+
+        if expected_schedule is not None and not has_snapshot and not _scheduled_snapshot_matches(
+            expected_schedule, saved_post_id=saved_post_id, show_seconds=show_seconds,
+            saved_post=saved_post, targets=targets,
+        ):
+            legacy_topic = (
+                preview is not None and "main_target_thread_id" not in preview
+            )
+            return RepostCampaignActionResult(
+                ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                error_text=("Старое расписание не содержит ID темы. Проверьте и создайте расписание заново."
+                            if legacy_topic else "Параметры запланированной кампании изменились. Проверьте расписание."),
+                extra={"scheduled_snapshot_changed": True, "legacy_topic_missing": legacy_topic},
+            )
+        require_clean_channel = (
+            manual_launch_policy.get("clean_channel_enabled") is not False
+            and manual_launch_policy.get("action") != "allow_forced"
+            if manual_launch_policy is not None else not ignore_active_placement_block
+        )
+        content = saved_post.get("content_json") or saved_post.get("content") or {}
+        canonical_targets = []
+        canonical_keys = set()
+        for target in targets:
+            try:
+                canonical = await self._resolve_campaign_target(target["target_id"], content)
+            except Exception:
+                self.logger.exception("CAMPAIGN_TARGET_RESOLUTION_FAILED | target=%s", target["target_id"])
+                return RepostCampaignActionResult(
+                    ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                    error_text="Не удалось установить точный ID получателя до отправки",
+                )
+            key = (str(canonical), target["target_thread_id"])
+            if key in canonical_keys:
+                continue
+            canonical_keys.add(key)
+            canonical_targets.append({**target, "target_id": key[0], "original_target_id": target["target_id"]})
+        targets = canonical_targets
+        reservation = await run_db(
+            self.repo.reserve_basic_campaign_run, rule_id=rule_id, saved_post_id=saved_post_id,
+            run_type=run_type, show_seconds=show_seconds, started_by=admin_id,
+            targets=targets, require_clean_channel=require_clean_channel,
             top_time_enabled_snapshot=bool(top_time_snapshot["enabled"]),
             top_time_seconds_snapshot=int(top_time_snapshot["seconds"]),
+            launch_owner=launch_owner,
+            execution_snapshot={"version": 1, "content": content,
+                "content_sha256": campaign_content_fingerprint(saved_post),
+                "targets": targets},
         )
-        if run_id is None:
+        blocker = reservation.get("blocker")
+        if blocker:
+            self.logger.warning("CAMPAIGN_DESTINATION_BLOCKED | rule_id=%s | blocker=%s", rule_id, blocker)
+            blocker = _public_campaign_blocker(blocker, rule_id=rule_id)
+            reason = campaign_destination_blocker_text(blocker)
             return RepostCampaignActionResult(
-                ok=False,
-                action="launch_campaign",
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                error_text="Не удалось создать запись запуска рекламной кампании",
+                ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                error_text=reason, extra={"clean_channel_blocked": bool(reservation.get("clean_channel_blocked")),
+                                          "blocking_placement": blocker},
+            )
+        run_id = reservation.get("run_id")
+        message_ids = reservation.get("message_ids") or []
+        if run_id is None or len(message_ids) != len(targets) or any(type(mid) is not int or mid <= 0 for mid in message_ids):
+            return RepostCampaignActionResult(
+                ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+                error_text="Не удалось зарезервировать всех получателей рекламной кампании",
+                extra={"owner_lost": bool(reservation.get("owner_lost")), "campaign_run_id": run_id},
             )
         if on_campaign_run_created:
             await run_db(on_campaign_run_created,int(run_id))
 
+        return await self._execute_reserved_campaign_run(rule_id=rule_id, saved_post_id=saved_post_id,
+            run_id=run_id, run_type=run_type, show_seconds=show_seconds, targets=targets, message_ids=message_ids,
+            content=content, top_time_snapshot=top_time_snapshot, readiness=readiness,
+            manual_launch_policy=manual_launch_policy, launch_owner=launch_owner)
+
+    async def _resume_basic_campaign_run(
+        self, *, rule_id: int, run_type: str, run_id: int,
+        launch_owner: dict[str, Any] | None,
+    ) -> RepostCampaignActionResult:
+        def review(error_text):
+            return RepostCampaignActionResult(ok=False, action="launch_campaign", rule_id=rule_id,
+                error_text=error_text, extra={"campaign_run_id": run_id})
+        if launch_owner is None or not await self._renew_campaign_owner(
+                run_id=run_id, run_type=run_type, launch_owner=launch_owner):
+            return RepostCampaignActionResult(ok=False, action="launch_campaign", rule_id=rule_id,
+                error_text="Владение восстановленным запуском потеряно", extra={"owner_lost": True,"campaign_run_id": run_id})
+        run = await run_db(self.repo.get_campaign_run, run_id)
+        if not run or int(run.get("rule_id") or 0)!=rule_id or run.get("run_type")!=run_type or run.get("status")!="sending":
+            return review("Невозможно подтвердить состояние восстановленного запуска")
+        rule = await run_db(self.repo.get_rule, rule_id)
+        post_id = int(run["saved_post_id"])
+        if not rule or str(getattr(rule,"mode","")).lower()!="repost" or not await run_db(self.repo.get_saved_post,post_id):
+            return review("Правило или рекламный пост недоступны")
+        snapshot = (parse_campaign_schedule_preview(run.get("report_json")) or {}).get("execution_snapshot")
+        rows = await run_db(self.repo.list_campaign_run_messages, run_id)
+        try:
+            if not isinstance(snapshot,dict) or snapshot.get("version")!=1 or not isinstance(snapshot["content"],dict):
+                raise ValueError("snapshot")
+            content = snapshot["content"]
+            targets = snapshot["targets"]
+            if campaign_content_fingerprint({"content_json":content})!=snapshot["content_sha256"]:
+                raise ValueError("content")
+            if len(rows)!=len(targets) or len(rows)!=int(run["targets_total"]):
+                raise ValueError("targets")
+            for target,row in zip(targets,rows,strict=True):
+                if (str(target["target_id"]),target.get("target_thread_id"),target["target_kind"]) != (
+                        str(row["target_id"]),row.get("target_thread_id"),row["target_kind"]):
+                    raise ValueError("destination")
+                if row.get("publication_review_required") or row.get("publication_manual_review") is not None:
+                    raise ValueError("unverified")
+                status = row.get("send_status")
+                if status=="pending" and row.get("render_mode")=="reserved" and not row.get("sent_message_id") and not row.get("publication_receipt"):
+                    continue
+                if status=="sent" and self._extract_sent_message_ids(row):
+                    continue
+                if (status=="failed" and not str(row.get("render_mode") or "").endswith("_unverified")
+                        and not row.get("sent_message_id") and not row.get("publication_receipt")):
+                    continue
+                raise ValueError("unknown publication outcome")
+        except (KeyError,TypeError,ValueError,AttributeError):
+            return review("Состояние публикации не подтверждено; требуется сверка")
+        top_time_snapshot = {"enabled":bool(run.get("top_time_enabled_snapshot")),
+                             "seconds":int(run.get("top_time_seconds_snapshot") or 0)}
+        readiness = {"will_send_total":len(targets),"will_skip_total":0,"extra_ready":len(targets)-1}
+        return await self._execute_reserved_campaign_run(rule_id=rule_id,saved_post_id=post_id,
+            run_id=run_id,run_type=run_type,show_seconds=int(run["show_seconds"]),targets=targets,
+            message_ids=[int(row["id"]) for row in rows],content=content,top_time_snapshot=top_time_snapshot,
+            readiness=readiness,manual_launch_policy=None,launch_owner=launch_owner,
+            prior_rows={int(row["id"]):row for row in rows})
+
+    async def _execute_reserved_campaign_run(
+        self, *, rule_id: int, saved_post_id: int, run_id: int, run_type: str,
+        show_seconds: int, targets: list[dict[str, Any]], message_ids: list[int],
+        content: dict[str, Any], top_time_snapshot: dict[str, Any], readiness: dict[str, Any],
+        manual_launch_policy: dict[str, Any] | None, launch_owner: dict[str, Any] | None,
+        prior_rows: dict[int, dict[str, Any]] | None = None,
+    ) -> RepostCampaignActionResult:
         self.logger.info(
             "REPOST_CAMPAIGN_LAUNCH_STARTED | rule_id=%s | saved_post_id=%s | targets=%s | run_id=%s | run_type=%s | top_time_enabled=%s | top_time_seconds=%s",
             rule_id, saved_post_id, len(targets), run_id, run_type, bool(top_time_snapshot["enabled"]), int(top_time_snapshot["seconds"])
         )
-        content = saved_post.get("content_json") or saved_post.get("content") or {}
-        methods: set[str] = set()
-        success_count = 0
-        failed_count = 0
-        first_error_text = None
+        prior_rows = prior_rows or {}
+        completed = [row for row in prior_rows.values() if row.get("send_status") in {"sent","failed"}]
+        methods = {str(row["render_mode"]) for row in completed if row.get("render_mode")}
+        success_count = sum(row["send_status"] == "sent" for row in completed)
+        failed_count = sum(row["send_status"] == "failed" for row in completed)
+        first_error_text = next((row.get("send_error_text") for row in completed if row["send_status"] == "failed"), None)
         any_premium_required = False
         top_time_pauses_created: list[dict[str, Any]] = []
-        for target in targets:
-            delete_after_at = build_campaign_delete_after_iso(show_seconds) if show_seconds > 0 else None
-            run_message_id = await run_db(self.repo.create_campaign_run_message,
-                run_id=run_id,
-                rule_id=rule_id,
-                saved_post_id=saved_post_id,
-                target_kind=target["target_kind"],
-                target_id=target["target_id"],
-                target_thread_id=target["target_thread_id"],
-                target_title=target["target_title"],
-                show_seconds=show_seconds,
-                delete_after_at=delete_after_at,
-            )
-            if run_message_id is None:
-                self.logger.warning(
-                    "REPOST_CAMPAIGN_TARGET_DUPLICATE_SKIPPED | rule_id=%s | target_id=%s | target_thread_id=%s | target_kind=%s | target_title=%s",
-                    rule_id,
-                    target["target_id"],
-                    target["target_thread_id"],
-                    target["target_kind"],
-                    target["target_title"],
-                )
-                failed_count += 1
-                if first_error_text is None:
-                    first_error_text = "Не удалось создать запись публикации рекламной кампании"
-                continue
-            self.logger.info(
-                "REPOST_CAMPAIGN_LAUNCH_TARGET_SENDING | run_id=%s | target_kind=%s | target_id=%s",
-                run_id, target["target_kind"], target["target_id"]
-            )
-            render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content)
-            any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
-            album_ids = list(getattr(render_result, "message_ids", None) or [])
-            is_album_without_ids = bool(render_result.ok and render_result.kind == "album" and not album_ids)
-            if render_result.ok and not is_album_without_ids:
-                success_count += 1
-                has_confirmed_sent_ids = bool(render_result.message_id or album_ids)
-                if has_confirmed_sent_ids:
-                    pause_info = await run_db(self._create_top_time_pause_after_successful_send,
-                        run_id=int(run_id),
-                        rule_id=int(rule_id),
-                        run_message_id=int(run_message_id),
-                        target=target,
-                        top_time_snapshot=top_time_snapshot,
-                    )
-                    if pause_info is not None:
-                        top_time_pauses_created.append(pause_info)
-                if render_result.method:
-                    methods.add(render_result.method)
-                self.logger.info(
-                    "REPOST_CAMPAIGN_LAUNCH_TARGET_SENT | run_id=%s | target_id=%s | message_id=%s | message_ids=%s | method=%s",
-                    run_id, target["target_id"], render_result.message_id, album_ids, render_result.method
-                )
-            else:
-                err_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
-                delete_status, delete_error_text = _build_failed_campaign_message_delete_fields(getattr(render_result, "method", None))
-                if render_result.method != "blocked":
-                    await run_db(self.repo.mark_campaign_run_message_failed, run_message_id, error_text=err_text, render_mode=getattr(render_result, "method", None), delete_status=delete_status, delete_error_text=delete_error_text, accepted_unverified=bool(getattr(render_result,"accepted",False)) or str(render_result.method or "").endswith("_unverified"),raw_message_ids=getattr(render_result,"raw_message_ids",None))
-                failed_count += 1
-                if first_error_text is None:
-                    first_error_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
-                if getattr(render_result, "method", None):
-                    methods.add(getattr(render_result, "method"))
-                self.logger.warning(
-                    "REPOST_CAMPAIGN_LAUNCH_TARGET_FAILED | run_id=%s | target_id=%s | error=%s | method=%s",
-                    run_id, target["target_id"], getattr(render_result, "error_text", None), getattr(render_result, "method", None)
-                )
+        stop_heartbeat = asyncio.Event()
+        lost = asyncio.Event()
+        owner_lost_result = RepostCampaignActionResult(
+            ok=False, action="launch_campaign", rule_id=rule_id, saved_post_id=saved_post_id,
+            error_text="Владение запуском потеряно; дальнейшая отправка остановлена",
+            extra={"owner_lost": True, "campaign_run_id": run_id},
+        )
+        heartbeat = (asyncio.create_task(self._campaign_owner_heartbeat(
+            run_id=run_id, run_type=run_type, launch_owner=launch_owner,
+            stop=stop_heartbeat, lost=lost,
+        )) if launch_owner is not None else None)
+        async def check_publication_owner():
+            if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
+                    run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                lost.set()
+                raise PublicationOwnerLost("Campaign owner lost before actual RPC")
 
-        total = len(targets)
-        final_status = "failed"
-        if success_count == total:
-            final_status = "sent"
-        elif success_count > 0:
-            final_status = "partial"
-        render_mode = None
-        if len(methods) == 1:
-            render_mode = next(iter(methods))
-        elif len(methods) > 1:
-            render_mode = "mixed"
-        report = {
-            "targets_total": total,
-            "targets_success": success_count,
-            "targets_failed": failed_count,
-            "methods": sorted(list(methods)),
-            "main_target_id": str(getattr(rule, "target_id", "")),
-            "extra_targets": len(targets) - 1,
-            "top_time_pauses_created": len(top_time_pauses_created),
-        }
-        await run_db(self.repo.update_campaign_run_status,
-            run_id,
-            status=final_status,
-            render_mode=render_mode,
-            targets_success=success_count,
-            targets_failed=failed_count,
-            error_text=first_error_text,
-            report=report,
-            finish=True,
-        )
-        self.logger.info(
-            "REPOST_CAMPAIGN_LAUNCH_FINISHED | run_id=%s | status=%s | success=%s | failed=%s",
-            run_id, final_status, success_count, failed_count
-        )
-        return RepostCampaignActionResult(
-            ok=success_count > 0,
-            action="launch_campaign",
-            rule_id=rule_id,
-            saved_post_id=saved_post_id,
-            method=render_mode,
-            premium_required=any_premium_required,
-            error_text=first_error_text if success_count == 0 else None,
-            extra={
-                "campaign_run_id": run_id,
+        try:
+            # Validate once before starting. Each destination claim checks the lease
+            # under its row/advisory locks; the publication fence checks it again
+            # after media preparation. Avoid a redundant renewal for every target.
+            if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
+                    run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                return owner_lost_result
+            for target, run_message_id in zip(targets, message_ids, strict=True):
+                if prior_rows.get(run_message_id, {}).get("send_status") in {"sent","failed"}:
+                    continue
+                if launch_owner is not None and lost.is_set():
+                    return owner_lost_result
+                self.logger.info(
+                    "REPOST_CAMPAIGN_LAUNCH_TARGET_SENDING | run_id=%s | target_kind=%s | target_id=%s",
+                    run_id, target["target_kind"], target["target_id"]
+                )
+                # Clean-channel policy was checked under all destination locks.
+                # A second check here could reject part of an already reserved run.
+                render_result = await self._send_claimed(run_message_id,target["target_id"],target["target_thread_id"],content,
+                                                         distinguish_owner_loss=launch_owner is not None, owner_lost_event=lost,
+                                                         before_publish=check_publication_owner if launch_owner is not None else None,
+                                                         launch_owner=launch_owner)
+                if render_result.method == "owner_lost":
+                    return owner_lost_result
+                any_premium_required = any_premium_required or bool(getattr(render_result, "premium_required", False))
+                album_ids = list(getattr(render_result, "message_ids", None) or [])
+                is_album_without_ids = bool(render_result.ok and render_result.kind == "album" and not album_ids)
+                if render_result.ok and not is_album_without_ids:
+                    success_count += 1
+                    has_confirmed_sent_ids = bool(render_result.message_id or album_ids)
+                    if has_confirmed_sent_ids:
+                        pause_info = await run_db(self._create_top_time_pause_after_successful_send,
+                            run_id=int(run_id),
+                            rule_id=int(rule_id),
+                            run_message_id=int(run_message_id),
+                            target=target,
+                            top_time_snapshot=top_time_snapshot,
+                        )
+                        if pause_info is not None:
+                            top_time_pauses_created.append(pause_info)
+                    if render_result.method:
+                        methods.add(render_result.method)
+                    self.logger.info(
+                        "REPOST_CAMPAIGN_LAUNCH_TARGET_SENT | run_id=%s | target_id=%s | message_id=%s | message_ids=%s | method=%s",
+                        run_id, target["target_id"], render_result.message_id, album_ids, render_result.method
+                    )
+                else:
+                    err_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
+                    delete_status, delete_error_text = _build_failed_campaign_message_delete_fields(getattr(render_result, "method", None))
+                    if render_result.method != "blocked":
+                        await run_db(self.repo.mark_campaign_run_message_failed, run_message_id, error_text=err_text, render_mode=getattr(render_result, "method", None), delete_status=delete_status, delete_error_text=delete_error_text, accepted_unverified=bool(getattr(render_result,"accepted",False)) or str(render_result.method or "").endswith("_unverified"),raw_message_ids=getattr(render_result,"raw_message_ids",None))
+                    failed_count += 1
+                    if first_error_text is None:
+                        first_error_text = "Не удалось подтвердить ID отправленного альбома." if is_album_without_ids else (getattr(render_result, "error_text", None) or "unknown error")
+                    if getattr(render_result, "method", None):
+                        methods.add(getattr(render_result, "method"))
+                    self.logger.warning(
+                        "REPOST_CAMPAIGN_LAUNCH_TARGET_FAILED | run_id=%s | target_id=%s | error=%s | method=%s",
+                        run_id, target["target_id"], getattr(render_result, "error_text", None), getattr(render_result, "method", None)
+                    )
+
+            if launch_owner is not None and (lost.is_set() or not await self._renew_campaign_owner(
+                    run_id=run_id, run_type=run_type, launch_owner=launch_owner)):
+                return owner_lost_result
+            total = len(targets)
+            final_status = "failed"
+            if success_count == total:
+                final_status = "sent"
+            elif success_count > 0:
+                final_status = "partial"
+            render_mode = None
+            if len(methods) == 1:
+                render_mode = next(iter(methods))
+            elif len(methods) > 1:
+                render_mode = "mixed"
+            report = {
                 "targets_total": total,
                 "targets_success": success_count,
                 "targets_failed": failed_count,
-                "final_status": final_status,
-                "show_seconds": show_seconds,
+                "methods": sorted(list(methods)),
+                "main_target_id": targets[0]["target_id"],
                 "extra_targets": len(targets) - 1,
-                "launch_readiness": readiness,
-                "top_time_snapshot": top_time_snapshot,
-                "top_time_pauses_created": top_time_pauses_created,
-                "will_send_total": readiness.get("will_send_total"),
-                "will_skip_total": readiness.get("will_skip_total"),
-                "extra_ready": readiness.get("extra_ready"),
-                "extra_paused": readiness.get("extra_paused"),
-                "extra_problem": readiness.get("extra_problem"),
-                **({"manual_launch_policy": manual_launch_policy} if manual_launch_policy is not None else {}),
-            },
-        )
+                "top_time_pauses_created": len(top_time_pauses_created),
+            }
+            await run_db(self.repo.update_campaign_run_status,
+                run_id,
+                status=final_status,
+                render_mode=render_mode,
+                targets_success=success_count,
+                targets_failed=failed_count,
+                error_text=first_error_text,
+                report=report,
+                finish=True,
+            )
+            self.logger.info(
+                "REPOST_CAMPAIGN_LAUNCH_FINISHED | run_id=%s | status=%s | success=%s | failed=%s",
+                run_id, final_status, success_count, failed_count
+            )
+            return RepostCampaignActionResult(
+                ok=success_count > 0,
+                action="launch_campaign",
+                rule_id=rule_id,
+                saved_post_id=saved_post_id,
+                method=render_mode,
+                premium_required=any_premium_required,
+                error_text=first_error_text if success_count == 0 else None,
+                extra={
+                    "campaign_run_id": run_id,
+                    "targets_total": total,
+                    "targets_success": success_count,
+                    "targets_failed": failed_count,
+                    "final_status": final_status,
+                    "show_seconds": show_seconds,
+                    "extra_targets": len(targets) - 1,
+                    "launch_readiness": readiness,
+                    "top_time_snapshot": top_time_snapshot,
+                    "top_time_pauses_created": top_time_pauses_created,
+                    "will_send_total": readiness.get("will_send_total"),
+                    "will_skip_total": readiness.get("will_skip_total"),
+                    "extra_ready": readiness.get("extra_ready"),
+                    "extra_paused": readiness.get("extra_paused"),
+                    "extra_problem": readiness.get("extra_problem"),
+                    **({"manual_launch_policy": manual_launch_policy} if manual_launch_policy is not None else {}),
+                },
+            )
+        finally:
+            stop_heartbeat.set()
+            if heartbeat is not None:
+                await heartbeat
+
 
     def build_manual_launch_policy_state(
         self,
@@ -1310,7 +1645,14 @@ class RepostCampaignRuntimeService:
         blocking_text = policy.get("blocking_text")
         warning_text = policy.get("warning_text")
 
-        if policy_action == "allow":
+        blockers = base_readiness.get("destination_blockers") or []
+        if enabled and blockers:
+            action = "block"
+            can_launch = False
+            requires_confirmation = False
+            blocking_text = campaign_destination_blocker_text(blockers[0])
+            warning_text = None
+        elif policy_action == "allow":
             action = "allow"
             can_launch = True
             requires_confirmation = False
@@ -1452,7 +1794,17 @@ class RepostCampaignRuntimeService:
         if will_send_total <= 0:
             block_reasons.append("Нет получателей для запуска кампании.")
         has_skipped = will_skip_total > 0
-        last_run = self.repo.list_campaign_runs_for_rule(rule_id, limit=1)[0] if self.repo.list_campaign_runs_for_rule(rule_id, limit=1) else None
+        destination_blockers = []
+        if saved_post_id and main_target_id:
+            destination_blockers = self.repo.list_basic_campaign_destination_blockers(
+                rule_id=rule_id, saved_post_id=int(saved_post_id),
+                targets=[{"target_id": str(main_target_id), "target_thread_id": getattr(rule, "target_thread_id", None)},
+                         *unique_ready_extra_targets],
+                require_clean_channel=True,
+            )
+        destination_blockers = [_public_campaign_blocker(b, rule_id=rule_id) for b in destination_blockers]
+        last_runs = self.repo.list_campaign_runs_for_rule(rule_id, limit=1)
+        last_run = last_runs[0] if last_runs else None
         last_run_details = self.get_campaign_run_details(rule_id=rule_id, run_id=int(last_run.get("id"))) if last_run else {}
         active_messages = (last_run_details or {}).get("messages") or []
         sent_active_messages = [
@@ -1505,11 +1857,13 @@ class RepostCampaignRuntimeService:
             "can_launch": can_launch,
             "can_launch_ready_only": can_launch_ready_only,
             "block_reasons": block_reasons,
-            "warnings": [],
+            "warnings": [campaign_destination_blocker_text(row) for row in destination_blockers],
+            "destination_blockers": destination_blockers,
             "saved_post_id": int(saved_post_id) if saved_post_id else None,
             "saved_post_exists": saved_post_exists,
             "show_seconds": show_seconds,
             "main_target_id": str(main_target_id) if main_target_id else None,
+            "main_target_thread_id": getattr(rule, "target_thread_id", None),
             "main_target_ready": main_target_ready,
             "main_targets_count": main_targets_count,
             "extra_total": len(targets),
@@ -2073,18 +2427,22 @@ class RepostCampaignRuntimeService:
             )
             return {"ok": True, "status": "unavailable"}
 
-    async def build_campaign_posts_library(self, *, rule_id: int) -> dict:
+    async def build_campaign_posts_library(self, *, rule_id: int, analytics_snapshot=None) -> dict:
         try:
             rule = await run_db(self.repo.get_rule, rule_id)
             if not rule:
                 return {"ok": False, "rule_id": rule_id, "items": [], "summary": {}, "error_text": "Правило не найдено"}
             current_saved_post_id = getattr(rule, "repost_campaign_saved_post_id", None)
-            runs = await run_db(self.repo.list_campaign_runs_for_rule, rule_id, limit=500)
+            if analytics_snapshot is None:
+                analytics_snapshot = await run_db(self.repo.list_campaign_analytics_snapshot, rule_id, limit=500)
+            runs, messages_by_run = analytics_snapshot
             runs_by_post: dict[int, list[dict]] = {}
             all_saved_post_ids = set()
             if current_saved_post_id:
                 all_saved_post_ids.add(int(current_saved_post_id))
             for run in runs:
+                if (parse_campaign_schedule_preview(run.get("report_json")) or {}).get("preview_only") is True:
+                    continue
                 saved_post_id = int(run.get("saved_post_id") or 0)
                 if saved_post_id <= 0:
                     continue
@@ -2106,8 +2464,7 @@ class RepostCampaignRuntimeService:
                 placements_total = placements_sent = placements_failed = 0
                 for run in post_runs:
                     run_id = int(run.get("id") or 0)
-                    details = self.get_campaign_run_details(rule_id=rule_id, run_id=run_id)
-                    msgs = details.get("messages") or []
+                    msgs = messages_by_run.get(run_id, [])
                     placements_total += len(msgs)
                     placements_sent += sum(1 for m in msgs if (m.get("send_status") or "").lower() == "sent")
                     placements_failed += sum(1 for m in msgs if (m.get("send_status") or "").lower() == "failed")
@@ -2139,7 +2496,13 @@ class RepostCampaignRuntimeService:
 
     async def build_campaign_post_stats(self, *, rule_id: int, saved_post_id: int, include_live_views: bool = True) -> dict:
         self.logger.info("REPOST_CAMPAIGN_POST_STATS_BUILD_STARTED | rule_id=%s | saved_post_id=%s | include_live_views=%s", rule_id, saved_post_id, include_live_views)
-        library = await self.build_campaign_posts_library(rule_id=rule_id)
+        try:
+            snapshot = await run_db(self.repo.list_campaign_analytics_snapshot, rule_id, limit=500)
+        except Exception:
+            self.logger.exception("CAMPAIGN_ANALYTICS_SNAPSHOT_FAILED | rule_id=%s", rule_id)
+            return {"ok": False, "rule_id": rule_id, "saved_post_id": saved_post_id,
+                    "error_text": "Не удалось загрузить статистику"}
+        library = await self.build_campaign_posts_library(rule_id=rule_id, analytics_snapshot=snapshot)
         if not library.get("ok"):
             return {"ok": False, "rule_id": rule_id, "saved_post_id": saved_post_id, "error_text": library.get("error_text") or "Не удалось загрузить статистику"}
         item = next((x for x in library.get("items") or [] if int(x.get("saved_post_id") or 0) == int(saved_post_id)), None)
@@ -2152,17 +2515,15 @@ class RepostCampaignRuntimeService:
         problem_channels = []
         channels_stats = []
         if include_live_views:
-            runs = await run_db(self.repo.list_campaign_runs_for_rule, rule_id, limit=500)
-            runs_for_post = [r for r in runs if int(r.get("saved_post_id") or 0) == int(saved_post_id)]
+            runs, messages_by_run = snapshot
+            runs_for_post = [r for r in runs if int(r.get("saved_post_id") or 0) == int(saved_post_id)
+                             and (parse_campaign_schedule_preview(r.get("report_json")) or {}).get("preview_only") is not True]
             channels_index = {}
             for run in runs_for_post:
                 run_id = int(run.get("id") or 0)
                 if run_id <= 0:
                     continue
-                details = self.get_campaign_run_details(rule_id=rule_id, run_id=run_id)
-                if not details.get("ok"):
-                    continue
-                for msg in details.get("messages") or []:
+                for msg in messages_by_run.get(run_id, []):
                     send_status = str(msg.get("send_status") or "").strip().lower()
                     message_ids = self._extract_sent_message_ids(msg)
                     if send_status != "sent" or not message_ids:
@@ -2283,7 +2644,7 @@ class RepostCampaignRuntimeService:
     async def build_campaign_views_report(self, *, rule_id: int, run_id: int) -> dict:
         if self.telethon_client is None:
             return {"ok": False, "rule_id": rule_id, "run_id": run_id, "status": "unavailable", "error_text": "Сервис сбора просмотров временно недоступен."}
-        details = self.get_campaign_run_details(rule_id=rule_id, run_id=run_id)
+        details = await run_db(self.get_campaign_run_details, rule_id=rule_id, run_id=run_id)
         if not details.get("ok"):
             return {
                 "ok": False,

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import pytest
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +73,19 @@ class _FakeRepo:
             "delete_failed_total": 0,
         }
 
+    def list_basic_campaign_destination_blockers(self, **kwargs):
+        return []
+
+    def reserve_basic_campaign_run(self, *, targets, require_clean_channel, launch_owner=None, **kwargs):
+        self.last_reservation_requires_clean = require_clean_channel
+        run_id = self.create_campaign_run(status="sending", targets_total=len(targets), **kwargs)
+        if run_id is None:
+            return {}
+        ids = [self.create_campaign_run_message(run_id=run_id, rule_id=kwargs["rule_id"],
+                   saved_post_id=kwargs["saved_post_id"], show_seconds=kwargs["show_seconds"], **t)
+               for t in targets]
+        return {"run_id": run_id, "message_ids": ids}
+
     def create_campaign_run(self, **kwargs):
         self.create_campaign_run_calls.append(kwargs)
         return self.next_run_id
@@ -115,6 +129,12 @@ class _FakeRepo:
 
     def get_campaign_run(self, run_id):
         return self._run
+
+    def list_campaign_analytics_snapshot(self, rule_id, *, limit=500):
+        runs = [r for r in self._runs if not (r.get("report_json") or {}).get("preview_only")][:limit]
+        return runs, {int(r["id"]): [m for m in self.list_campaign_run_messages(int(r["id"]))
+                                      if m.get("run_id", r["id"]) == r["id"]]
+                      for r in runs if r.get("id")}
 
     def list_campaign_run_messages(self, run_id):
         return self._messages
@@ -1594,7 +1614,7 @@ def test_collect_final_views_for_album_uses_max_value():
     assert result["views_count"] == 856
     assert repo.mark_campaign_run_message_views_collected_calls[-1][1] == 856
 
-def test_launch_campaign_now_calls_on_campaign_run_created_before_targets():
+def test_launch_campaign_now_calls_on_campaign_run_created_after_reservation_before_rpc():
     events = []
 
     class _Repo(_FakeRepo):
@@ -1621,7 +1641,7 @@ def test_launch_campaign_now_calls_on_campaign_run_created_before_targets():
 
     assert result.ok is True
     assert seen_run_ids == [repo.next_run_id]
-    assert events[:4] == ["create_run", "callback", "create_message", "send"]
+    assert events[:4] == ["create_run", "create_message", "callback", "send"]
 
 
 def test_launch_campaign_from_snapshot_calls_run_created_callback_before_messages():
@@ -1969,14 +1989,20 @@ def test_unresolvable_campaign_username_fails_placement_before_rpc(method, entry
 
     error_text = "Не удалось установить точный ID получателя до отправки"
     assert not result.ok
-    assert repo.mark_campaign_run_message_failed_before_send_calls == [
-        (1001, {"error_text": error_text})
-    ]
+    if entrypoint == "manual":
+        assert result.error_text == error_text
+        assert not repo.create_campaign_run_calls
+        assert not repo.mark_campaign_run_message_failed_before_send_calls
+        assert not repo.update_campaign_run_status_calls
+    else:
+        assert repo.mark_campaign_run_message_failed_before_send_calls == [
+            (1001, {"error_text": error_text})
+        ]
+        assert repo.update_campaign_run_status_calls[-1][1]["status"] == "failed"
     assert not repo.mark_campaign_run_message_sending_calls
     assert not repo.mark_campaign_run_message_failed_calls
     assert not repo.mark_campaign_run_message_sent_calls
     assert renderer.calls == []
-    assert repo.update_campaign_run_status_calls[-1][1]["status"] == "failed"
 
 
 @pytest.mark.parametrize("bad_id", [0, True, "123"])
@@ -2017,3 +2043,372 @@ def test_manual_delete_rejects_concurrent_send_after_unsent_snapshot():
     assert not result.ok
     assert repo._message["send_status"] == "sent"
     assert not deleter.delete_message_calls
+
+
+
+def test_due_campaign_snapshot_rejects_changed_post_before_creating_run():
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                           target_id="-1001", target_thread_id=None, target_title="Main",
+                           repost_campaign_show_seconds=300)
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text"}})
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None))
+    result = asyncio.run(runtime.launch_campaign_now(
+        rule_id=1, run_type="scheduled",
+        expected_schedule={"saved_post_id": 56, "show_seconds": 300,
+                           "preview_json": {"main_target_id": "-1001", "main_target_thread_id": None, "ready_extra_targets": []}},
+    ))
+    assert not result.ok
+    assert result.extra["scheduled_snapshot_changed"]
+    assert not repo.create_campaign_run_calls
+    assert not repo.create_campaign_run_message_calls
+
+
+def test_scheduled_snapshot_detects_changed_content_duration_and_topic():
+    from app.repost_campaign_runtime_service import _scheduled_snapshot_matches, campaign_content_fingerprint
+
+    post = {"content_json": {"kind": "text", "text": "original"}}
+    targets = [{"target_id": "-1001", "target_thread_id": 42}]
+    expected = {"saved_post_id": 1, "show_seconds": 60,
+                "preview_json": {"main_target_id": "-1001", "main_target_thread_id": 42,
+                                 "ready_extra_targets": [], "content_sha256": campaign_content_fingerprint(post)}}
+    def matches(**changes):
+        return _scheduled_snapshot_matches(expected, **{
+            "saved_post_id": 1, "show_seconds": 60, "saved_post": post, "targets": targets, **changes})
+    assert matches()
+    assert not matches(show_seconds=61)
+    assert not matches(saved_post={"content_json": {"kind": "text", "text": "edited"}})
+    assert not matches(targets=[{"target_id": "-1001", "target_thread_id": 43}])
+
+
+
+@pytest.mark.parametrize("run_type", ["manual", "scheduled"])
+def test_clean_channel_off_is_used_even_when_own_placements_are_clean(run_type):
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001"),
+                     saved_post={"content_json": {"kind": "text"}})
+    repo.get_rule_repost_campaign_clean_channel_settings = lambda _: {"ok": True, "enabled": False}
+    renderer = _FakeRenderer(SavedPostRenderResult(True, "bot_api", "text", message_id=1))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type=run_type))
+    assert result.ok
+    assert repo.last_reservation_requires_clean is False
+
+
+def test_atomic_batch_blocker_does_not_send_to_free_main_target():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001"),
+                     saved_post={"content_json": {"kind": "text"}})
+    repo._targets = [{"target_id": "-1002", "title": "Extra"}]
+    def reserve(**kwargs):
+        assert len(kwargs["targets"]) == 2
+        assert kwargs["require_clean_channel"]
+        return {"blocker": {"target_id": "-1002", "rule_id": 9, "run_id": 77},
+                "clean_channel_blocked": True}
+    repo.reserve_basic_campaign_run = reserve
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type="scheduled"))
+    assert not result.ok
+    assert result.extra["clean_channel_blocked"]
+    assert result.extra["blocking_placement"] == {"target_id": "-1002", "target_thread_id": None}
+    assert "№9" not in result.error_text and "№77" not in result.error_text
+    assert not renderer.calls
+    assert not repo.create_campaign_run_calls
+
+
+
+def test_legacy_topic_schedule_requires_review_instead_of_guessing_original_topic():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001", target_thread_id=42),
+                     saved_post={"content_json": {"kind": "text"}})
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(
+        rule_id=1, run_type="scheduled",
+        expected_schedule={"saved_post_id": 55, "show_seconds": 300,
+                           "preview_json": {"main_target_id": "-1001", "ready_extra_targets": []}},
+    ))
+    assert not result.ok
+    assert result.extra["legacy_topic_missing"]
+    assert "ID темы" in result.error_text
+    assert not renderer.calls
+    assert not repo.create_campaign_run_calls
+
+
+def test_manual_policy_reports_foreign_run_before_reservation():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55,
+                         repost_campaign_show_seconds=300, target_id="-1001"),
+                     saved_post={"content_json": {"kind": "text"}})
+    repo.list_basic_campaign_destination_blockers = lambda **kw: [
+        {"target_id": "-1001", "target_thread_id": None, "rule_id": 9, "run_id": 77}
+    ]
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1))
+    assert not result.ok
+    assert result.extra["clean_channel_blocked"]
+    assert "№9" not in result.error_text and "№77" not in result.error_text
+    assert result.extra["manual_launch_policy"]["base_readiness"]["destination_blockers"] == [
+        {"target_id": "-1001", "target_thread_id": None}
+    ]
+    assert not repo.create_campaign_run_calls
+    assert not renderer.calls
+
+
+@pytest.mark.parametrize("serialize", [False, True])
+def test_immutable_schedule_uses_original_content_duration_and_destination(serialize):
+    from app.repost_campaign_runtime_service import campaign_content_fingerprint
+
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=999,
+                           target_id="-1009", target_thread_id=None,
+                           repost_campaign_show_seconds=900)
+    original = {"kind": "text", "text": "approved advertisement"}
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text", "text": "edited"}})
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text",
+                                                   chat_id="-1001", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    expected = {
+        "rule_id": 1, "saved_post_id": 55, "show_seconds": 300,
+        "preview_json": {
+            "main_target_id": "-1001", "main_target_thread_id": 10,
+            "ready_extra_targets": [],
+            "content_sha256": campaign_content_fingerprint({"content_json": original}),
+            "launch_snapshot": {"version": 1, "content": original,
+                                "targets": [{"target_kind": "main", "target_id": "-1001",
+                                             "target_thread_id": 10, "target_title": "Approved"}]},
+        },
+    }
+    if serialize:
+        expected["preview_json"] = json.dumps(expected["preview_json"])
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, run_type="scheduled", expected_schedule=expected))
+    assert result.ok
+    assert repo.create_campaign_run_calls[0]["saved_post_id"] == 55
+    assert repo.create_campaign_run_calls[0]["show_seconds"] == 300
+    assert str(renderer.calls[0]["chat_id"]) == "-1001"
+    assert renderer.calls[0]["content"] == original
+    assert repo.create_campaign_run_message_calls[0]["target_thread_id"] == 10
+
+
+def test_persisted_preview_deletion_is_bound_to_owner_and_message_ids():
+    repo = _FakeRepo()
+    repo._run = {"id": 101, "rule_id": 7, "run_type": "test", "started_by": 99}
+    repo._messages = [{
+        "id": 12, "run_id": 101, "rule_id": 7, "target_id": "-1001",
+        "send_status": "sent", "delete_status": "none",
+        "sent_message_id": 123, "sent_message_ids_json": [123, 124], "render_mode": "bot_api",
+    }]
+    deleter = _FakeDeleter()
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None), deleter=deleter)
+    denied = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=88))
+    assert not denied.ok
+    assert not deleter.delete_message_calls and not deleter.delete_messages_calls
+    deleted = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
+    assert deleted.ok
+    assert repo.mark_campaign_run_message_deleted_calls == [12]
+    assert deleter.delete_messages_calls == [{"target_id": "-1001", "message_ids": [123, 124], "render_mode": "bot_api"}]
+    assert not deleter.delete_message_calls
+    repeated = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
+    assert repeated.ok and repeated.extra["already_deleted"]
+    assert deleter.delete_messages_calls == [{"target_id": "-1001", "message_ids": [123, 124], "render_mode": "bot_api"}]
+    assert not deleter.delete_message_calls
+
+
+def test_lost_launch_lease_stops_before_rpc():
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55, target_id="-1001",
+                           repost_campaign_show_seconds=300)
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text"}})
+    repo.renew_basic_campaign_run_owner = lambda **kw: False
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text",
+                                                   chat_id="-1001", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, launch_owner={
+        "id": 1, "worker_id": "worker", "attempts": 1,
+    }))
+    assert not result.ok and result.extra["owner_lost"]
+    assert not renderer.calls
+    assert not repo.update_campaign_run_status_calls
+
+
+def test_persisted_preview_retry_checks_each_album_id_before_marking_deleted():
+    repo = _FakeRepo()
+    repo._run = {"id": 101, "rule_id": 7, "run_type": "test", "started_by": 99}
+    repo._messages = [{"id": 12, "run_id": 101, "rule_id": 7, "target_id": "-1001",
+                       "send_status": "sent", "delete_status": "none",
+                       "sent_message_ids_json": [123, 124], "render_mode": "bot_api"}]
+
+    class RetryDeleter(_FakeDeleter):
+        async def delete_messages(self, **kwargs):
+            self.delete_messages_calls.append(kwargs)
+            return SimpleNamespace(ok=False, error_text="message to delete not found")
+
+        async def delete_message(self, **kwargs):
+            self.delete_message_calls.append(kwargs)
+            return SimpleNamespace(ok=False, error_text=(
+                "message to delete not found" if kwargs["message_id"] == 123 else "not enough rights"
+            ))
+
+    deleter = RetryDeleter()
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None), deleter=deleter)
+    result = asyncio.run(runtime.delete_persisted_preview(rule_id=7, run_message_id=12, admin_id=99))
+    assert not result.ok
+    assert [call["message_id"] for call in deleter.delete_message_calls] == [123, 124]
+    assert not repo.mark_campaign_run_message_deleted_calls
+
+
+def test_owner_lost_at_final_claim_never_calls_renderer():
+    rule = SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55, target_id="-1001",
+                           repost_campaign_show_seconds=300)
+    repo = _FakeRepo(rule=rule, saved_post={"content_json": {"kind": "text"}})
+    repo.renew_basic_campaign_run_owner = lambda **kw: True
+    repo.mark_campaign_run_message_sending = lambda *args, **kw: "owner_lost"
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1, launch_owner={"id": 1, "worker_id": "worker", "attempts": 1}))
+    assert not result.ok and result.extra["owner_lost"]
+    assert not renderer.calls
+    assert not repo.update_campaign_run_status_calls
+
+
+@pytest.mark.parametrize("preview", ["{broken", "[]", "null", "42"])
+def test_invalid_schedule_preview_never_falls_back_to_live_rule(preview):
+    repo = _FakeRepo()
+    renderer = _FakeRenderer(None)
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(
+        rule_id=1, run_type="scheduled",
+        expected_schedule={"saved_post_id": 55, "show_seconds": 300, "preview_json": preview},
+    ))
+    assert not result.ok and result.extra["scheduled_snapshot_changed"]
+    assert not repo.create_campaign_run_calls
+    assert not renderer.calls
+
+
+def test_legacy_schedule_preview_accepts_json_string():
+    from app.repost_campaign_runtime_service import _scheduled_snapshot_matches
+
+    expected = {"saved_post_id": 55, "show_seconds": 300, "preview_json": json.dumps({
+        "main_target_id": "-1001", "main_target_thread_id": None, "ready_extra_targets": [],
+    })}
+    assert _scheduled_snapshot_matches(expected, saved_post_id=55, show_seconds=300,
+        saved_post={"content_json": {"kind": "text"}},
+        targets=[{"target_id": "-1001", "target_thread_id": None}])
+
+
+def test_legacy_missing_topic_is_not_equivalent_to_explicit_null():
+    from app.repost_campaign_runtime_service import _scheduled_snapshot_matches
+
+    expected = {"saved_post_id": 55, "show_seconds": 60, "preview_json": {
+        "main_target_id": "-1001", "ready_extra_targets": [],
+    }}
+    kwargs = dict(saved_post_id=55, show_seconds=60, saved_post={"content_json": {"kind": "text"}},
+                  targets=[{"target_id": "-1001", "target_thread_id": None}])
+    assert not _scheduled_snapshot_matches(expected, **kwargs)
+    expected["preview_json"]["main_target_thread_id"] = None
+    assert _scheduled_snapshot_matches(expected, **kwargs)
+
+
+def test_owner_lost_during_claim_prevents_renderer():
+    async def scenario():
+        repo = _FakeRepo()
+        event = asyncio.Event()
+        cancelled = []
+        def claim(*args, **kwargs):
+            event.set()
+            return True
+        repo.mark_campaign_run_message_sending = claim
+        repo.cancel_claimed_campaign_before_rpc = lambda mid: cancelled.append(mid) or True
+        renderer = _FakeRenderer(None)
+        runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+        result = await runtime._send_claimed(12, "-1001", None, {"kind": "text"}, owner_lost_event=event)
+        assert result.method == "owner_lost"
+        assert cancelled == [12]
+        assert not renderer.calls
+    asyncio.run(scenario())
+
+
+def test_campaign_owner_guard_runs_at_publication_boundary():
+    from app.send_intent import PublicationIntent, PublicationOwnerLost, observe_publication, publication_scope
+
+    async def scenario():
+        calls = []
+        async def check():
+            raise PublicationOwnerLost("lease expired")
+        async def publish():
+            calls.append("rpc")
+        intent = PublicationIntent(None, "12", kind="campaign", before_publish=check)
+        with publication_scope(intent):
+            with pytest.raises(PublicationOwnerLost):
+                await observe_publication(publish)
+        assert calls == []
+        assert not intent.possible_write
+    asyncio.run(scenario())
+
+
+def test_preview_runs_excluded_from_library_analytics():
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost", repost_campaign_saved_post_id=55),
+                     saved_post={"content": {"kind":"text","text":"ad"}})
+    repo._runs = [{"id":1,"saved_post_id":55,"report_json":{"preview_only":True}},
+                  {"id":2,"saved_post_id":55,"run_type":"manual"}]
+    repo._messages = [{"run_id":1,"send_status":"sent"},{"run_id":2,"send_status":"sent"}]
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=_FakeRenderer(None))
+    result = asyncio.run(runtime.build_campaign_posts_library(rule_id=1))
+    assert result["ok"]
+    assert result["summary"]["runs_total"] == 1
+    assert result["summary"]["placements_total"] == 1
+
+
+def test_durable_resume_skips_confirmed_target_and_uses_approved_content():
+    from app.repost_campaign_runtime_service import campaign_content_fingerprint
+
+    content = {"kind":"text","text":"approved"}
+    targets = [{"target_id":"-1001","target_kind":"main","target_thread_id":None},
+               {"target_id":"-1002","target_kind":"extra","target_thread_id":42}]
+    repo = _FakeRepo(rule=SimpleNamespace(mode="repost",repost_campaign_saved_post_id=999),
+                     saved_post={"content_json":{"kind":"text","text":"edited"}})
+    repo._run = {"id":101,"rule_id":1,"saved_post_id":55,"run_type":"scheduled","status":"sending",
+                 "show_seconds":60,"targets_total":2,"report_json":{"execution_snapshot":{
+                     "version":1,"content":content,"content_sha256":campaign_content_fingerprint({"content_json":content}),
+                     "targets":targets}}}
+    repo._messages = [{"id":12,**targets[0],"send_status":"sent","sent_message_id":123,"render_mode":"bot_api"},
+                      {"id":13,**targets[1],"send_status":"pending","render_mode":"reserved"}]
+    repo.renew_basic_campaign_run_owner = lambda **kw: True
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True,method="bot_api",kind="text",message_id=124))
+    runtime = RepostCampaignRuntimeService(repo=repo,renderer=renderer)
+    result = asyncio.run(runtime.launch_campaign_now(rule_id=1,run_type="scheduled",resume_run_id=101,
+        launch_owner={"id":1,"worker_id":"new","locked_at":None}))
+    assert result.ok and result.extra["campaign_run_id"]==101
+    assert result.extra["targets_success"]==2
+    assert not repo.create_campaign_run_calls
+    assert len(renderer.calls)==1
+    assert str(renderer.calls[0]["chat_id"])=="-1002"
+    assert renderer.calls[0]["content"]==content
+    assert [call[0] for call in repo.mark_campaign_run_message_sending_calls]==[13]
+    assert repo.update_campaign_run_status_calls[-1][1]["status"]=="sent"
+
+
+def test_reserved_run_avoids_redundant_per_target_lease_renewals():
+    repo = _FakeRepo()
+    renewals = []
+    def renew(**kwargs):
+        renewals.append(kwargs)
+        return True
+    repo.renew_basic_campaign_run_owner = renew
+    renderer = _FakeRenderer(SavedPostRenderResult(ok=True, method="bot_api", kind="text", message_id=123))
+    runtime = RepostCampaignRuntimeService(repo=repo, renderer=renderer)
+    targets = [
+        {"target_id": str(-1001-i), "target_kind": "main" if i == 0 else "extra", "target_thread_id": None}
+        for i in range(3)
+    ]
+    result = asyncio.run(runtime._execute_reserved_campaign_run(
+        rule_id=1, saved_post_id=55, run_id=101, run_type="manual", show_seconds=60,
+        targets=targets, message_ids=[12, 13, 14], content={"kind": "text"},
+        top_time_snapshot={"enabled": False, "seconds": 0},
+        readiness={"will_send_total": 3, "will_skip_total": 0, "extra_ready": 2},
+        manual_launch_policy=None, launch_owner={"id": 1, "worker_id": "w", "attempts": 1},
+    ))
+    assert result.ok
+    assert len(renderer.calls) == 3
+    assert len(repo.mark_campaign_run_message_sending_calls) == 3
+    # Fake renderer does not enter the real publication fence. Only initial and
+    # final synchronous renewals remain here; real RPCs retain their own fence.
+    assert len(renewals) == 2

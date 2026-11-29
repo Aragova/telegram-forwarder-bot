@@ -47,7 +47,7 @@ def test_scheduled_clean_channel_chain_is_present():
     _assert_contains_all(
         schedule_handlers,
         [
-            "build_scheduled_launch_policy_state",
+            "build_confirmable_schedule_policy",
             "scheduled_policy",
             "schedule_policy_ack",
             "schedule_with_overlap_warning",
@@ -57,7 +57,7 @@ def test_scheduled_clean_channel_chain_is_present():
         message_handlers,
         [
             "RepostCampaignScheduleService",
-            "build_scheduled_launch_policy_state",
+            "build_confirmable_schedule_policy",
             "scheduled_policy",
             "schedule_policy_ack",
         ],

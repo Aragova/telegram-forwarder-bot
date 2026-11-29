@@ -31,6 +31,10 @@ class PublicationWriteUnavailable(RuntimeError):
     """Publication preflight could not establish durable identity."""
 
 
+class PublicationOwnerLost(PublicationWriteUnavailable):
+    """The current campaign owner cannot start another publication RPC."""
+
+
 class PublicationAlreadyAttempted(RuntimeError):
     """A previous RPC may have published this delivery."""
 
@@ -46,6 +50,8 @@ class PublicationIntent:
     kind: str = "delivery"
     target_thread_id: int | None = None
     video_diagnostics: dict[str, Any] | None = None
+    before_publish: Callable[[], Awaitable[None]] | None = None
+    owner_lost: Callable[[], bool] | None = None
 
 
 _intent: ContextVar[PublicationIntent | None] = ContextVar("publication_intent", default=None)
@@ -164,6 +170,10 @@ async def observe_publication(call, *, bot_result=False, expected_count=None):
     if intent is None:
         return await call()
     _check_fence(intent)
+    if intent.before_publish is not None:
+        await intent.before_publish()
+    if intent.owner_lost is not None and intent.owner_lost():
+        raise PublicationOwnerLost("Campaign owner lost before publication")
     previous = intent.possible_write
     intent.possible_write = intent.blocked = intent.uncertain = True
     try:

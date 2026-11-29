@@ -2638,3 +2638,369 @@ def test_expired_rescan_selection_skips_locked_first_route(repo):
                 assert ids == [second]
                 assert claimed is not None
         assert repo.list_expired_rule_rescans(1, phase="scanning") == [first]
+
+
+
+def test_clean_channel_claim_serializes_different_rules_and_posts(repo):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _, rule_a, _, _, _, target = seed(repo, uuid4().int % 10**12)
+    _, rule_b, _, _, _, _ = seed(repo, uuid4().int % 10**12)
+    def placement(rule_id, post_id):
+        run = repo.create_campaign_run(rule_id=rule_id, saved_post_id=post_id,
+            run_type="manual", status="sending", show_seconds=60, targets_total=1, started_by=None)
+        return repo.create_campaign_run_message(run_id=run, rule_id=rule_id, saved_post_id=post_id,
+            target_kind="main", target_id=str(target), show_seconds=60,
+            delete_after_at="2030-01-01T00:00:00+00:00")
+    a, b = placement(rule_a, 123), placement(rule_b, 456)
+    barrier = Barrier(2)
+    def claim(mid):
+        barrier.wait(timeout=10)
+        return repo.mark_campaign_run_message_sending(mid, require_clean_channel=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, (a, b)))
+    assert results.count(True) == 1
+    assert results.count(False) == 1
+    winner = a if results[0] else b
+    assert repo.mark_campaign_run_message_failed(winner, error_text="unknown", accepted_unverified=True)
+    assert not repo.mark_campaign_run_message_sending(placement(rule_b, 789), require_clean_channel=True)
+
+
+
+def test_atomic_basic_campaign_reservation_all_or_nothing_and_overlap_policy(repo):
+    _, rule_a, _, _, _, occupied = seed(repo, uuid4().int % 10**10)
+    _, rule_b, _, _, _, free = seed(repo, uuid4().int % 10**10)
+    targets = [{"target_kind": "main", "target_id": free, "target_thread_id": None},
+               {"target_kind": "extra", "target_id": occupied, "target_thread_id": 42}]
+
+    def reserve(rule, post, vector, clean):
+        return repo.reserve_basic_campaign_run(
+            rule_id=rule, saved_post_id=post, run_type="manual", started_by=None,
+            show_seconds=60, targets=vector, require_clean_channel=clean,
+            top_time_enabled_snapshot=False, top_time_seconds_snapshot=0,
+        )
+
+    owner = reserve(rule_a, 123, [targets[1]], True)
+    assert owner["run_id"]
+    assert repo.get_campaign_run_message(owner["message_ids"][0])["send_status"] == "pending"
+    before = repo.list_campaign_runs_for_rule(rule_b, limit=10)
+    blocked = reserve(rule_b, 456, targets, True)
+    assert blocked["clean_channel_blocked"]
+    assert blocked["blocker"]["run_id"] == owner["run_id"]
+    assert blocked["blocker"]["rule_id"] == rule_a
+    assert repo.list_campaign_runs_for_rule(rule_b, limit=10) == before
+    assert repo.list_basic_campaign_destination_blockers(
+        rule_id=rule_b, saved_post_id=456, targets=targets,
+    )[0]["run_id"] == owner["run_id"]
+
+    allowed = reserve(rule_b, 456, targets, False)
+    assert len(allowed["message_ids"]) == 2
+    for mid in allowed["message_ids"]:
+        assert repo.mark_campaign_run_message_sending(mid)
+        row = repo.get_campaign_run_message(mid)
+        assert row["delete_status"] == "pending" and row["delete_after_at"] is not None
+        assert repo.mark_campaign_run_message_sent(mid, sent_message_id=123)
+        assert not repo.mark_campaign_run_message_sending(mid)
+
+
+def test_atomic_basic_campaign_reservation_competing_vectors(repo):
+    from threading import Barrier
+    _, rule_a, _, _, _, dest_a = seed(repo, uuid4().int % 10**10)
+    _, rule_b, _, _, _, dest_b = seed(repo, uuid4().int % 10**10)
+    barrier = Barrier(2)
+
+    def reserve(item):
+        rule, destinations = item
+        try:
+            barrier.wait(timeout=10)
+            return repo.reserve_basic_campaign_run(
+                rule_id=rule, saved_post_id=rule, run_type="manual", started_by=None,
+                show_seconds=60,
+                targets=[{"target_kind": "main" if i == 0 else "extra", "target_id": target}
+                         for i, target in enumerate(destinations)],
+                require_clean_channel=True, top_time_enabled_snapshot=False, top_time_seconds_snapshot=0,
+            )
+        finally:
+            repo.client.close_thread_connection()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(reserve, [(rule_a, [dest_a, dest_b]), (rule_b, [dest_b, dest_a])]))
+    assert sum(bool(result.get("run_id")) for result in results) == 1
+    assert sum(bool(result.get("clean_channel_blocked")) for result in results) == 1
+    winner = next(result for result in results if result.get("run_id"))
+    assert len(winner["message_ids"]) == 2
+    assert len(repo.list_campaign_run_messages(winner["run_id"])) == 2
+
+
+def test_schedule_snapshot_conflict_and_stale_claim_are_rejected(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    preview = {"launch_snapshot": {"version": 1, "content": {"text": "A"}, "targets": [{"target_id": target}]},
+               "content_sha256": "original"}
+    kw = dict(rule_id=rule_id, saved_post_id=123, show_seconds=60,
+              scheduled_at="2000-01-01T00:00:00+00:00", created_by=1, preview=preview)
+    sid = repo.create_campaign_scheduled_launch(**kw)
+    assert sid
+    assert repo.create_campaign_scheduled_launch(**kw) == sid
+    assert repo.create_campaign_scheduled_launch(**{**kw, "show_seconds": 120}) is None
+    assert repo.create_campaign_scheduled_launch(**{**kw, "preview": {**preview, "content_sha256": "changed"}}) is None
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s RETURNING locked_at", (sid,))
+            old = {"worker_id": "old", "locked_at": cur.fetchone()["locked_at"]}
+    repo.reset_stuck_campaign_scheduled_launches()
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='new',locked_at=NOW() WHERE id=%s RETURNING locked_at", (sid,))
+            new = {"worker_id": "new", "locked_at": cur.fetchone()["locked_at"]}
+    assert not repo.mark_campaign_scheduled_launch_failed(sid, error_text="stale", owner=old)
+    assert not repo.mark_campaign_scheduled_launch_needs_review(sid, error_text="stale", owner=old)
+    assert not repo.mark_campaign_scheduled_launch_waiting_clean_channel(sid, next_retry_at="2030-01-01T00:00:00+00:00", owner=old)
+    assert repo.mark_campaign_scheduled_launch_needs_review(sid, error_text="current", owner=new)
+    assert repo.get_campaign_scheduled_launch(sid)["error_text"] == "current"
+
+
+def test_expired_scheduled_campaign_owner_cannot_send_and_history_closes(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id, saved_post_id=456,
+        show_seconds=60, scheduled_at="2000-01-01T00:00:00+00:00", created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='worker',locked_at=NOW() WHERE id=%s RETURNING locked_at", (sid,))
+            owner = {"id": sid, "worker_id": "worker", "locked_at": cur.fetchone()["locked_at"]}
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id, saved_post_id=456, run_type="scheduled",
+        show_seconds=60, started_by=1, targets=[{"target_kind": "main", "target_id": target}],
+        require_clean_channel=True, top_time_enabled_snapshot=False, top_time_seconds_snapshot=0,
+        launch_owner=owner)
+    rid, mid = batch["run_id"], batch["message_ids"][0]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s", (sid,))
+    assert not repo.renew_basic_campaign_run_owner(run_id=rid, run_type="scheduled", launch_owner=owner)
+    assert repo.mark_campaign_run_message_sending(mid, launch_owner=owner, distinguish_owner_loss=True) == "owner_lost"
+    assert repo.get_campaign_run_message(mid)["send_status"] == "pending"
+    repo.reset_stuck_campaign_scheduled_launches()
+    assert repo.get_campaign_run_message(mid)["send_status"] == "failed"
+    assert repo.get_campaign_run(rid)["status"] == "failed"
+    assert repo.get_campaign_run(rid)["finished_at"] is not None
+
+
+def test_campaign_reservation_and_renewal_are_visible_from_another_connection(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(
+        rule_id=rule_id, saved_post_id=987, show_seconds=60,
+        scheduled_at="2000-01-01T00:00:00+00:00", created_by=1,
+    )
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE campaign_scheduled_launches
+                SET status='processing',locked_by='worker',locked_at=NOW()-INTERVAL '60 seconds'
+                WHERE id=%s RETURNING locked_at
+                """, (sid,))
+            stamp = cur.fetchone()["locked_at"]
+    owner = {"id": sid, "worker_id": "worker", "locked_at": stamp}
+    batch = repo.reserve_basic_campaign_run(
+        rule_id=rule_id, saved_post_id=987, run_type="scheduled", show_seconds=60,
+        started_by=1, targets=[{"target_kind": "main", "target_id": target}],
+        require_clean_channel=True, top_time_enabled_snapshot=False,
+        top_time_seconds_snapshot=0, launch_owner=owner,
+    )
+    rid, mid = batch["run_id"], batch["message_ids"][0]
+
+    def inspect():
+        try:
+            schedule = repo.get_campaign_scheduled_launch(sid)
+            message = repo.get_campaign_run_message(mid)
+            return schedule["campaign_run_id"], schedule["locked_at"], message["render_mode"]
+        finally:
+            repo.client.close_thread_connection()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(inspect).result(timeout=10) == (rid, stamp, "reserved")
+        assert repo.renew_basic_campaign_run_owner(run_id=rid, run_type="scheduled", launch_owner=owner)
+        observed_run, renewed, mode = pool.submit(inspect).result(timeout=10)
+        assert observed_run == rid and mode == "reserved"
+        assert renewed > stamp
+    assert repo.mark_campaign_run_message_sending(mid, launch_owner=owner, distinguish_owner_loss=True) is True
+
+
+def test_expired_schedule_never_binds_run(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id, saved_post_id=123,
+        show_seconds=60, scheduled_at="2000-01-01T00:00:00+00:00", created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s RETURNING locked_at", (sid,))
+            owner = {"id": sid, "worker_id": "old", "locked_at": cur.fetchone()["locked_at"]}
+    result = repo.reserve_basic_campaign_run(rule_id=rule_id, saved_post_id=123, run_type="scheduled",
+        show_seconds=60, started_by=1, targets=[{"target_kind":"main","target_id":target}],
+        require_clean_channel=True, top_time_enabled_snapshot=False, top_time_seconds_snapshot=0, launch_owner=owner)
+    assert result == {"owner_lost": True}
+    assert repo.get_campaign_scheduled_launch(sid)["campaign_run_id"] is None
+    repo.reset_stuck_campaign_scheduled_launches()
+    assert repo.get_campaign_scheduled_launch(sid)["status"] == "scheduled"
+
+
+def test_campaign_preview_metadata_survives_result_and_exclusion(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    real = repo.create_campaign_run(rule_id=rule_id, saved_post_id=123, run_type="test",
+        status="sending", show_seconds=60, targets_total=1, started_by=1)
+    preview = repo.create_campaign_run(rule_id=rule_id, saved_post_id=123, run_type="test",
+        status="sending", show_seconds=60, targets_total=1, started_by=1, preview_only=True)
+    assert repo.update_campaign_run_status(preview, status="sent", report={"method":"bot_api"}, finish=True)
+    assert repo.get_campaign_run(preview)["report_json"]["preview_only"] is True
+    mid = repo.create_campaign_run_message(run_id=real, rule_id=rule_id, saved_post_id=123,
+        target_kind="main", target_id=target)
+    runs, messages = repo.list_campaign_analytics_snapshot(rule_id, limit=1)
+    assert [r["id"] for r in runs] == [real]
+    assert messages[real][0]["id"] == mid
+
+
+def test_recovery_finalizes_known_rejection_and_cancelled_reservation(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id, saved_post_id=456,
+        show_seconds=60, scheduled_at="2000-01-01T00:00:00+00:00", created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='worker',locked_at=NOW() WHERE id=%s RETURNING locked_at", (sid,))
+            owner = {"id":sid,"worker_id":"worker","locked_at":cur.fetchone()["locked_at"]}
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id,saved_post_id=456,run_type="scheduled",
+        show_seconds=60,started_by=1,targets=[{"target_kind":"main","target_id":target},
+            {"target_kind":"extra","target_id":target,"target_thread_id":42}],
+        require_clean_channel=True,top_time_enabled_snapshot=False,top_time_seconds_snapshot=0,launch_owner=owner)
+    first, second = batch["message_ids"]
+    assert repo.mark_campaign_run_message_sending(first, launch_owner=owner)
+    assert repo.mark_campaign_run_message_failed(first,error_text="Forbidden",render_mode="bot_api")
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s", (sid,))
+    repo.reset_stuck_campaign_scheduled_launches()
+    run = repo.get_campaign_run(batch["run_id"])
+    assert run["status"] == "failed"
+    assert run["targets_failed"] == 2 and run["finished_at"] is not None
+    assert repo.get_campaign_run_message(second)["render_mode"] == "reservation_cancelled"
+
+
+@pytest.mark.parametrize("count", [1,10,30,50])
+def test_campaign_durable_resume_vector_and_generation_fence(repo,count):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id,saved_post_id=456,
+        show_seconds=60,scheduled_at="2000-01-01T00:00:00+00:00",created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW() WHERE id=%s RETURNING locked_at",(sid,))
+            old = {"id":sid,"worker_id":"old","locked_at":cur.fetchone()["locked_at"]}
+    targets = [{"target_kind":"main" if i==0 else "extra","target_id":target,"target_thread_id":i or None} for i in range(count)]
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id,saved_post_id=456,run_type="scheduled",
+        show_seconds=60,started_by=1,targets=targets,require_clean_channel=True,
+        top_time_enabled_snapshot=False,top_time_seconds_snapshot=0,launch_owner=old,
+        execution_snapshot={"version":1,"content":{"kind":"text","text":"A"},"targets":targets})
+    rid, mids = batch["run_id"],batch["message_ids"]
+    if count>1:
+        assert repo.mark_campaign_run_message_sending(mids[0],launch_owner=old)
+        assert repo.mark_campaign_run_message_sent(mids[0],sent_message_id=123)
+    unsent = mids[1] if count>1 else mids[0]
+    assert repo.mark_campaign_run_message_sending(unsent, launch_owner=old)
+    assert repo.cancel_claimed_campaign_before_rpc(unsent)
+    restored = repo.get_campaign_run_message(unsent)
+    assert restored["send_status"] == "pending" and restored["render_mode"] == "reserved"
+    assert restored["delete_after_at"] is None and restored["delete_status"] == "none"
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s",(sid,))
+    repo.reset_stuck_campaign_scheduled_launches()
+    row = repo.get_campaign_scheduled_launch(sid)
+    assert row["status"]=="scheduled" and row["campaign_run_id"]==rid
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='new',locked_at=NOW() WHERE id=%s RETURNING locked_at",(sid,))
+            new = {"id":sid,"worker_id":"new","locked_at":cur.fetchone()["locked_at"]}
+    pending = mids[1:] if count>1 else mids
+    assert repo.mark_campaign_run_message_sending(pending[0],launch_owner=old,distinguish_owner_loss=True)=="owner_lost"
+    assert repo.get_campaign_run_message(pending[0])["send_status"]=="pending"
+    for mid in pending:
+        assert repo.mark_campaign_run_message_sending(mid,launch_owner=new)
+        assert repo.mark_campaign_run_message_sent(mid,sent_message_id=123)
+    assert len(repo.list_campaign_run_messages(rid))==count
+    assert all(row["send_status"]=="sent" for row in repo.list_campaign_run_messages(rid))
+
+
+def test_durable_resume_does_not_requeue_unknown_publication(repo):
+    _, rule_id, _, _, _, target = seed(repo,uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id,saved_post_id=456,show_seconds=60,
+        scheduled_at="2000-01-01T00:00:00+00:00",created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW() WHERE id=%s RETURNING locked_at",(sid,))
+            owner = {"id":sid,"worker_id":"old","locked_at":cur.fetchone()["locked_at"]}
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id,saved_post_id=456,run_type="scheduled",
+        show_seconds=60,started_by=1,targets=[{"target_kind":"main","target_id":target},
+            {"target_kind":"extra","target_id":target,"target_thread_id":42}],
+        require_clean_channel=True,top_time_enabled_snapshot=False,top_time_seconds_snapshot=0,launch_owner=owner,
+        execution_snapshot={"version":1,"content":{"kind":"text"}})
+    first,second = batch["message_ids"]
+    assert repo.mark_campaign_run_message_sending(first,launch_owner=owner)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s",(sid,))
+    repo.reset_stuck_campaign_scheduled_launches()
+    assert repo.get_campaign_scheduled_launch(sid)["status"]=="needs_review"
+    assert repo.get_campaign_run_message(first)["send_status"]=="sending"
+    assert repo.get_campaign_run_message(second)["render_mode"]=="reservation_cancelled"
+
+
+def test_cancel_resumed_schedule_releases_only_unsent_reservations(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id, saved_post_id=456,
+        show_seconds=60, scheduled_at="2000-01-01T00:00:00+00:00", created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW() WHERE id=%s RETURNING locked_at", (sid,))
+            owner = {"id": sid, "worker_id": "old", "locked_at": cur.fetchone()["locked_at"]}
+    targets = [{"target_kind":"main","target_id":target},
+               {"target_kind":"extra","target_id":target,"target_thread_id":42}]
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id,saved_post_id=456,run_type="scheduled",
+        show_seconds=60,started_by=1,targets=targets,require_clean_channel=True,
+        top_time_enabled_snapshot=False,top_time_seconds_snapshot=0,launch_owner=owner,
+        execution_snapshot={"version":1,"content":{"kind":"text"},"targets":targets})
+    first, second = batch["message_ids"]
+    assert repo.mark_campaign_run_message_sending(first, launch_owner=owner)
+    assert repo.mark_campaign_run_message_sent(first, sent_message_id=123)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s", (sid,))
+    repo.reset_stuck_campaign_scheduled_launches()
+    assert repo.get_campaign_scheduled_launch(sid)["status"] == "scheduled"
+    assert repo.cancel_campaign_scheduled_launch(sid, cancelled_by=1)
+    assert repo.get_campaign_run_message(first)["send_status"] == "sent"
+    assert repo.get_campaign_run_message(second)["render_mode"] == "reservation_cancelled"
+    run = repo.get_campaign_run(batch["run_id"])
+    assert run["status"] == "partial" and run["targets_success"] == 1 and run["targets_failed"] == 1
+    assert not repo.list_basic_campaign_destination_blockers(
+        rule_id=rule_id, saved_post_id=456, targets=[targets[1]])
+
+
+def test_manual_review_is_not_known_rejection_for_campaign_recovery(repo):
+    _, rule_id, _, _, _, target = seed(repo, uuid4().int % 10**10)
+    sid = repo.create_campaign_scheduled_launch(rule_id=rule_id, saved_post_id=456,
+        show_seconds=60, scheduled_at="2000-01-01T00:00:00+00:00", created_by=1)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_scheduled_launches SET status='processing',locked_by='old',locked_at=NOW() WHERE id=%s RETURNING locked_at", (sid,))
+            owner = {"id": sid, "worker_id": "old", "locked_at": cur.fetchone()["locked_at"]}
+    targets = [{"target_kind":"main","target_id":target}]
+    batch = repo.reserve_basic_campaign_run(rule_id=rule_id,saved_post_id=456,run_type="scheduled",
+        show_seconds=60,started_by=1,targets=targets,require_clean_channel=True,
+        top_time_enabled_snapshot=False,top_time_seconds_snapshot=0,launch_owner=owner,
+        execution_snapshot={"version":1,"content":{"kind":"text"},"targets":targets})
+    mid = batch["message_ids"][0]
+    assert repo.mark_campaign_run_message_sending(mid, launch_owner=owner)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE campaign_run_messages SET send_status='failed',publication_manual_review='{}'::jsonb WHERE id=%s", (mid,))
+            cur.execute("UPDATE campaign_scheduled_launches SET locked_at=NOW()-INTERVAL '10 minutes' WHERE id=%s", (sid,))
+    repo.reset_stuck_campaign_scheduled_launches()
+    assert repo.get_campaign_scheduled_launch(sid)["status"] == "needs_review"
+    run = repo.get_campaign_run(batch["run_id"])
+    assert run["status"] == "sending" and run["finished_at"] is None

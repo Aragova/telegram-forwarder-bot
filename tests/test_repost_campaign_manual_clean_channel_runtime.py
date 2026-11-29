@@ -78,6 +78,16 @@ class FakeRepo:
         self.active_campaign_placements_summary_calls.append({"rule_id": rule_id, "basic_only": basic_only})
         return dict(self.placement_summary)
 
+    def list_basic_campaign_destination_blockers(self, **kwargs):
+        return []
+
+    def reserve_basic_campaign_run(self, *, targets, require_clean_channel, launch_owner=None, **kwargs):
+        run_id = self.create_campaign_run(status="sending", targets_total=len(targets), **kwargs)
+        ids = [self.create_campaign_run_message(run_id=run_id, rule_id=kwargs["rule_id"],
+                   saved_post_id=kwargs["saved_post_id"], show_seconds=kwargs["show_seconds"], **target)
+               for target in targets]
+        return {"run_id": run_id, "message_ids": ids}
+
     def create_campaign_run(self, **kwargs):
         self.create_campaign_run_calls.append(kwargs)
         return 1
@@ -456,11 +466,11 @@ def test_launch_campaign_now_base_readiness_blocks_before_placement_service():
     assert repo.create_campaign_run_calls == []
 
 
-def test_launch_campaign_now_non_manual_ignores_force_and_keeps_legacy_active_block():
+def test_launch_campaign_now_non_manual_obeys_clean_channel_on_even_with_force():
     repo = FakeRepo(
         rule=_ready_rule(),
         saved_post={"content_json": {"kind": "text"}},
-        clean_channel_settings={"ok": True, "rule_id": 10, "enabled": False},
+        clean_channel_settings={"ok": True, "rule_id": 10, "enabled": True},
         placements=[_placement(16, delete_pending=1)],
         campaign_runs=[{"id": 99}],
     )
@@ -475,7 +485,7 @@ def test_launch_campaign_now_non_manual_ignores_force_and_keeps_legacy_active_bl
     assert result.ok is False
     assert result.error_text == "Кампания уже активна"
     assert result.extra["active_placement"] is True
-    assert repo.clean_channel_settings_calls == []
+    assert repo.clean_channel_settings_calls == [10]
     assert repo.list_active_campaign_placements_calls == []
     assert repo.active_campaign_placements_summary_calls == []
     assert repo.create_campaign_run_calls == []

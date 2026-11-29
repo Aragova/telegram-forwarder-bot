@@ -169,7 +169,7 @@ def test_list_due_campaign_scheduled_launches_includes_waiting_clean_channel():
 
 
 def test_cancel_campaign_scheduled_launch_allows_waiting_clean_channel_only_with_scheduled():
-    conn = _FakeConn(rowcount=1)
+    conn = _FakeConn(rowcount=1, row={"campaign_run_id": None})
     repo = _repo_with_conn(conn)
 
     assert repo.cancel_campaign_scheduled_launch(123, cancelled_by=55) is True
@@ -180,6 +180,28 @@ def test_cancel_campaign_scheduled_launch_allows_waiting_clean_channel_only_with
     assert "launched" not in sql
     assert "failed" not in sql
     assert "processing" not in sql
+    assert "RETURNING campaign_run_id" in sql
+    assert len(conn._cursor.executed_sql) == 1
+
+
+def test_cancel_campaign_scheduled_launch_returns_false_without_updated_row():
+    conn = _FakeConn(rowcount=0, row=None)
+    repo = _repo_with_conn(conn)
+    assert repo.cancel_campaign_scheduled_launch(123, cancelled_by=55) is False
+    assert len(conn._cursor.executed_sql) == 1
+
+
+def test_cancel_recovered_schedule_releases_reserved_placements_and_finalizes_run():
+    conn = _FakeConn(row={"campaign_run_id": 77})
+    repo = _repo_with_conn(conn)
+    assert repo.cancel_campaign_scheduled_launch(123, cancelled_by=55) is True
+    cancel, release, finalize = conn._cursor.executed_sql
+    assert "RETURNING campaign_run_id" in cancel
+    assert "send_status='pending' AND render_mode='reserved'" in release
+    assert "publication_manual_review IS NULL" in release
+    assert "publication_receipt IS NULL" in release
+    assert "UPDATE campaign_runs" in finalize
+    assert conn._cursor.last_params == (77, 77)
 
 
 def test_returned_scheduled_launch_rows_include_clean_channel_fields_and_normalized_policy():

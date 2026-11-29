@@ -142,7 +142,7 @@ def _runtime_method_source(source: str, method_name: str) -> str:
     return source[start:end]
 
 
-def test_stage_four_source_guards_do_not_connect_setting_to_launch_runtime_or_schedule():
+def test_clean_channel_policy_stays_out_of_vip_scheduled_posts():
     scheduled_post_source = Path("app/repost_campaign_scheduled_post_service.py").read_text(encoding="utf-8")
     runtime_source = Path("app/repost_campaign_runtime_service.py").read_text(encoding="utf-8")
     schedule_source = Path("app/repost_campaign_schedule_service.py").read_text(encoding="utf-8")
@@ -160,9 +160,10 @@ def test_stage_four_source_guards_do_not_connect_setting_to_launch_runtime_or_sc
     for forbidden in [
         "repost_campaign_clean_channel_enabled",
         "build_launch_policy_preview",
-        "clean_channel_enabled",
     ]:
         assert forbidden not in launch_source
+    assert "clean_channel_enabled" in launch_source
+    assert "reserve_basic_campaign_run" in launch_source
 
     schedule_campaign_launch_source = _runtime_method_source(schedule_source, "schedule_campaign_launch")
     for forbidden in ["clean_channel_enabled", "waiting_clean_channel"]:

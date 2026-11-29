@@ -1087,13 +1087,6 @@ def register_repost_campaign_handlers(dp: Dispatcher, ctx: RepostCampaignHandler
         runtime = build_repost_campaign_runtime(ctx)
         result = await runtime.preview_saved_post_in_main_target(rule_id=rule_id, admin_chat_id=callback.from_user.id)
         if result.ok:
-            ctx.user_states.setdefault(callback.from_user.id, {})["last_repost_campaign_preview"] = {
-                "rule_id": rule_id,
-                "target_id": result.extra.get("target_id") if result.extra else None,
-                "message_id": result.extra.get("message_id") if result.extra else None,
-                "message_ids": result.extra.get("message_ids") if result.extra else None,
-                "render_mode": result.extra.get("method") if result.extra else None,
-            }
             text, keyboard = build_repost_campaign_target_preview_result_view(rule_id=rule_id, result=result.to_dict())
             ctx.logger.info(
                 "REPOST_CAMPAIGN_TARGET_PREVIEW_UI_DONE | rule_id=%s | target_id=%s | message_ids=%s | method=%s",
@@ -1109,7 +1102,7 @@ def register_repost_campaign_handlers(dp: Dispatcher, ctx: RepostCampaignHandler
             await ctx.send_message_safe(chat_id=callback.message.chat.id, text=error_text)
         await ctx.answer_callback_safe_once(callback)
 
-    @dp.callback_query(lambda c: c.data.startswith("rule_repost_campaign_preview_delete:"))
+    @dp.callback_query(lambda c: c.data.startswith(("rule_repost_campaign_preview_delete:", "campaign_preview_delete:")))
     async def handle_rule_repost_campaign_preview_delete(callback: CallbackQuery):
         if not await ctx.is_admin_callback(callback):
             return
@@ -1117,30 +1110,20 @@ def register_repost_campaign_handlers(dp: Dispatcher, ctx: RepostCampaignHandler
             await ctx.answer_callback_safe(callback, "Функция пока выключена", show_alert=True)
             return
         try:
-            rule_id = int(callback.data.split(":")[1])
-        except Exception:
+            parts = callback.data.split(":")
+            rule_id = int(parts[1])
+            if parts[0] == "campaign_preview_delete" and len(parts) == 3:
+                run_message_id = int(parts[2])
+            else:
+                await ctx.answer_callback_safe(callback, "Старый предпросмотр не имеет сохранённого ID. Удалите его в канале вручную.", show_alert=True)
+                return
+        except (IndexError, TypeError, ValueError):
             await ctx.answer_callback_safe(callback, "Ошибка данных", show_alert=True)
             return
-        preview = ctx.user_states.get(callback.from_user.id, {}).get("last_repost_campaign_preview")
-        if not preview or int(preview.get("rule_id") or 0) != rule_id:
-            await ctx.send_message_safe(chat_id=callback.message.chat.id, text="Предпросмотр уже не найден. Отправьте его заново.")
-            await ctx.answer_callback_safe_once(callback)
-            return
         runtime = build_repost_campaign_runtime(ctx)
-        result = await runtime.delete_preview_messages(
-            target_id=preview.get("target_id"),
-            message_id=preview.get("message_id"),
-            message_ids=preview.get("message_ids"),
-            render_mode=preview.get("render_mode"),
+        result = await runtime.delete_persisted_preview(
+            rule_id=rule_id, run_message_id=run_message_id, admin_id=callback.from_user.id,
         )
-        if result.ok:
-            ctx.user_states.get(callback.from_user.id, {}).pop("last_repost_campaign_preview", None)
-            ctx.logger.info(
-                "REPOST_CAMPAIGN_TARGET_PREVIEW_DELETE_UI_DONE | rule_id=%s | target_id=%s | message_ids=%s",
-                rule_id, preview.get("target_id"), preview.get("message_ids")
-            )
-        else:
-            ctx.logger.warning("REPOST_CAMPAIGN_TARGET_PREVIEW_DELETE_UI_FAILED | rule_id=%s | error=%s", rule_id, result.error_text)
         text, keyboard = build_repost_campaign_preview_delete_result_view(rule_id=rule_id, result=result.to_dict())
         await ctx.send_message_safe(chat_id=callback.message.chat.id, text=text, reply_markup=keyboard)
         await ctx.answer_callback_safe_once(callback)
