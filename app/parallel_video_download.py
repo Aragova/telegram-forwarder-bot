@@ -6,7 +6,7 @@ import contextvars
 import logging
 import os
 import re
-import shutil
+import stat
 import tempfile
 import time
 from contextlib import contextmanager, suppress
@@ -497,7 +497,42 @@ async def _download_atomic(client, message, document, path, progress_callback, p
                 logger.exception("VIDEO_DOWNLOAD_PARTIAL_CLEANUP_FAILED")
 
 
-async def copy_local_video_to_owned_path(source: Path, path: Path, expected_size: int):
+class CacheFileChanged(Exception):
+    """The borrowed cache entry disappeared or changed before publication."""
+
+
+def _cache_signature(metadata):
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def _copy_verified_cache(source, partial, expected_size, metadata):
+    """Copy from one verified descriptor, with bounded reads and no path reopen."""
+    try:
+        # O_NONBLOCK also prevents a substituted FIFO from blocking the worker.
+        borrowed = open(source, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        raise CacheFileChanged("Файл кеша Bot API изменился") from None
+    with borrowed:
+        before = os.fstat(borrowed.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_size != expected_size
+                or _cache_signature(before) != _cache_signature(metadata)):
+            raise CacheFileChanged("Файл кеша Bot API изменился")
+        with open(partial, "wb") as owned:
+            remaining = expected_size
+            while remaining:
+                chunk = borrowed.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise CacheFileChanged("Файл кеша Bot API изменился")
+                if owned.write(chunk) != len(chunk):
+                    raise OSError("Incomplete local file write")
+                remaining -= len(chunk)
+        after = os.fstat(borrowed.fileno())
+        if _cache_signature(after) != _cache_signature(before):
+            raise CacheFileChanged("Файл кеша Bot API изменился")
+
+
+async def copy_local_video_to_owned_path(source: Path, path: Path, expected_size: int, metadata):
     """Read a borrowed Bot API cache file into the existing owned transaction."""
     output = _TemporaryDownload(path)
     completed = False
@@ -505,7 +540,7 @@ async def copy_local_video_to_owned_path(source: Path, path: Path, expected_size
         await _file_io(output.open)
         partial = await _file_io(output.prepare_legacy)
         try:
-            await _file_io(shutil.copyfile, source, partial)
+            await _file_io(_copy_verified_cache, source, partial, expected_size, metadata)
         except OSError as exc:
             # The borrowed cache filename may contain the bot token.
             raise OSError(exc.errno, "Не удалось скопировать файл кеша Bot API") from None

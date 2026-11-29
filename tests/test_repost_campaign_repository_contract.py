@@ -307,3 +307,19 @@ def test_staging_campaign_target_lookup_covers_both_registries():
         assert "rule_repost_campaign_targets" in conn._cursor.last_sql
         assert "campaign_scheduled_post_targets" in conn._cursor.last_sql
         assert conn._cursor.last_params == ("-100222", "-100222")
+
+
+def test_get_all_rules_preserves_persisted_creator():
+    repo = PostgresRepository()
+    rows = [
+        {"id": 1, "source_id": "-1001", "target_id": "-1002", "created_by": 12345},
+        {"id": 2, "source_id": "-1003", "target_id": "-1004", "created_by": None},
+        {"id": 3, "source_id": "-1005", "target_id": "-1006"},
+    ]
+
+    @contextmanager
+    def _connect():
+        yield _FakeConn(3, rows=rows)
+
+    repo.connect = _connect
+    assert [rule.created_by for rule in repo.get_all_rules()] == [12345, None, None]

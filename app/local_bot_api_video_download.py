@@ -16,7 +16,7 @@ from telethon.errors import FloodWaitError
 
 from .config import settings
 from .delivery_job_fence import assert_delivery_job_current
-from .parallel_video_download import copy_local_video_to_owned_path
+from .parallel_video_download import CacheFileChanged, copy_local_video_to_owned_path
 from .runtime_utils import run_db
 from .send_intent import current_publication_intent
 from .transport import BotTransportProxy
@@ -130,7 +130,7 @@ async def _borrow_cache_path(bot, reader, staging, source, message, document, st
             raise _CacheFilesystemError(exc.errno, "Не удалось проверить файл кеша Bot API") from None
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != document.size:
             return None
-        return path
+        return path, metadata
     except BaseException as exc:
         # Match the outer fallback contract: only terminal errors and explicit
         # waits take precedence over a cleanup rate limit.
@@ -210,7 +210,7 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
             logger.warning("VIDEO_LOCAL_BOT_API_STAGING_UNSAFE | delivery_id=%s", delivery_id)
             return None
         staging_entity = await _resolve_staging(reader, staging)
-        source_path = await _borrow_cache_path(
+        borrowed = await _borrow_cache_path(
             bot, reader, staging, source, message, document, staging_entity,
         )
     except (TransportRateLimited, _CacheFilesystemError):
@@ -239,14 +239,19 @@ async def try_local_bot_api_video(owner, reader, message, target, *,
             delivery_id, type(exc).__name__,
         )
         return None
-    if source_path is None:
+    if borrowed is None:
         logger.info("VIDEO_LOCAL_BOT_API_FALLBACK | delivery_id=%s | reason=unverified_file", delivery_id)
         return None
 
     # Filesystem errors in our own transaction must not trigger a second large
     # download (e.g. a full disk). No operation deletes the borrowed API cache.
     await assert_delivery_job_current()
-    path = await copy_local_video_to_owned_path(source_path, target, size)
+    source_path, metadata = borrowed
+    try:
+        path = await copy_local_video_to_owned_path(source_path, target, size, metadata)
+    except CacheFileChanged:
+        logger.info("VIDEO_LOCAL_BOT_API_FALLBACK | delivery_id=%s | reason=cache_changed", delivery_id)
+        return None
     if progress_callback is not None:
         progress_callback(size, size)
     return path

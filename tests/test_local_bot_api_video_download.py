@@ -13,6 +13,7 @@ from aiogram.methods import DeleteMessage, ForwardMessage, GetChat, GetFile
 from app import local_bot_api_video_download as local
 from app import parallel_video_download as parallel
 from app.bot_api_session import create_bot_api_session
+from app.postgres_repository import PostgresRepository
 from app.transport import BotTransportProxy
 from app.transport_policy import TransportRateLimited, build_sender_bot_policy
 from telethon.errors import FloodWaitError
@@ -267,12 +268,12 @@ def test_cache_copy_error_is_sanitized_and_cleans_partial(setup, monkeypatch):
     cache = owner.bot.cache
     before = set(target.parent.iterdir())
 
-    def fail_copy(source, partial):
+    def fail_copy(source, partial, expected_size, metadata):
         assert source == cache
         Path(partial).write_bytes(b"a")
         raise PermissionError(errno.EACCES, "private-token", str(source))
 
-    monkeypatch.setattr(parallel.shutil, "copyfile", fail_copy)
+    monkeypatch.setattr(parallel, "_copy_verified_cache", fail_copy)
     with pytest.raises(PermissionError) as caught:
         execute(setup)
     assert caught.value.errno == errno.EACCES
@@ -438,3 +439,57 @@ def test_raw_bot_retry_after_reports_actual_operation(setup, operation, method):
     assert caught.value.backend == "bot"
     assert caught.value.op_name == operation
     assert not target.exists()
+
+
+@pytest.mark.parametrize("creator", [10, 11, None])
+def test_real_rule_mapping_enforces_staging_owner(setup, creator):
+    owner, _, _, target = setup
+    rule = PostgresRepository()._row_to_rule({
+        "id": 2, "source_id": "-100111", "target_id": "-100333",
+        "created_by": creator,
+    })
+    owner.db.get_all_rules = lambda: [rule]
+    assert execute(setup) == (str(target) if creator == 10 else None)
+    assert bool(owner.bot.calls) is (creator == 10)
+
+
+def test_same_size_cache_replacement_before_copy_is_rejected(setup):
+    owner, _, _, target = setup
+    cache = owner.bot.cache
+    delete = owner.bot.delete_message
+
+    async def replace_cache(*args, **kwargs):
+        replacement = cache.with_suffix(".replacement")
+        replacement.write_bytes(b"xyz")
+        replacement.replace(cache)
+        return await delete(*args, **kwargs)
+
+    owner.bot.delete_message = replace_cache
+    assert execute(setup) is None
+    assert not target.exists()
+    assert cache.read_bytes() == b"xyz"
+    assert set(target.parent.iterdir()) == {cache}
+
+
+def test_cache_mutation_during_copy_is_rejected(setup, monkeypatch):
+    owner, _, _, target = setup
+    cache = owner.bot.cache
+    original = parallel.os.fstat
+    cache_identity = cache.stat().st_ino
+    checks = 0
+
+    def mutate(fd):
+        nonlocal checks
+        result = original(fd)
+        if result.st_ino == cache_identity and result.st_dev == cache.stat().st_dev:
+            checks += 1
+            if checks == 2:
+                cache.write_bytes(b"changed")
+                return original(fd)
+        return result
+
+    monkeypatch.setattr(parallel.os, "fstat", mutate)
+    assert execute(setup) is None
+    assert checks == 2
+    assert not target.exists()
+    assert set(target.parent.iterdir()) == {cache}

@@ -184,6 +184,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             target_id=str(data["target_id"]),
             target_thread_id=data.get("target_thread_id"),
             interval=int(data.get("interval") or 0),
+            created_by=int(data["created_by"]) if data.get("created_by") is not None else None,
             schedule_mode=data.get("schedule_mode", "interval"),
             fixed_times_json=data.get("fixed_times_json"),
             is_active=bool(data.get("is_active")),
