@@ -11,11 +11,15 @@ def _bot(base="http://127.0.0.1:8081/bot{token}/{method}", local=True):
     return SimpleNamespace(session=SimpleNamespace(api=SimpleNamespace(base=base, is_local=local)))
 
 
-def test_shared_file_uri(tmp_path, monkeypatch):
+@pytest.mark.parametrize("base", [
+    "http://127.0.0.1:8081/bot{token}/{method}",
+    "http://telegram-bot-api:8081/bot{token}/{method}",
+])
+def test_shared_file_uri(tmp_path, monkeypatch, base):
     path = tmp_path / "a b.mp4"
     path.write_bytes(b"video")
     monkeypatch.setattr(upload.settings, "local_bot_api_upload_root", str(tmp_path))
-    assert asyncio.run(upload.local_upload_input(_bot(), path)) == path.as_uri()
+    assert asyncio.run(upload.local_upload_input(_bot(base), path)) == path.as_uri()
 
 
 @pytest.mark.parametrize("base,local", [

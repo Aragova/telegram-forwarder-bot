@@ -8,6 +8,7 @@ from aiogram.methods import CopyMessage
 from telethon import types
 
 from app.repost_caption import can_copy_with_plain_caption
+from app.send_intent import PublicationWriteUnavailable
 from app.sender_botapi_copy_helpers import SenderBotApiCopyHelpers
 from app.transport_policy import TransportRateLimited
 
@@ -52,9 +53,10 @@ def test_copy_caption_literal_and_thread():
 @pytest.mark.parametrize("error,definite", [
     (TelegramBadRequest, True), (TelegramForbiddenError, True), (TelegramNetworkError, False),
 ])
-def test_copy_rejection_classification(error, definite):
+@pytest.mark.parametrize("caption", [None, "new"])
+def test_copy_rejection_classification(error, definite, caption):
     helper, bot = _helper(error(method=CopyMessage(chat_id=1, from_chat_id=2, message_id=3), message="test"))
-    result = asyncio.run(helper.copy_single_via_bot(2, 1, 3, None, caption="new"))
+    result = asyncio.run(helper.copy_single_via_bot(2, 1, 3, None, caption=caption))
     assert result["definitely_rejected"] is definite
     assert result["attempted"]
     assert not result["sent_ids"]
@@ -67,3 +69,11 @@ def test_rate_limit_is_deferred():
     ))
     with pytest.raises(TransportRateLimited):
         asyncio.run(helper.copy_single_via_bot(2, 1, 3, None, caption="new"))
+
+
+@pytest.mark.parametrize("caption", [None, "new"])
+def test_preflight_write_unavailable_is_not_an_uncertain_rpc(caption):
+    helper, bot = _helper(PublicationWriteUnavailable("durable evidence unavailable"))
+    with pytest.raises(PublicationWriteUnavailable):
+        asyncio.run(helper.copy_single_via_bot(2, 1, 3, None, caption=caption))
+    assert bot.copy_message.await_count == 1

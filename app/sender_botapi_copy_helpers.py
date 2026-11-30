@@ -76,7 +76,7 @@ class SenderBotApiCopyHelpers:
             }
         except Exception as exc:
             if not rpc_returned:
-                if caption is not None and isinstance(exc, PublicationWriteUnavailable):
+                if isinstance(exc, PublicationWriteUnavailable):
                     raise
                 _propagate_copy_rate_limit(exc, "copy_message")
             logger.warning(
@@ -92,9 +92,8 @@ class SenderBotApiCopyHelpers:
                 "fallback_allowed": False,
                 "raw_result_type": "exception",
                 "error_text": str(exc),
-                "definitely_rejected": not rpc_returned and (
-                    isinstance(exc, TelegramBadRequest)
-                    or (caption is not None and isinstance(exc, TelegramForbiddenError))
+                "definitely_rejected": not rpc_returned and isinstance(
+                    exc, (TelegramBadRequest, TelegramForbiddenError)
                 ),
             }
 

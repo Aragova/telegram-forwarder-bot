@@ -29,10 +29,12 @@ def _shared_file_uri(bot, path: Path, root: str) -> str | None:
         endpoint = urlsplit(base)
         if (
             endpoint.scheme != "http"
-            or endpoint.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or not endpoint.hostname
             or endpoint.username is not None or endpoint.password is not None
         ):
             return None
+        # An explicit shared root is an operator assertion of identical paths
+        # and a trusted local-mode API service (including Docker service DNS).
         shared = Path(root)
         if not shared.is_absolute():
             return None
