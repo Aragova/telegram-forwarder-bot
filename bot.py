@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import argparse
 import json
+import os
 import re
 import secrets
 import time
@@ -76,7 +77,9 @@ video_emoji_validator = VideoEmojiValidator()
 video_caption_save_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 from app.telegram_client import create_telethon_client, create_reaction_clients
 from app.ui_error_policy import UIActionResult, UIErrorPolicy
-from app.ui_navigation import CallbackNavigationMiddleware, edit_result_status
+from app.ui_navigation import CallbackNavigationMiddleware, edit_result_status, callback_locks
+from app.rich_rule_buttons import try_edit_rich_catalog
+from app import live_status_repository as live_status_repo, live_status_ui
 from app.reaction_auth_state import is_reaction_auth_state, is_reaction_account_reactions_input_state
 from app.scheduler_service import SchedulerService
 from app.runtime_roles import ForwardingControlUnavailable, RuntimeOwnership, normalize_runtime_role, run_role as run_runtime_role
@@ -184,6 +187,9 @@ last_notifications: dict[str, datetime] = {}
 rule_ui_tasks: dict[str, asyncio.Task] = {}
 rescan_recovery_task: asyncio.Task | None = None
 rescan_recovery_stop: asyncio.Event | None = None
+live_status_notification_stop: asyncio.Event | None = None
+live_status_notification_task: asyncio.Task | None = None
+live_status_snapshot_cache: dict | None = None
 rescan_recovery_job: asyncio.Task | None = None
 user_handlers_ctx: UserHandlersContext | None = None
 admin_handlers_ctx: AdminHandlersContext | None = None
@@ -424,9 +430,37 @@ def _cancel_dashboard_task(user_id: int) -> None:
         task.cancel()
 
 
+async def _stop_dashboard_view(user_id: int) -> None:
+    task = dashboard_tasks.get(user_id)
+    _cancel_dashboard_task(user_id)
+    if task and task is not asyncio.current_task():
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def _start_dashboard_task(user_id: int, message: Message) -> None:
     _cancel_dashboard_task(user_id)
-    dashboard_tasks[user_id] = create_background_task(dashboard_worker(user_id, message))
+    task = create_background_task(dashboard_worker(user_id, message))
+    task._dashboard_message_key = (message.chat.id, message.message_id)
+    dashboard_tasks[user_id] = task
+
+
+def _dashboard_running(user_id: int, message: Message) -> bool:
+    task = dashboard_tasks.get(user_id)
+    return bool(task and not task.done() and
+                getattr(task, "_dashboard_message_key", None) == (message.chat.id, message.message_id))
+
+
+class DashboardNavigationMiddleware:
+    """Stop only a dashboard whose message is being repurposed."""
+    async def __call__(self, handler, event, data):
+        message = getattr(event, "message", None)
+        actor = getattr(event, "from_user", None)
+        if (actor and message and actor.id == settings.admin_id
+                and getattr(event, "data", None) not in {"dashboard_refresh", "dashboard_resume"}
+                and _dashboard_running(actor.id, message)):
+            await _stop_dashboard_view(actor.id)
+        return await handler(event, data)
+
 
 async def run_db(callable_obj, *args, **kwargs):
     """
@@ -464,9 +498,11 @@ async def watchdog_loop(
 
             for role, state in roles.items():
                 if state == "down" and last_state.get(role) != "down" and not in_startup_grace:
+                    role_name = {"bot": "Бот", "scheduler": "Планировщик",
+                                 "worker": "Обработчик публикаций"}.get(role, "Сервис")
                     await notify_admin_once(
                         f"role_{role}_down",
-                        f"❌ Роль {role} не отвечает",
+                        f"🚨 {role_name} не отвечает. Проверьте состояние системы.",
                         problem_type="runtime_role_down",
                     )
 
@@ -1715,115 +1751,173 @@ def build_video_caption_mode_menu_text(rule_id: int) -> str:
         f"Текущий режим: {current_mode}"
     )
 
-def build_dashboard_text() -> str:
-    stats = db.get_queue_stats()
-    uncleared_faulty = db.count_uncleared_faulty_deliveries()
-    health = get_system_health(db)
-    next_rule = db.get_next_scheduled_rule()
-    now_text = datetime.now(USER_TZ).strftime("%d.%m.%Y %H:%M:%S")
-    live_workers = str(job_workers.live_count) if runtime_ownership.can_control_forwarding else 'н/д (отдельный процесс)'
-    forwarding_status = (
-        ('✅ РАБОТАЕТ' if posting_active else '⏸ ПЛАНИРОВЩИК ОСТАНОВЛЕН')
-        if runtime_ownership.can_control_forwarding else 'Управление отдельными процессами'
-    )
+def _rich_live_status_enabled() -> bool:
+    return os.getenv("VIMI_RICH_LIVE_STATUS", "1").strip().lower() not in {"0", "false", "off", "no"}
 
-    next_block = "⏭ **Ближайший пост:**\nне запланирован"
 
-    if next_rule:
-        src = next_rule["source_title"] or next_rule["source_id"]
-        tgt = next_rule["target_title"] or next_rule["target_id"]
-
-        if next_rule["source_thread_id"]:
-            src = f"{src} (тема {next_rule['source_thread_id']})"
-        if next_rule["target_thread_id"]:
-            tgt = f"{tgt} (тема {next_rule['target_thread_id']})"
-
-        next_run_text = format_next_run_user_time(next_rule["next_run_at"])
-        state = "▶️" if next_rule["is_active"] else "⏸"
-
-        next_block = (
-            "⏭ **Ближайший пост:**\n"
-            f"{state} Правило #{next_rule['id']}\n"
-            f"{src} → {tgt}\n"
-            f"{next_run_text}"
+async def _dashboard_view(running: bool, *, automatic: bool = False):
+    global live_status_snapshot_cache
+    try:
+        previous = live_status_snapshot_cache if automatic else None
+        snapshot = await run_db(live_status_repo.read_live_status, db, previous=previous)
+        live_status_snapshot_cache = snapshot
+        return live_status_ui.home_view(
+            snapshot, running=running,
+            forwarding_active=posting_active if runtime_ownership.can_control_forwarding else None,
         )
+    except Exception:
+        logger.exception("LIVE_STATUS_SNAPSHOT_FAILED")
+        view = live_status_ui.View()
+        view.line("📊 <b>ЖИВОЙ СТАТУС</b>")
+        view.line("⚠️ Не удалось получить актуальные данные. Попробуйте обновить экран.")
+        view.buttons(("🔄 Обновить", "dashboard_refresh", "primary"),
+                     ("⏸ Пауза" if running else "▶️ Возобновить",
+                      "dashboard_stop" if running else "dashboard_resume", None), footer=True)
+        view.buttons(("⬅️ Назад", "dashboard_back", None), footer=True)
+        return view
 
-    return (
-        "📊 **ОБЗОР СИСТЕМЫ**\n\n"
-        f"📦 Всего постов: {stats['posts']}\n"
-        f"⏳ В очереди: {stats['pending']}\n"
-        f"✅ Отправлено: {stats['sent']}\n"
-        f"⚠️ Неочищенные ошибки: {uncleared_faulty}\n"
-        f"🔄 Правил: {stats['rules']}\n"
-        f"🤖 Воркеров: {live_workers}\n\n"
-        "📊 **СОСТОЯНИЕ СИСТЕМЫ**\n"
-        f"🤖 Бот: {_fmt_health_status(health['roles']['bot'])}\n"
-        f"🧠 Планировщик: {_fmt_health_status(health['roles']['scheduler'])}\n"
-        f"⚙️ Воркер: {_fmt_health_status(health['roles']['worker'])}\n\n"
-        "📦 **ОЧЕРЕДЬ**\n"
-        f"В ожидании: {health['pending']}\n"
-        f"В обработке: {health['processing']}\n\n"
-        f"⚠️ Ошибки за 5 минут: {health['errors']}\n\n"
-        f"{next_block}\n\n"
-        f"Статус: {forwarding_status}\n"
-        f"🕒 Обновлено: {now_text}"
-    )
 
-def build_dashboard_keyboard(running: bool = True) -> InlineKeyboardMarkup:
-    control_button = (
-        InlineKeyboardButton(text="⏸ Пауза обновления", callback_data="dashboard_stop")
-        if running
-        else InlineKeyboardButton(text="▶️ Возобновить обновление", callback_data="dashboard_resume")
+async def _edit_live_status(message, view, *, rich_state=None):
+    attempt_rich = (_rich_live_status_enabled() and view.rich_html
+                    and not (rich_state is not None and rich_state.get("classic")))
+    if attempt_rich:
+        if await try_edit_rich_catalog(
+            bot=bot, message=message, html=view.rich_html, footer=view.footer,
+            logger=logger, invalidate_cache=invalidate_rule_rich_edit_cache, policy=ui_policy,
+        ):
+            return UIActionResult(ok=True)
+    result = await edit_message_text_safe_result(
+        message=message, text=view.text, parse_mode="HTML", reply_markup=view.keyboard,
     )
+    if (attempt_rich and rich_state is not None
+            and edit_result_status(result) in {"updated", "not_modified"}):
+        rich_state["classic"] = True
+    return result
 
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔄 Обновить",
-                    callback_data="dashboard_refresh",
-                    style="primary",
-                ),
-                control_button,
-            ],
-            [
-                InlineKeyboardButton(text="⬅️ В меню", callback_data="dashboard_back"),
-            ],
-        ]
-    )
 
 async def dashboard_worker(user_id: int, message: Message):
     current_task = asyncio.current_task()
+    # Scope fallback to this running view; manual navigation can retry Rich.
+    rich_state = {}
     try:
         while True:
             await asyncio.sleep(30)
-
-            text = await run_db(build_dashboard_text)
-
-            result = await edit_message_text_safe_result(
-                message=message,
-                text=text,
-                parse_mode="Markdown",
-                reply_markup=build_dashboard_keyboard(running=True),
-            )
-            if result.reason == "chat_retry_after_active":
-                logger.warning(
-                    "DASHBOARD | автообновление остановлено: активен Telegram cooldown | user_id=%s",
-                    user_id,
-                )
-                break
-            if not result.ok and not result.skipped:
-                logger.warning(
-                    "DASHBOARD | автообновление пропущено | user_id=%s | reason=%s",
-                    user_id,
-                    result.reason,
-                )
-
+            try:
+                # Same per-message lock as navigation. Recheck ownership after
+                # waiting so an old refresh cannot overwrite the next screen.
+                async with callback_locks.get(message.chat.id, message.message_id):
+                    if dashboard_tasks.get(user_id) is not current_task:
+                        return
+                    view = await _dashboard_view(True, automatic=True)
+                    result = await _edit_live_status(message, view, rich_state=rich_state)
+                    if edit_result_status(result) == "gone":
+                        break
+                    # A temporary Telegram cooldown is not a permanent pause.
+            except Exception:
+                logger.exception("DASHBOARD | ошибка автообновления")
     except asyncio.CancelledError:
         raise
     finally:
         if dashboard_tasks.get(user_id) is current_task:
             dashboard_tasks.pop(user_id, None)
+
+
+async def _deliver_live_status_notification(event):
+    view = live_status_ui.notification_view(event)
+    if ui_policy is None:
+        sent = await send_message_safe(
+            chat_id=settings.admin_id, text=view.text, parse_mode="HTML", reply_markup=view.keyboard,
+        )
+        return "sent" if sent is not None else "uncertain"
+    result = await ui_policy.send_message(
+        chat_id=settings.admin_id, text=view.text, parse_mode="HTML", reply_markup=view.keyboard,
+    )
+    if result.ok and result.result is not None:
+        return "sent"
+    if result.reason in {"retry_after", "chat_retry_after_active"}:
+        # A confirmed rate-limit rejection (or a local cooldown) did not send.
+        return "pending"
+    return live_status_repo.notification_failure_status(result.reason)
+
+
+async def _send_live_status_until_stop(event, stop_event):
+    """Bound Telegram work, cancel and join it before persisting an unknown result."""
+    if stop_event.is_set():
+        return "pending"  # No send has started.
+    sending = asyncio.create_task(_deliver_live_status_notification(event))
+    stopping = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            (sending, stopping), timeout=20, return_when=asyncio.FIRST_COMPLETED,
+        )
+        if sending in done:
+            return sending.result()
+        return "uncertain"
+    finally:
+        for task in (sending, stopping):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(sending, stopping, return_exceptions=True)
+
+
+async def live_status_notification_loop(stop_event: asyncio.Event):
+    """Observe committed DB states until the polling runtime signals shutdown."""
+    while not stop_event.is_set() and runtime_ownership.can_poll:
+        try:
+            await run_db(live_status_repo.observe_completions, db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("LIVE_STATUS_OBSERVATION_FAILED")
+        try:
+            for _ in range(10):
+                if stop_event.is_set() or not runtime_ownership.can_poll:
+                    return
+                event = await run_db(live_status_repo.claim_notification, db)
+                if not event:
+                    break
+                if stop_event.is_set() or not runtime_ownership.can_poll:
+                    await run_db(live_status_repo.finish_notification, db, event["id"], event["claim_token"], "pending")
+                    return
+                if not await run_db(live_status_repo.begin_notification, db, event["id"], event["claim_token"]):
+                    continue
+                try:
+                    outcome = await _send_live_status_until_stop(event, stop_event)
+                except asyncio.CancelledError:
+                    await wait_for_db_task(asyncio.create_task(run_db(
+                        live_status_repo.finish_notification, db, event["id"], event["claim_token"], "uncertain",
+                    )))
+                    raise
+                except Exception:
+                    logger.exception("LIVE_STATUS_NOTIFICATION_SEND_FAILED")
+                    outcome = "uncertain"
+                await wait_for_db_task(asyncio.create_task(run_db(
+                    live_status_repo.finish_notification, db, event["id"], event["claim_token"], outcome,
+                )))
+                if outcome != "sent":
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("LIVE_STATUS_NOTIFICATION_FAILED")
+        # DB changes may originate in a separate process. Keep a timed
+        # reconciliation, but let shutdown wake the loop immediately.
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=30)
+        except TimeoutError:
+            pass
+
+
+def _start_live_status_notification_runtime():
+    global live_status_notification_stop, live_status_notification_task
+    if runtime_ownership.can_poll and (
+            live_status_notification_task is None or live_status_notification_task.done()):
+        live_status_notification_stop = asyncio.Event()
+        live_status_notification_task = start_background_task(
+            live_status_notification_loop(live_status_notification_stop),
+            name="live-status-notifications",
+        )
+
 
 def format_next_run_user_time(next_run_at: str | None) -> str:
     if not next_run_at:
@@ -2008,7 +2102,18 @@ async def notify_admin_once(
             pass
 
     try:
-        await send_message_safe(chat_id=settings.admin_id, text=text)
+        if ui_policy is None:
+            # Legacy fallback has no reliable distinction between rejection
+            # and an unknown outcome. Keep the existing cooldown.
+            await send_message_safe(chat_id=settings.admin_id, text=text)
+        else:
+            result = await ui_policy.send_message(chat_id=settings.admin_id, text=text)
+            if result.reason in {"retry_after", "chat_retry_after_active"}:
+                return
+            if not result.ok:
+                logger.warning("ADMIN_ALERT_UNDELIVERED | key=%s | reason=%s", key, result.reason)
+        # problem_state uses this timestamp as a legacy attempt throttle.
+        # Unlike completion outbox delivery, it is not proof of receipt.
         await run_db(db.mark_problem_notified, key)
     except Exception as e:
         logger.exception("Ошибка отправки уведомления админу: %s", e)
@@ -3020,10 +3125,14 @@ async def handle_live_status(message: Message):
     if not await is_admin(message):
         return
 
-    text = await run_db(build_dashboard_text)
-
-    msg = await reply_message_safe(message, text, parse_mode="Markdown", reply_markup=build_dashboard_keyboard(running=True))
+    if message.chat.type != "private":
+        return
+    await _stop_dashboard_view(message.from_user.id)
+    view = await _dashboard_view(True)
+    msg = await reply_message_safe(message, view.text, parse_mode="HTML", reply_markup=view.keyboard)
     if msg:
+        if _rich_live_status_enabled():
+            await _edit_live_status(msg, view)
         _start_dashboard_task(message.from_user.id, msg)
 
 
@@ -3069,6 +3178,8 @@ async def handle_admin_reply_keyboard_router(message: Message):
     )
     reset_user_state(message.from_user.id if message.from_user else None)
     clear_folder_input(message.from_user.id if message.from_user else None)
+    if message.from_user and canonical != "📈 Живой статус":
+        await _stop_dashboard_view(message.from_user.id)
 
     if canonical == "📈 Живой статус":
         await handle_live_status(message)
@@ -3124,78 +3235,101 @@ async def handle_admin_reply_keyboard_router(message: Message):
         normalized,
     )
 
+async def _is_private_dashboard_callback(callback):
+    if not await is_admin_callback(callback):
+        return False
+    if getattr(getattr(callback.message, "chat", None), "type", None) != "private":
+        await answer_callback_safe_once(callback, "⛔ Живой статус доступен только в личном чате", show_alert=True)
+        return False
+    return True
+
+
 @dp.callback_query(lambda c: c.data == "dashboard_refresh")
 async def handle_dashboard_refresh(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
-
     await answer_callback_safe_once(callback)
+    running = _dashboard_running(callback.from_user.id, callback.message)
+    await _edit_live_status(callback.message, await _dashboard_view(running))
 
-    text = await run_db(build_dashboard_text)
-
-    try:
-        await edit_message_text_safe(
-            message=callback.message,
-            text=text,
-            parse_mode="Markdown",
-            reply_markup=build_dashboard_keyboard(running=True),
-        )
-    except Exception as exc:
-        if "message is not modified" not in str(exc).lower():
-            logger.exception("Ошибка dashboard_refresh: %s", exc)
 
 @dp.callback_query(lambda c: c.data == "dashboard_stop")
 async def handle_dashboard_stop(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
-
     await answer_callback_safe_once(callback, "⏸ Автообновление остановлено")
+    if _dashboard_running(callback.from_user.id, callback.message):
+        await _stop_dashboard_view(callback.from_user.id)
+    await _edit_live_status(callback.message, await _dashboard_view(False))
 
-    _cancel_dashboard_task(callback.from_user.id)
 
-    text = await run_db(build_dashboard_text)
-
-    try:
-        await edit_message_text_safe(
-            message=callback.message,
-            text=text,
-            parse_mode="Markdown",
-            reply_markup=build_dashboard_keyboard(running=False),
-        )
-    except Exception as exc:
-        if "message is not modified" not in str(exc).lower():
-            logger.exception("Ошибка dashboard_stop: %s", exc)
-
-@dp.callback_query(lambda c: c.data == "dashboard_resume")
+@dp.callback_query(lambda c: c.data in {"dashboard_resume", "dashboard_home"})
 async def handle_dashboard_resume(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
+    await answer_callback_safe_once(callback)
+    await _stop_dashboard_view(callback.from_user.id)
+    result = await _edit_live_status(callback.message, await _dashboard_view(True))
+    if edit_result_status(result) in {"updated", "not_modified"}:
+        _start_dashboard_task(callback.from_user.id, callback.message)
 
-    await answer_callback_safe_once(callback, "▶️ Автообновление возобновлено")
 
-    text = await run_db(build_dashboard_text)
-
+@dp.callback_query(lambda c: c.data == "dashboard_notifications" or
+                   bool(c.data and c.data.startswith(("dashboard_done:", "dashboard_history:", "dashboard_notify:"))))
+async def handle_dashboard_section(callback: CallbackQuery):
+    if not await _is_private_dashboard_callback(callback):
+        return
+    await answer_callback_safe_once(callback)
     try:
-        await edit_message_text_safe(
-            message=callback.message,
-            text=text,
-            parse_mode="Markdown",
-            reply_markup=build_dashboard_keyboard(running=True),
-        )
-    except Exception as exc:
-        if "message is not modified" not in str(exc).lower():
-            logger.exception("Ошибка dashboard_resume: %s", exc)
+        parts = callback.data.split(":")
+        if parts[0] == "dashboard_done" and len(parts) == 2:
+            snapshot = await run_db(live_status_repo.read_live_status, db)
+            view = live_status_ui.completed_view(snapshot, int(parts[1]))
+        elif parts[0] == "dashboard_history" and len(parts) == 2:
+            history = await run_db(live_status_repo.notification_history, db, int(parts[1]))
+            view = live_status_ui.history_view(*history)
+        elif parts[0] in {"dashboard_notify", "dashboard_notifications"}:
+            if parts[0] == "dashboard_notify":
+                if len(parts) != 3 or parts[1] not in {"success", "errors"} or parts[2] not in {"0", "1"}:
+                    raise ValueError("invalid notification callback")
+                await run_db(live_status_repo.set_notification, db, parts[1], parts[2] == "1")
+            prefs = await run_db(live_status_repo.notification_settings, db)
+            view = live_status_ui.settings_view(prefs)
+        else:
+            raise ValueError("invalid dashboard callback")
+    except Exception:
+        logger.exception("LIVE_STATUS_SECTION_FAILED")
+        view = live_status_ui.View()
+        view.line("⚠️ Не удалось открыть раздел. Повторите попытку.")
+        view.buttons(("⬅️ Живой статус", "dashboard_home", None), footer=True)
+    await _edit_live_status(callback.message, view)
 
-    _start_dashboard_task(callback.from_user.id, callback.message)
+
+@dp.message(Command("notifications"))
+async def handle_notifications_command(message: Message):
+    if not await is_admin(message) or message.chat.type != "private":
+        return
+    await _stop_dashboard_view(message.from_user.id)
+    try:
+        prefs = await run_db(live_status_repo.notification_settings, db)
+        view = live_status_ui.settings_view(prefs)
+        msg = await reply_message_safe(message, view.text, parse_mode="HTML", reply_markup=view.keyboard)
+        if msg and _rich_live_status_enabled():
+            await _edit_live_status(msg, view)
+    except Exception:
+        logger.exception("LIVE_STATUS_SETTINGS_FAILED")
+        await reply_message_safe(message, "⚠️ Не удалось открыть уведомления. Повторите попытку.")
+
 
 @dp.callback_query(lambda c: c.data == "dashboard_back")
 async def handle_dashboard_back(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
 
     await answer_callback_safe_once(callback)
 
-    _cancel_dashboard_task(callback.from_user.id)
+    if _dashboard_running(callback.from_user.id, callback.message):
+        await _stop_dashboard_view(callback.from_user.id)
 
     try:
         await edit_message_text_safe(
@@ -8680,6 +8814,8 @@ async def _shutdown_runtime(
     global telethon_client, reaction_clients, sender_service, bot, runtime_context, scheduler_runtime_task, job_watchdog_task, reaction_worker_task, reaction_worker_stop, repost_campaign_runtime_tasks, channel_title_sync_task, rescan_recovery_task, rescan_recovery_stop
 
     runtime_ownership.begin_shutdown()
+    if live_status_notification_stop is not None:
+        live_status_notification_stop.set()
     # Signal every producer before awaiting any join. A scheduler SQL tick
     # may still commit its already-started transaction; its jobs are durable.
     if scheduler_runtime_task and not scheduler_runtime_task.done():
@@ -8696,6 +8832,7 @@ async def _shutdown_runtime(
 
     async def drain_producers():
         global scheduler_runtime_task, rescan_recovery_task, rescan_recovery_stop
+        global live_status_notification_task, live_status_notification_stop
         # Keep each owner alive until its SQL/Telegram work has settled.
         # Consumer drains and evidence persistence run concurrently, so a
         # blocked producer cannot keep them admitting new work.
@@ -8706,6 +8843,10 @@ async def _shutdown_runtime(
             await asyncio.gather(rescan_recovery_task, return_exceptions=True)
         rescan_recovery_task = None
         rescan_recovery_stop = None
+        if live_status_notification_task is not None:
+            await asyncio.gather(live_status_notification_task, return_exceptions=True)
+        live_status_notification_task = None
+        live_status_notification_stop = None
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def drain_workers():
@@ -8866,6 +9007,7 @@ async def _start_bot_role() -> None:
     await _prepare_polling_runtime()
     start_background_task(heartbeat_loop("bot", db), name="bot-heartbeat")
     start_background_task(watchdog_loop(db), name="health-watchdog")
+    _start_live_status_notification_runtime()
     _start_repost_campaign_runtime_tasks(role="bot")
     _start_channel_title_sync_runtime()
     _start_rescan_recovery_runtime()
@@ -8918,6 +9060,7 @@ async def _start_all_role() -> None:
     start_background_task(heartbeat_loop("scheduler", db), name="scheduler-heartbeat")
     start_background_task(heartbeat_loop("worker", db), name="worker-heartbeat")
     start_background_task(watchdog_loop(db), name="health-watchdog")
+    _start_live_status_notification_runtime()
     _start_repost_campaign_runtime_tasks(role="all")
     _start_channel_title_sync_runtime()
     _start_rescan_recovery_runtime()
@@ -9161,6 +9304,7 @@ def _parse_args() -> argparse.Namespace:
 dp.message.outer_middleware(UiDatabaseMiddleware())
 dp.callback_query.outer_middleware(UiDatabaseMiddleware())
 dp.callback_query.outer_middleware(CallbackNavigationMiddleware(answer_callback_safe_once))
+dp.callback_query.outer_middleware(DashboardNavigationMiddleware())
 _register_admin_handlers()
 _register_user_saas_handlers()
 register_rule_folder_handlers(dp, SimpleNamespace(

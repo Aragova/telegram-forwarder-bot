@@ -114,6 +114,18 @@ class PostgresClient:
                     # be rolled back (e.g. after a network disconnect).
                     self.close_thread_connection()
 
+    @contextmanager
+    def connect_ddl(self) -> Iterator:
+        """Dedicated autocommit connection for concurrent index migrations."""
+        self.ensure_driver()
+        with psycopg.connect(self.get_dsn(), autocommit=True, row_factory=dict_row,
+                             connect_timeout=5) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET statement_timeout = 0")
+                # Explicit maintenance only: concurrent DDL must be able to wait for old snapshots.
+                cur.execute("SET lock_timeout = 0")
+            yield conn
+
     def close_thread_connection(self) -> None:
         conn = getattr(self._local, "conn", None)
         if conn is None:
