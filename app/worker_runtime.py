@@ -624,18 +624,22 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
 
     started_at = time.perf_counter()
 
-    logger.info("JOB PROCESSING | %s обрабатывает задачу #%s (%s)", worker_id, job_id, job_type)
     finalization_started = Event()
-    heartbeat_task = asyncio.create_task(
-        _heartbeat_active_job(
-            repo, job_id, worker_id, job_type, asyncio.current_task(),
-            finalization_started=finalization_started,
-            interval_seconds=2.0 if job_type in DELIVERY_JOB_TYPES else 15.0,
-        )
-    )
+    heartbeat_task = None
+    scope_token = None
     result: dict[str, Any] | None = None
-    scope_token = enter_delivery_job(repo, job_type, int(payload.get("rule_id") or 0), job_id, worker_id)
     try:
+        # Setup is covered by the same owner-fenced error handling and
+        # resource cleanup as execution; no slot/heartbeat can escape.
+        logger.info("JOB PROCESSING | %s обрабатывает задачу #%s (%s)", worker_id, job_id, job_type)
+        heartbeat_task = asyncio.create_task(
+            _heartbeat_active_job(
+                repo, job_id, worker_id, job_type, asyncio.current_task(),
+                finalization_started=finalization_started,
+                interval_seconds=2.0 if job_type in DELIVERY_JOB_TYPES else 15.0,
+            )
+        )
+        scope_token = enter_delivery_job(repo, job_type, int(payload.get("rule_id") or 0), job_id, worker_id)
         # Late publication mappings may identify an already queued self-loop
         # echo. Suppress exact echoes before entering any Telegram RPC.
         if not reconcile_only and job_type in {"repost_single", "repost_album", "video_download", "video_process", "video_delivery", "video_send"}:
@@ -1067,10 +1071,13 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
             await _runtime_metrics.record_retry(job_type=job_type)
         return True
     finally:
-        leave_delivery_job(scope_token)
-        _dec_in_flight(queue, job_type, state)
-        heartbeat_task.cancel()
-        await asyncio.gather(heartbeat_task, return_exceptions=True)
+        try:
+            leave_delivery_job(scope_token)
+        finally:
+            _dec_in_flight(queue, job_type, state)
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
 
 
 async def _run_one_job(repo, sender_service, worker_id: str, queue: str, *, policy: WorkerResourcePolicy | None = None, state: _InFlightState | None = None) -> bool:

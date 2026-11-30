@@ -111,3 +111,60 @@ def test_rejected_terminal_cas_does_not_retry_or_continue():
         asyncio.run(runtime._finish_owned_job(
             Repo(), "complete", 4, "lost", finalization_started=Event(),
         ))
+
+
+def test_setup_failure_releases_slot_and_heartbeat(monkeypatch):
+    class Repo:
+        def __init__(self):
+            self.actions = []
+
+        def mark_job_processing(self, job_id, owner):
+            return True
+
+        def finalize_owned_job(self, job_id, owner, action, *args):
+            self.actions.append(action)
+            return True
+
+        def get_delivery(self, delivery_id):
+            return {"status": "processing"}
+
+    class Limits:
+        def __init__(self, *args):
+            pass
+
+        def can_execute_admitted_job(self, tenant_id):
+            return True, None
+
+        def can_process_video(self, tenant_id):
+            return True, None
+
+    def fail_scope(*args):
+        raise RuntimeError("scope setup failed")
+
+    async def check():
+        monitor_tasks = []
+
+        async def monitor(*args, **kwargs):
+            monitor_tasks.append(asyncio.current_task())
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(runtime, "LimitService", Limits)
+        monkeypatch.setattr(runtime, "SubscriptionService", lambda repo: object())
+        monkeypatch.setattr(runtime, "UsageService", lambda repo: object())
+        monkeypatch.setattr(runtime, "enter_delivery_job", fail_scope)
+        monkeypatch.setattr(runtime, "_heartbeat_active_job", monitor)
+        repo = Repo()
+        state = runtime._InFlightState()
+        assert await runtime._process_job(
+            repo, object(), "w:setup", "heavy",
+            {"id": 919, "job_type": "video_download",
+             "payload_json": {"rule_id": 12, "delivery_id": 1445723}, "attempts": 0},
+            policy=runtime.WorkerResourcePolicy(), state=state,
+        )
+        assert repo.actions == ["retry"]
+        assert state.heavy_active == 0
+        assert state.heavy_download_active == 0
+        assert len(monitor_tasks) == 1
+        assert monitor_tasks[0].done()
+
+    asyncio.run(check())
