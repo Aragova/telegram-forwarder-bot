@@ -8091,6 +8091,20 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 route = cur.fetchone()
                 if not route or route["rescan_owner_token"] is not None:
                     return False
+                scope = current_delivery_job()
+                if scope is not None:
+                    # A crash between this transaction and the job CAS must
+                    # recover as settlement-only work, never another download.
+                    cur.execute(
+                        """UPDATE jobs SET payload_json=jsonb_set(
+                               payload_json, '{terminal_video_cleanup_error}', to_jsonb(%s::text), true)
+                           WHERE id=%s AND locked_by=%s AND status='processing'
+                             AND job_type IN ('video_download','video_delivery')
+                             AND payload_json->>'delivery_id'=%s""",
+                        ((error_text or "")[:1000], scope.job_id, scope.worker_id, str(delivery_id)),
+                    )
+                    if cur.rowcount != 1:
+                        raise DeliveryJobRevoked("Terminal video job ownership changed")
                 cur.execute(
                     """
                     WITH changed AS (

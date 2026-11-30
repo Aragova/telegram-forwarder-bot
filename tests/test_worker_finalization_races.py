@@ -272,3 +272,50 @@ def test_terminal_download_cleanup_defers_if_publication_appears_during_finalize
         tenant_id=1, error_text="cleanup failed", finalization_started=Event(),
     ))
     assert repo.actions == ["defer_video_cleanup"]
+
+
+@pytest.mark.parametrize("attempts,terminal", [(0, False), (2, True)])
+def test_download_failure_settles_only_after_last_attempt(monkeypatch, attempts, terminal):
+    class Repo:
+        def __init__(self):
+            self.actions = []
+        def mark_job_processing(self, job_id, owner):
+            return True
+        def get_delivery(self, delivery_id):
+            return {"status": "processing"}
+        def finalize_video_download_cleanup_failure(self, **kwargs):
+            self.actions.append("settle")
+            return True
+        def finalize_owned_job(self, job_id, owner, action, *args):
+            self.actions.append(action)
+            return True
+
+    class Limits:
+        def __init__(self, *args):
+            pass
+        def can_execute_admitted_job(self, tenant_id):
+            return True, None
+        def can_process_video(self, tenant_id):
+            return True, None
+
+    class Sender:
+        async def execute_video_download_from_job(self, **kwargs):
+            return {"ok": False, "retryable": True, "download_failed": True,
+                    "error_text": "Не удалось скачать видео"}
+
+    async def no_receipt(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(runtime, "LimitService", Limits)
+    monkeypatch.setattr(runtime, "SubscriptionService", lambda repo: object())
+    monkeypatch.setattr(runtime, "UsageService", lambda repo: object())
+    monkeypatch.setattr(runtime, "existing_publication_key_for_job", no_receipt)
+    repo = Repo()
+    job = {"id": 919, "job_type": "video_download", "attempts": attempts, "max_attempts": 3,
+           "payload_json": {"rule_id": 12, "delivery_id": 42, "message_id": 1,
+                            "source_channel": "-1001", "target_id": "-1002"}}
+    assert asyncio.run(runtime._process_job(
+        repo, Sender(), "owner", "heavy", job, policy=runtime.WorkerResourcePolicy(),
+        state=runtime._InFlightState(),
+    ))
+    assert repo.actions == (["settle", "fail"] if terminal else ["retry"])

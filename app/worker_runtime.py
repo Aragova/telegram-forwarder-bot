@@ -39,6 +39,7 @@ _LIGHT_JOB_TYPES = {"repost_single", "repost_album", "repost_campaign_send_copy"
 _HEAVY_STAGE_TYPES = {"video_download", "video_process", "video_send", "video_delivery"}
 _LEGACY_PRIORITY_AGE_SEC = 300
 _LEGACY_PRIORITY_COOLDOWN_SEC = 60
+_LEGACY_PRIORITY_DRAIN_SEC = 15
 
 
 @dataclass(slots=True)
@@ -970,6 +971,16 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         attempts = int(job.get("attempts") or 0) + 1
         max_attempts = int(job.get("max_attempts") or 3)
         if (not retryable) or attempts >= max_attempts:
+            if (not reconcile_only and job_type == "video_download" and retryable
+                    and isinstance(result, dict) and result.get("download_failed")):
+                # The last failed pre-send download must not strand a delivery
+                # in processing. Reuse the receipt-safe terminal settlement.
+                await _settle_terminal_video_cleanup(
+                    repo, job_id=job_id, worker_id=worker_id, job_type=job_type,
+                    payload=payload, tenant_id=tenant_id, error_text=error_text,
+                    finalization_started=finalization_started,
+                )
+                return True
             # Unknown send result after a crashed/expired owner must not
             # leave a delivery forever processing and block the whole rule.
             # At the LAST retry, finish only orphaned entries, after a
@@ -1183,6 +1194,7 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
     last_backpressure_log = 0.0
     last_legacy_priority_log = 0.0
     next_legacy_priority_at = 0.0
+    legacy_wait_started = None
 
     try:
         while True:
@@ -1253,6 +1265,17 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
                     logger.warning("LEGACY_VIDEO_PRIORITY | age_sec=%s", load.oldest_runnable_legacy_age_sec)
                     last_legacy_priority_log = now
                 excluded = _excluded_heavy_types(active_kinds, policy, load.buffered_video_jobs, prefer_legacy=prefer_legacy)
+                if prefer_legacy and _HEAVY_STAGE_TYPES.issubset(excluded):
+                    if legacy_wait_started is None:
+                        legacy_wait_started = now
+                    if now - legacy_wait_started >= _LEGACY_PRIORITY_DRAIN_SEC:
+                        next_legacy_priority_at = now + _LEGACY_PRIORITY_COOLDOWN_SEC
+                        prefer_legacy = False
+                        excluded = _excluded_heavy_types(active_kinds, policy, load.buffered_video_jobs)
+                else:
+                    legacy_wait_started = None
+                if not prefer_legacy:
+                    legacy_wait_started = None
                 if _HEAVY_STAGE_TYPES.issubset(excluded):
                     await asyncio.sleep(0.6)
                     continue

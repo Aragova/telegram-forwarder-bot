@@ -70,6 +70,7 @@ class VideoPipelineStages:
                 "fallback_to_legacy": False,
                 "retryable": True,
                 "error_text": "Не удалось скачать видео",
+                "download_failed": True,
             }
         probe_ok, probe_error = await owner._validate_mp4_file_for_pipeline(
             Path(path),

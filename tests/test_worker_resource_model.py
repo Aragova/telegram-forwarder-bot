@@ -406,3 +406,38 @@ def test_empty_legacy_priority_lease_restores_staged_admission():
         assert calls == [{"video_download", "video_process", "video_send"}, set()]
 
     asyncio.run(scenario())
+
+
+def test_legacy_priority_wait_is_bounded_with_busy_process(monkeypatch):
+    import app.worker_runtime as runtime
+
+    async def scenario():
+        repo = _Repo()
+        stop = asyncio.Event()
+        release = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+        repo.get_video_stage_admission_snapshot = lambda: {
+            "buffered_video_jobs": 0, "oldest_runnable_legacy_age_sec": 420 if calls else 0,
+        }
+
+        def lease(owner, excluded):
+            calls.append(set(excluded))
+            if len(calls) == 1:
+                return [{"id": 1, "job_type": "video_process"}]
+            loop.call_soon_threadsafe(stop.set)
+            loop.call_soon_threadsafe(release.set)
+            return []
+
+        async def hold(*args, **kwargs):
+            await release.wait()
+
+        repo.lease_stage_aware_job = lease
+        monkeypatch.setattr(runtime, "_process_job", hold)
+        monkeypatch.setattr(runtime, "_LEGACY_PRIORITY_DRAIN_SEC", 0)
+        await asyncio.wait_for(run_heavy_worker(repo, _Sender(), stop_event=stop), timeout=5)
+        assert len(calls) == 2
+        assert "video_process" in calls[1] and "video_delivery" in calls[1]
+        assert "video_send" not in calls[1]
+
+    asyncio.run(scenario())

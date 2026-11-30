@@ -3680,3 +3680,41 @@ def test_video_cleanup_failure_does_not_invalidate_accepted_publication_receipt(
     repo.record_telegram_publication_mappings(123, int(target), [(77, 900)])
     assert repo.finalize_publication_receipt(key, [900])
     assert repo.get_delivery(delivery_id)["status"] == "sent"
+
+
+def test_terminal_download_marker_survives_watchdog_recovery(repo):
+    import asyncio
+    from app.delivery_job_fence import enter_delivery_job, leave_delivery_job
+
+    _, rule_id, ids, source_ids, source, target = seed(repo, uuid4().int % 10**12)
+    delivery_id = ids[0]
+    job_id = repo.create_job("video_download", {"rule_id": rule_id, "delivery_id": delivery_id}, "heavy")
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE jobs SET status='processing',locked_by='owner' WHERE id=%s", (job_id,))
+        async def fail():
+            token = enter_delivery_job(repo, "video_download", rule_id, job_id, "owner")
+            try:
+                assert await asyncio.to_thread(
+                    repo.finalize_video_download_cleanup_failure,
+                    delivery_id=delivery_id, rule_id=rule_id, source_channel=source,
+                    target_id=target, target_thread_id=None, source_message_id=source_ids[0],
+                    error_text="terminal download failure",
+                )
+            finally:
+                leave_delivery_job(token)
+        asyncio.run(fail())
+        assert repo.get_delivery(delivery_id)["status"] == "faulty"
+        assert repo.get_job(job_id)["payload_json"]["terminal_video_cleanup_error"] == "terminal download failure"
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE jobs SET updated_at=NOW()-INTERVAL '20 minutes' WHERE id=%s", (job_id,))
+        repo.requeue_stuck_processing_jobs()
+        job = repo.get_job(job_id)
+        assert job["status"] == "retry"
+        assert job["payload_json"]["terminal_video_cleanup_error"] == "terminal download failure"
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=%s", (job_id,))
