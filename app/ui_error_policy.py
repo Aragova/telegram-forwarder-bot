@@ -535,6 +535,7 @@ class UIErrorPolicy:
 
     async def _deliver_alerts(self, chat_id: int | str, key: str) -> None:
         pending = self._pending_alerts[key]
+        expired_retry_text = None
         try:
             while pending:
                 cooldown = self._chat_cooldown_left(chat_id)
@@ -549,11 +550,19 @@ class UIErrorPolicy:
                     # Unknown send outcome: do not create a duplicate warning.
                     logger.warning("UI_ALERT_TIMEOUT | chat_id=%s", key)
                     pending.pop(text, None)
+                    expired_retry_text = None
                     continue
                 if result.reason in {"retry_after", "chat_retry_after_active"}:
-                    # Retry only when a positive cooldown was actually recorded.
+                    # Telegram rejected the send, so retrying is safe. A short
+                    # cooldown can expire while its lock is persisted or logged.
                     if self._chat_cooldown_left(chat_id) > 0:
                         continue
+                    if expired_retry_text != text:
+                        expired_retry_text = text
+                        # One bounded retry when the cooldown is already gone;
+                        # malformed/repeated zero RetryAfter cannot spin.
+                        continue
+                expired_retry_text = None
                 if not result.ok:
                     logger.warning("UI_ALERT_UNDELIVERED | chat_id=%s | reason=%s", key, result.reason)
                 pending.pop(text, None)

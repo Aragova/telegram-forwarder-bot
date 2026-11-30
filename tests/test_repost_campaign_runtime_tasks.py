@@ -367,6 +367,8 @@ def test_shutdown_requests_completion_before_closing_telegram_clients(with_publi
         "rescan_recovery_task": None,
         "rescan_recovery_stop": None,
         "rescan_recovery_job": None,
+        "live_status_notification_stop": None,
+        "live_status_notification_task": None,
         "wait_for_db_task": wait_for_db_task,
         "rule_ui_tasks": {},
         "job_watchdog_task": None,
@@ -386,6 +388,17 @@ def test_shutdown_requests_completion_before_closing_telegram_clients(with_publi
         scheduler_entered = asyncio.Event()
         recovery_entered = asyncio.Event()
         recovery_stop = asyncio.Event()
+        notification_entered = asyncio.Event()
+        notification_stop = asyncio.Event()
+
+        async def notifications():
+            notification_entered.set()
+            await notification_stop.wait()
+            await asyncio.wait_for(campaign_stopped.wait(), timeout=2)
+            events.append("notifications_cleanup")
+
+        ctx["live_status_notification_task"] = asyncio.create_task(notifications())
+        ctx["live_status_notification_stop"] = notification_stop
 
         async def scheduler():
             scheduler_entered.set()
@@ -427,6 +440,7 @@ def test_shutdown_requests_completion_before_closing_telegram_clients(with_publi
         await scheduler_entered.wait()
         await recovery_entered.wait()
         await scan_entered.wait()
+        await notification_entered.wait()
         return await ctx["_shutdown_runtime"](
             stop_workers_runtime=stop_workers, close_dashboard_tasks=True,
             close_telegram_clients=True, close_bot_session=True,
@@ -434,7 +448,7 @@ def test_shutdown_requests_completion_before_closing_telegram_clients(with_publi
 
     result = asyncio.run(scenario())
     assert result is True
-    for cleanup in ("scheduler_cleanup", "recovery_cleanup", "scan_cleanup"):
+    for cleanup in ("scheduler_cleanup", "recovery_cleanup", "scan_cleanup", "notifications_cleanup"):
         assert events.index("campaign_stop") < events.index(cleanup)
         assert events.index(cleanup) < events.index("telethon_disconnect")
     assert events.count("campaign_stop") == 1
@@ -453,6 +467,9 @@ def test_shutdown_requests_completion_before_closing_telegram_clients(with_publi
     assert "reaction_disconnect" in events
     assert "bot_session_close" in events
     assert ctx["repost_campaign_runtime_tasks"] is None
+    assert ctx["live_status_notification_task"] is None
+    assert ctx["live_status_notification_stop"] is None
+    assert events.index("notifications_cleanup") < events.index("bot_session_close")
     assert ctx["telethon_client"] is None
     assert ctx["bot"] is None
 
