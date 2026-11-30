@@ -6,7 +6,7 @@ from .runtime_utils import run_db
 from .delivery_idempotency import normalize_valid_sent_message_ids, persist_terminal_repost_rejection
 from .send_intent import PublicationWriteUnavailable
 from .transport_policy import TransportRateLimited
-from .repost_caption import get_repost_caption_override, caption_override_content
+from .repost_caption import get_repost_caption_override, caption_override_content, can_copy_with_plain_caption
 from .sender_primitives import (
     DEBUG_FORCE_DISABLE_BOTAPI_FALLBACK, _prepare_html_text,
     _telethon_entities_to_bot, _is_link_preview_only,
@@ -44,12 +44,21 @@ class RepostSingleDelivery:
         caption_mode = strategy["configured_mode"]
         requires_builder = strategy["requires_builder"]
         use_copy_first = strategy["use_copy_first"]
-        custom_caption = caption_override_content(get_repost_caption_override(rule))
+        caption_override = get_repost_caption_override(rule)
+        custom_caption = caption_override_content(caption_override)
+        live_message_for_builder = None
+        custom_copy = False
         if custom_caption is not None:
-            # CopyMessages cannot override album captions. Do not accidentally
-            # publish the original caption when an explicit override is ON.
+            # Never publish the old caption. Only explicit ordinary-caption
+            # mode may copy a single, caption-capable source message.
             use_copy_first = False
             requires_builder = True
+            if caption_override["mode"] == "copy_first":
+                live_message_for_builder = await owner._fetch_message(source_channel, message_id)
+                custom_copy = can_copy_with_plain_caption(live_message_for_builder, caption_override)
+                if custom_copy:
+                    use_copy_first = True
+                    requires_builder = False
 
         is_self_loop = owner._is_self_loop_rule(rule)
         if is_self_loop:
@@ -62,8 +71,7 @@ class RepostSingleDelivery:
                 message_id,
             )
 
-        live_message_for_builder = None
-        if use_copy_first and caption_mode == "auto":
+        if use_copy_first and not custom_copy and caption_mode == "auto":
             live_message = await owner._fetch_message(source_channel, message_id)
             if live_message:
                 live_content = owner._content_from_message_or_post(
@@ -157,6 +165,7 @@ class RepostSingleDelivery:
                 target_id,
                 message_id,
                 target_thread_id,
+                **({"caption": custom_caption["text"]} if custom_copy else {}),
             )
             send_result = telegram_send_result_from_raw(
                 copy_result.get("raw_result"),
@@ -328,10 +337,11 @@ class RepostSingleDelivery:
                 )
                 return False
             if copy_result.get("attempted"):
-                if is_self_loop and copy_result.get("definitely_rejected"):
-                    # Only a definite HTTP 400 rejection permits a second
-                    # transport method. A timeout may hide an accepted copy.
-                    logger.info("SELF_LOOP_COPY_TO_REUPLOAD_ALLOWED | rule_id=%s | delivery_id=%s | error=%s", rule.id, delivery_id, send_result.error_text)
+                if (is_self_loop or custom_copy) and copy_result.get("definitely_rejected"):
+                    # A definitive rejection permits the existing builder;
+                    # a timeout may hide an accepted copy.
+                    requires_builder = True
+                    logger.info("SELF_LOOP_COPY_TO_REUPLOAD_ALLOWED | rule_id=%s | delivery_id=%s | custom_caption=%s", rule.id, delivery_id, custom_copy)
                 else:
                     error_text = "copy_single_uncertain_no_fallback: copy_message was attempted but target confirmation failed; manual review required"
                     logger.warning("COPY_SINGLE_UNCERTAIN_NO_FALLBACK | rule_id=%s | delivery_id=%s | reason=copy_attempted_without_verified_target_message", rule.id, delivery_id)

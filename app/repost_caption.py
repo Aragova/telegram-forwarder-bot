@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from telethon import types
+
 from .delivery_content_helpers import normalize_caption_entities
 
 
@@ -36,3 +38,22 @@ def caption_override_content(override: dict[str, Any] | None) -> dict[str, Any] 
     if override is None:
         return None
     return {"text": override["text"], "entities": override["entities"]}
+
+
+def can_copy_with_plain_caption(message: Any, override: dict[str, Any] | None) -> bool:
+    """Only ordinary single media captions can be replaced by copyMessage."""
+    if override is None or override["mode"] != "copy_first" or override["entities"]:
+        return False
+    if message is None or getattr(message, "grouped_id", None) or getattr(message, "noforwards", False):
+        return False
+    media = getattr(message, "media", None)
+    if isinstance(media, types.MessageMediaPhoto):
+        return isinstance(media.photo, types.Photo)
+    if isinstance(media, types.MessageMediaDocument):
+        return (
+            isinstance(media.document, types.Document)
+            and not getattr(message, "sticker", None)
+            and not getattr(message, "video_note", None)
+            and not getattr(message, "voice", None)
+        )
+    return False

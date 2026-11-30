@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 
 from aiogram.methods import CopyMessages
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+
+from .send_intent import PublicationWriteUnavailable
 
 from .transport_policy import TransportRateLimited
 
@@ -39,6 +41,8 @@ class SenderBotApiCopyHelpers:
         target_id,
         message_id,
         target_thread_id,
+        *,
+        caption: str | None = None,
     ):
         if DEBUG_FORCE_SKIP_COPY_SINGLE:
             logger.warning(
@@ -58,6 +62,8 @@ class SenderBotApiCopyHelpers:
                 from_chat_id=source_channel,
                 message_id=message_id,
                 message_thread_id=target_thread_id,
+                **({"caption": caption, "parse_mode": None, "caption_entities": []}
+                   if caption is not None else {}),
             )
             rpc_returned = True
             sent_ids = self.owner._extract_sent_message_ids(sent)
@@ -70,6 +76,8 @@ class SenderBotApiCopyHelpers:
             }
         except Exception as exc:
             if not rpc_returned:
+                if caption is not None and isinstance(exc, PublicationWriteUnavailable):
+                    raise
                 _propagate_copy_rate_limit(exc, "copy_message")
             logger.warning(
                 "Не удалось скопировать сообщение %s/%s в %s: %s",
@@ -84,7 +92,10 @@ class SenderBotApiCopyHelpers:
                 "fallback_allowed": False,
                 "raw_result_type": "exception",
                 "error_text": str(exc),
-                "definitely_rejected": not rpc_returned and isinstance(exc, TelegramBadRequest),
+                "definitely_rejected": not rpc_returned and (
+                    isinstance(exc, TelegramBadRequest)
+                    or (caption is not None and isinstance(exc, TelegramForbiddenError))
+                ),
             }
 
     async def copy_album_via_bot(

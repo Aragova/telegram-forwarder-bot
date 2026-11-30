@@ -15,6 +15,7 @@ from .video_clip_duration import calculate_center_clip_window
 from aiogram import Bot
 from aiogram.exceptions import TelegramEntityTooLarge, TelegramRetryAfter
 from .bot_api_session import create_bot_api_session
+from .local_bot_api_upload import local_upload_input
 from .transport_policy import TransportRateLimited
 from .send_intent import PublicationWriteUnavailable, current_publication_intent
 from .video_send_diagnostics import VIDEO_METADATA_KEYS, artifact_details, decode_artifact, record_error
@@ -1565,7 +1566,10 @@ class VideoProcessor:
                 else:
                     logger.info("📤 Отправка видео через Bot API (plain mode)")
 
-                    video_input = FSInputFile(video_path, filename=f"video_{int(time.time())}.mp4")
+                    video_input = await local_upload_input(
+                        bot, video_path, filename=f"video_{int(time.time())}.mp4",
+                    )
+                    trace["bot_api_upload_route"] = "file_uri" if isinstance(video_input, str) else "multipart"
 
                     send_kwargs = {
                         "chat_id": destination_channel,

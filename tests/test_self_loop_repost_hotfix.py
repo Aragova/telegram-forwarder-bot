@@ -512,3 +512,59 @@ def test_builder_album_caption_extraction_uses_real_sender_contract():
             assert owner.reupload_album.call_args.kwargs["messages"] == messages
             owner.mark_album.assert_called_once()
             assert owner.mark_album.call_args.kwargs["sent_message_ids"] == [100, 101, 102]
+
+
+def _deliver_custom_caption(owner, mode="copy_first"):
+    from telethon import types
+
+    photo = types.Photo(id=1, access_hash=2, file_reference=b"x", date=None, sizes=[], dc_id=1)
+    owner.fetch_message.return_value.media = types.MessageMediaPhoto(photo=photo)
+    rule = SimpleNamespace(
+        id=14, mode="repost", repost_caption_enabled=True,
+        repost_caption="Literal <b> & 🔥", repost_caption_delivery_mode=mode,
+    )
+    return asyncio.run(RepostSingleDelivery(owner).deliver(
+        rule, 123, 469, "-1001", "-1002", None, idempotency_key="k1",
+    ))
+
+
+def test_ordinary_caption_copy_reuses_media_without_reupload():
+    owner = _SingleOwner(self_loop=False, verify_ids=[700],
+                         copy_result={"sent_ids": [700], "attempted": True})
+    assert _deliver_custom_caption(owner) is True
+    owner.copy_single.assert_awaited_once_with("-1001", "-1002", 469, None, caption="Literal <b> & 🔥")
+    owner.reupload_message.assert_not_called()
+    owner.bot.send_message.assert_not_called()
+    assert owner.mark_delivery_sent.call_args.kwargs["sent_message_id"] == 700
+
+
+def test_ordinary_caption_definite_rejection_allows_builder():
+    owner = _SingleOwner(self_loop=False, verify_ids=[777],
+                         copy_result={"sent_ids": [], "attempted": True, "definitely_rejected": True})
+    assert _deliver_custom_caption(owner) is True
+    owner.copy_single.assert_awaited_once()
+    owner.fetch_message.assert_awaited_once()
+    assert owner.reupload_message.call_args.kwargs["caption_override"]["text"] == "Literal <b> & 🔥"
+
+
+def test_ordinary_caption_uncertain_copy_never_sends_again():
+    owner = _SingleOwner(self_loop=False, copy_result={"sent_ids": [], "attempted": True})
+    assert _deliver_custom_caption(owner) is False
+    owner.copy_single.assert_awaited_once()
+    owner.reupload_message.assert_not_called()
+    owner.bot.send_message.assert_not_called()
+
+
+def test_ordinary_caption_unverified_id_never_sends_again():
+    owner = _SingleOwner(self_loop=False, verify_ids=[],
+                         copy_result={"sent_ids": [700], "attempted": True})
+    assert _deliver_custom_caption(owner) is False
+    owner.reupload_message.assert_not_called()
+    owner.mark_delivery_sent.assert_not_called()
+
+
+def test_premium_caption_keeps_builder():
+    owner = _SingleOwner(self_loop=False, verify_ids=[777])
+    assert _deliver_custom_caption(owner, "builder_first") is True
+    owner.copy_single.assert_not_called()
+    owner.reupload_message.assert_awaited_once()

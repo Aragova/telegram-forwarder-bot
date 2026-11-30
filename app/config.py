@@ -16,6 +16,8 @@ class Settings:
     api_hash: str = os.getenv("API_HASH", "")
     bot_api_base: str = os.getenv("BOT_API_BASE", "http://127.0.0.1:8081").strip()
     phone_number: str = os.getenv("PHONE_NUMBER", "")
+    # Enable only after verifying the Bot API process sees this shared path.
+    local_bot_api_upload_root: str = os.getenv("LOCAL_BOT_API_UPLOAD_ROOT", "").strip()
 
     # --- база / сессии / логи ---
     session_name: str = os.getenv("SESSION_NAME", "parser_session")
