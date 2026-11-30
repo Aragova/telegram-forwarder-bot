@@ -1,0 +1,343 @@
+"""Read-only live publication snapshots and owner completion notifications."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timezone
+from itertools import chain, groupby
+import json
+
+from app.delivery_job_fence import DELIVERY_JOB_TYPES
+
+
+# Separate tables: never change the publishing, recovery or problem ledgers.
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS live_status_notification_settings (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    success_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    errors_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    initialized_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS live_status_rule_observations (
+    rule_id BIGINT PRIMARY KEY REFERENCES routing(id) ON DELETE CASCADE,
+    last_sent_at TEXT NULL,
+    faulty_count BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS live_status_completion_events (
+    id BIGSERIAL PRIMARY KEY,
+    rule_id BIGINT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('success','errors')),
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    send_status TEXT NOT NULL CHECK (send_status IN
+        ('pending','sending','sent','uncertain','disabled','failed')),
+    claimed_at TIMESTAMPTZ NULL,
+    notified_at TIMESTAMPTZ NULL
+);
+CREATE INDEX IF NOT EXISTS idx_live_status_completion_pending
+    ON live_status_completion_events(id) WHERE send_status='pending';
+CREATE INDEX IF NOT EXISTS idx_live_status_completion_rule
+    ON live_status_completion_events(rule_id, id DESC);
+"""
+
+# Use the existing rule/status indexes for cheap background observation.
+# Only currently relevant non-sent deliveries can fence a completion.
+_METADATA_SQL = """
+WITH active_jobs AS (
+    SELECT payload_json->>'rule_id' AS rule_key,
+           MIN(job_type) FILTER (WHERE status='processing') AS stage
+    FROM jobs
+    WHERE status IN ('pending','leased','processing','retry')
+      AND job_type=ANY(%s)
+    GROUP BY payload_json->>'rule_id'
+)
+SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
+       r.next_run_at, r.last_sent_at, r.created_date,
+       r.source_id, r.source_thread_id, r.target_id, r.target_thread_id,
+       s.title AS source_title, t.title AS target_title,
+       j.rule_key IS NOT NULL AS active_job, j.stage,
+       EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='pending') AS has_pending,
+       EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='processing') AS has_processing,
+       (SELECT COUNT(*) FROM deliveries d WHERE d.rule_id=r.id AND d.status='faulty') AS faulty_count,
+       EXISTS (
+           SELECT 1 FROM delivery_attempts a
+           JOIN deliveries d ON d.id=a.delivery_id AND d.rule_id=a.rule_id
+           WHERE a.rule_id=r.id AND d.status<>'sent'
+             AND a.status IN ('sending','accepted','failed_after_send')
+             AND a.idempotency_key NOT LIKE 'archived:%%'
+             AND a.idempotency_key NOT LIKE '%%:rescan:%%'
+       ) AS uncertain,
+       EXISTS (
+           SELECT 1 FROM campaign_top_time_pauses cp
+           WHERE cp.target_id=r.target_id
+             AND cp.target_thread_id IS NOT DISTINCT FROM r.target_thread_id
+             AND cp.status='active' AND cp.ends_at>NOW()
+       ) AS advertising_pause
+FROM routing r
+LEFT JOIN active_jobs j ON j.rule_key=r.id::text
+LEFT JOIN channels s ON s.channel_id=r.source_id
+    AND s.thread_id IS NOT DISTINCT FROM r.source_thread_id
+    AND s.channel_type='source' AND COALESCE(s.tenant_id,1)=COALESCE(r.tenant_id,1)
+LEFT JOIN channels t ON t.channel_id=r.target_id
+    AND t.thread_id IS NOT DISTINCT FROM r.target_thread_id
+    AND t.channel_type='target' AND COALESCE(t.tenant_id,1)=COALESCE(r.tenant_id,1)
+ORDER BY r.id
+"""
+
+_LOGICAL_SQL = """
+SELECT r.id AS rule_id, r.mode, d.status, p.id AS post_id,
+       p.source_channel, p.source_thread_id, p.media_group_id,
+       CASE WHEN r.mode='video' THEN p.content_json ELSE NULL END AS content_json
+FROM routing r JOIN deliveries d ON d.rule_id=r.id JOIN posts p ON p.id=d.post_id
+WHERE r.id=ANY(%s)
+ORDER BY r.id, p.id
+"""
+
+
+def _metadata(conn):
+    with conn.cursor() as cur:
+        cur.execute(_METADATA_SQL, (sorted(DELIVERY_JOB_TYPES),))
+        return [dict(row) for row in cur.fetchall()]
+
+
+def _summaries(repo, conn, ids):
+    if not ids:
+        return {}
+    result = {}
+    with conn.cursor(name="live_status_logical") as cur:
+        cur.itersize = 512
+        cur.execute(_LOGICAL_SQL, (list(ids),))
+        for rule_id, group in groupby(cur, key=lambda row: row["rule_id"]):
+            first = next(group)
+            items = repo._build_rule_logical_items_from_rows(
+                rule_id=int(rule_id), rows=chain((first,), group),
+                mode=first["mode"], compact=True,
+            )
+            result[int(rule_id)] = repo._summarize_rule_logical_items(items)
+    return result
+
+
+def rule_state(row, summary):
+    """A drained backlog is not a disabled rule."""
+    if row["rescan_owner_token"] or row["rescan_operation"]:
+        return "rescan"
+    if row["uncertain"]:
+        return "uncertain"
+    if not row["is_active"]:
+        return "paused"
+    if row["has_processing"] or row["active_job"]:
+        return "processing"
+    if row["has_pending"]:
+        return "waiting"
+    if row["faulty_count"] or summary.get("faulty"):
+        return "errors" if summary.get("faulty") else "attention"
+    if not summary.get("total"):
+        return "empty"
+    if summary["completed"] == summary["total"]:
+        return "completed"
+    return "attention"
+
+
+def _event_rows(conn, limit=3, offset=0):
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT id, rule_id, kind, payload, created_at, send_status
+            FROM live_status_completion_events
+            ORDER BY id DESC LIMIT %s OFFSET %s
+        """, (limit, offset))
+        return [dict(row) for row in cur.fetchall()]
+
+
+def read_live_status(repo):
+    """Single consistent snapshot, one streamed canonical summary; no N+1."""
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        rows = _metadata(conn)
+        summaries = _summaries(repo, conn, [row["id"] for row in rows])
+        events = _event_rows(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT role, last_seen_at FROM runtime_heartbeat")
+            roles = [dict(row) for row in cur.fetchall()]
+    counts = Counter()
+    for row in rows:
+        row["summary"] = summaries.get(int(row["id"]), {})
+        row["state"] = rule_state(row, row["summary"])
+        counts[row["state"]] += 1
+    return {"rules": rows, "counts": dict(counts), "events": events,
+            "roles": roles, "read_at": datetime.now(timezone.utc)}
+
+
+def parse_time(value):
+    if not value:
+        return None
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def completion_candidate(row, previous, initialized_at):
+    """Require evidence after the baseline; never flood historical completions."""
+    if (not row["is_active"] or row["rescan_owner_token"] or row["rescan_operation"]
+            or row["active_job"] or row["has_pending"] or row["has_processing"]
+            or row["uncertain"]):
+        return False
+    last = parse_time(row["last_sent_at"])
+    if previous is None:
+        created = parse_time(row["created_date"])
+        return bool((last and last > initialized_at)
+                    or (created and created > initialized_at and row["faulty_count"]))
+    old = parse_time(previous["last_sent_at"])
+    return bool(last and (old is None or last > old)) or (
+        int(row["faulty_count"]) > int(previous["faulty_count"])
+    )
+
+
+def _snapshot_payload(row, summary):
+    return {
+        "source": str(row["source_title"] or row["source_id"]),
+        "target": str(row["target_title"] or row["target_id"]),
+        "source_thread": row["source_thread_id"],
+        "target_thread": row["target_thread_id"],
+        "total": int(summary["total"]),
+        "completed": int(summary["completed"]),
+        "faulty": int(summary["faulty"]),
+    }
+
+
+def _ensure_settings(cur):
+    cur.execute("""
+        INSERT INTO live_status_notification_settings(singleton)
+        VALUES(TRUE) ON CONFLICT DO NOTHING
+    """)
+
+
+def observe_completions(repo):
+    """Observe committed terminal states and persist events and baselines atomically.
+
+    A transaction advisory lock serializes observers. Background work scans
+    logical items only for newly changed, drained queues.
+    """
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cur.execute("SELECT pg_try_advisory_xact_lock(174526031, 1) AS acquired")
+            if not cur.fetchone()["acquired"]:
+                return 0
+            _ensure_settings(cur)
+            cur.execute("SELECT * FROM live_status_notification_settings WHERE singleton")
+            settings = dict(cur.fetchone())
+            cur.execute("SELECT * FROM live_status_rule_observations")
+            previous = {int(row["rule_id"]): dict(row) for row in cur.fetchall()}
+        rows = _metadata(conn)
+        candidates = [
+            row["id"] for row in rows
+            if completion_candidate(row, previous.get(int(row["id"])), settings["initialized_at"])
+        ]
+        summaries = _summaries(repo, conn, candidates)
+        created = 0
+        with conn.cursor() as cur:
+            for row in rows:
+                rid = int(row["id"])
+                old = previous.get(rid)
+                open_now = row["has_pending"] or row["has_processing"] or row["active_job"] or row["uncertain"]
+                rescanning = bool(row["rescan_owner_token"] or row["rescan_operation"])
+                summary = summaries.get(rid, {})
+                state = rule_state(row, summary)
+                if rid in summaries and state in {"completed", "errors"}:
+                    kind = "success" if state == "completed" else "errors"
+                    enabled = settings["success_enabled" if kind == "success" else "errors_enabled"]
+                    cur.execute("""
+                        INSERT INTO live_status_completion_events(rule_id,kind,payload,send_status)
+                        VALUES(%s,%s,%s::jsonb,%s)
+                    """, (rid, kind, json.dumps(_snapshot_payload(row, summary), ensure_ascii=False),
+                          "pending" if enabled else "disabled"))
+                    created += 1
+                # Preserve the last drained baseline while a queue is working.
+                # Explicit pause/rescan re-baselines without emitting an event.
+                if old and row["is_active"] and open_now and not rescanning:
+                    continue
+                new = (row["last_sent_at"], int(row["faulty_count"]))
+                if old and new == (old["last_sent_at"], old["faulty_count"]):
+                    continue
+                cur.execute("""
+                    INSERT INTO live_status_rule_observations(rule_id,last_sent_at,faulty_count)
+                    VALUES(%s,%s,%s)
+                    ON CONFLICT(rule_id) DO UPDATE SET last_sent_at=EXCLUDED.last_sent_at,
+                        faulty_count=EXCLUDED.faulty_count
+                """, (rid, *new))
+        return created
+
+
+def notification_settings(repo):
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            _ensure_settings(cur)
+            cur.execute("SELECT success_enabled,errors_enabled FROM live_status_notification_settings WHERE singleton")
+            return dict(cur.fetchone())
+
+
+def set_notification(repo, kind, enabled):
+    column = {"success": "success_enabled", "errors": "errors_enabled"}[kind]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            _ensure_settings(cur)
+            cur.execute(f"UPDATE live_status_notification_settings SET {column}=%s WHERE singleton", (bool(enabled),))
+            if not enabled:
+                cur.execute("""
+                    UPDATE live_status_completion_events SET send_status='disabled'
+                    WHERE kind=%s AND send_status='pending'
+                """, (kind,))
+
+
+def notification_history(repo, page, size=10):
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM live_status_completion_events")
+            count = int(cur.fetchone()["n"])
+        pages = max(1, (count + size - 1) // size)
+        page = max(0, min(page, pages - 1))
+        return _event_rows(conn, size, page * size), page, pages
+
+
+def claim_notification(repo):
+    """Commit a claim before sending; do not blindly repeat an ambiguous send."""
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE live_status_completion_events SET send_status='uncertain'
+                WHERE send_status='sending' AND claimed_at < NOW()-INTERVAL '5 minutes'
+            """)
+            cur.execute("""
+                UPDATE live_status_completion_events e SET send_status='disabled'
+                FROM live_status_notification_settings s
+                WHERE s.singleton AND e.send_status='pending'
+                  AND ((e.kind='success' AND NOT s.success_enabled)
+                    OR (e.kind='errors' AND NOT s.errors_enabled))
+            """)
+            cur.execute("""
+                WITH candidate AS (
+                    SELECT id FROM live_status_completion_events
+                    WHERE send_status='pending' ORDER BY id
+                    FOR UPDATE SKIP LOCKED LIMIT 1
+                )
+                UPDATE live_status_completion_events e
+                SET send_status='sending', claimed_at=NOW()
+                FROM candidate c WHERE e.id=c.id
+                RETURNING e.id,e.rule_id,e.kind,e.payload,e.created_at,e.send_status
+            """)
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def finish_notification(repo, event_id, outcome):
+    if outcome not in {"sent", "pending", "uncertain", "failed"}:
+        raise ValueError("Invalid notification outcome")
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE live_status_completion_events
+                SET send_status=%s, notified_at=CASE WHEN %s='sent' THEN NOW() ELSE NULL END
+                WHERE id=%s AND send_status='sending'
+            """, (outcome, outcome, event_id))
