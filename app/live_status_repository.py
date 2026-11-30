@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS live_status_rule_observations (
     logical_total BIGINT NOT NULL DEFAULT 0,
     logical_completed BIGINT NOT NULL DEFAULT 0,
     logical_fault_keys JSONB NULL,
-    mode TEXT NULL
+    mode TEXT NULL,
+    last_open_scan_key JSONB NULL,
+    last_open_scan_at TIMESTAMPTZ NULL
 );
 ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS logical_faulty_count BIGINT NOT NULL DEFAULT 0;
@@ -36,7 +38,9 @@ ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS logical_total BIGINT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS logical_completed BIGINT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS logical_fault_keys JSONB NULL,
-    ADD COLUMN IF NOT EXISTS mode TEXT NULL;
+    ADD COLUMN IF NOT EXISTS mode TEXT NULL,
+    ADD COLUMN IF NOT EXISTS last_open_scan_key JSONB NULL,
+    ADD COLUMN IF NOT EXISTS last_open_scan_at TIMESTAMPTZ NULL;
 CREATE TABLE IF NOT EXISTS live_status_completion_events (
     id BIGSERIAL PRIMARY KEY,
     rule_id BIGINT NOT NULL,
@@ -336,11 +340,30 @@ def _ensure_settings(cur):
     """)
 
 
+def _open_scan_key(row):
+    # This is a cache key, never publication evidence or an eligibility fence.
+    return [row["mode"], row["last_sent_at"], row["fault_signature"],
+            row["has_pending"], row["has_processing"], row["active_job"], row["uncertain"]]
+
+
+def _skip_open_scan(row, old, now):
+    if (old is None or old["mode"] != row["mode"] or not row["is_active"]
+            or row["rescan_owner_token"] or row["rescan_operation"]):
+        return False
+    if row["active_job"] or row["uncertain"]:
+        return True
+    if row["mode"] != "video":
+        return row["has_pending"] or row["has_processing"]
+    stamp = old["last_open_scan_at"]
+    return bool(stamp and old["last_open_scan_key"] == _open_scan_key(row)
+                and 0 <= (now - stamp).total_seconds() < LOGICAL_REFRESH_SECONDS)
+
+
 def observe_completions(repo):
     """Observe committed terminal states and persist events and baselines atomically.
 
-    A transaction advisory lock serializes observers. Background work scans
-    logical items only for newly changed, drained queues.
+    A transaction advisory lock serializes observers. Known open queues do
+    not require logical scans; video-mode open scans have a bounded cache.
     """
     with repo.connect() as conn:
         with conn.cursor() as cur:
@@ -368,7 +391,13 @@ def observe_completions(repo):
             or row["mode"] != previous[int(row["id"])]["mode"]
             or row.get("fault_signature", "") != previous[int(row["id"])]["fault_signature"]
         }
-        summaries = _summaries(repo, conn, sorted(candidates | baselines), include_fault_keys=True)
+        now = datetime.now(timezone.utc)
+        scan_ids = sorted(
+            int(row["id"]) for row in rows
+            if int(row["id"]) in candidates | baselines
+            and not _skip_open_scan(row, previous.get(int(row["id"])), now)
+        )
+        summaries = _summaries(repo, conn, scan_ids, include_fault_keys=True) if scan_ids else {}
         created = 0
         with conn.cursor() as cur:
             for row in rows:
@@ -399,6 +428,20 @@ def observe_completions(repo):
                 )
                 if (row["is_active"] and open_now and not rescanning and not mode_changed
                         and preserve_open_baseline(row, old, initialized_at)):
+                    if old is not None and summary is not None:
+                        # Keep the drained baseline intact; only record the
+                        # observation of a still-open logical video queue.
+                        cur.execute("""
+                            UPDATE live_status_rule_observations
+                            SET last_open_scan_key=%s::jsonb,last_open_scan_at=NOW()
+                            WHERE rule_id=%s
+                        """, (json.dumps(_open_scan_key(row)), rid))
+                    elif old is not None and (row["active_job"] or row["uncertain"]) and old["last_open_scan_key"] is not None:
+                        # Force a new scan once the publication fence clears.
+                        cur.execute("""
+                            UPDATE live_status_rule_observations
+                            SET last_open_scan_key=NULL,last_open_scan_at=NULL WHERE rule_id=%s
+                        """, (rid,))
                     continue
                 if summary is not None:
                     logical_faults = int(summary["faulty"])
@@ -428,7 +471,8 @@ def observe_completions(repo):
                         fault_signature=EXCLUDED.fault_signature,
                         logical_total=EXCLUDED.logical_total,
                         logical_completed=EXCLUDED.logical_completed,
-                        mode=EXCLUDED.mode,logical_fault_keys=EXCLUDED.logical_fault_keys
+                        mode=EXCLUDED.mode,logical_fault_keys=EXCLUDED.logical_fault_keys,
+                        last_open_scan_key=NULL,last_open_scan_at=NULL
                 """, (rid, *new[:-1], json.dumps(fault_keys) if fault_keys is not None else None))
         return created
 

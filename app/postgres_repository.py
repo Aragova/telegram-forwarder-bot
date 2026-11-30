@@ -11091,7 +11091,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 cur.execute(
                     """
                     INSERT INTO runtime_heartbeat (role, last_seen_at)
-                    VALUES (%s, NOW())
+                    VALUES (%s, NOW() AT TIME ZONE 'UTC')
                     ON CONFLICT (role) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
                     """,
                     (str(role),),

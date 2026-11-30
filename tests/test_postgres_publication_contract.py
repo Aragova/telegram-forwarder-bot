@@ -3086,7 +3086,7 @@ def test_live_status_reviewed_receipt_does_not_block_terminal_errors(repo):
     with repo.connect() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT kind FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
-            assert all(row["kind"] == "errors" for row in cur.fetchall())
+            assert [row["kind"] for row in cur.fetchall()] == ["errors"]
 
 
 def test_live_status_rebaselines_mode_switch_before_single_live_video(repo):
@@ -3120,3 +3120,57 @@ def test_live_status_rebaselines_mode_switch_before_single_live_video(repo):
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
             assert cur.fetchone()["n"] == 0
+
+
+def test_live_status_open_video_fault_does_not_repeat_logical_scan(repo, monkeypatch):
+    from app import live_status_repository as live
+
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12, count=2)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='video',last_sent_at=NULL WHERE id=%s", (rule_id,))
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=ANY(%s)", (ids,))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    live.observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[0],))
+    real_summaries = live._summaries
+    scans = []
+
+    def track(repo, conn, requested, **kwargs):
+        if rule_id in requested:
+            scans.append(rule_id)
+        return real_summaries(repo, conn, requested, **kwargs)
+
+    monkeypatch.setattr(live, "_summaries", track)
+    for _ in range(3):
+        live.observe_completions(repo)
+    assert scans == [rule_id]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[1],))
+    live.observe_completions(repo)
+    assert scans == [rule_id, rule_id]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            assert [row["kind"] for row in cur.fetchall()] == ["errors"]
+
+
+def test_runtime_heartbeat_is_utc_in_non_utc_postgres_session(repo):
+    from datetime import datetime, timezone
+
+    role = f"test-heartbeat-{uuid4()}"
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET TIME ZONE 'Asia/Tokyo'")
+        repo.update_runtime_heartbeat(role)
+        last = next(r["last_seen_at"] for r in repo.get_runtime_heartbeats() if r["role"] == role)
+        assert abs((datetime.now(timezone.utc).replace(tzinfo=None) - last).total_seconds()) < 15
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SET TIME ZONE DEFAULT")
+                cur.execute("DELETE FROM runtime_heartbeat WHERE role=%s", (role,))
