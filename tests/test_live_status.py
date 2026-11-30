@@ -306,3 +306,36 @@ def test_all_delivery_job_types_have_live_status_stage_labels():
     from app.live_status_ui import STAGES
 
     assert DELIVERY_JOB_TYPES <= STAGES.keys()
+
+
+def test_dashboard_worker_recovers_after_transient_refresh_failure():
+    import asyncio
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                and n.name == "dashboard_worker")
+
+    async def scenario():
+        tasks = {1: asyncio.current_task()}
+        lock = asyncio.Lock()
+        view = AsyncMock(side_effect=[OSError("temporary database failure"), object()])
+        edit = AsyncMock(return_value="gone")
+        logger = Mock()
+        runtime = SimpleNamespace(current_task=asyncio.current_task,
+                                  sleep=AsyncMock(), CancelledError=asyncio.CancelledError)
+        ns = {"asyncio": runtime, "Message": object, "dashboard_tasks": tasks,
+              "callback_locks": SimpleNamespace(get=lambda *args: lock),
+              "_dashboard_view": view, "_edit_live_status": edit,
+              "edit_result_status": lambda result: result, "logger": logger}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "bot.py", "exec"), ns)
+        message = SimpleNamespace(chat=SimpleNamespace(id=1), message_id=2)
+        await asyncio.wait_for(ns["dashboard_worker"](1, message), timeout=1)
+        assert view.await_count == 2 and edit.await_count == 1
+        assert logger.exception.call_count == 1
+        assert tasks == {}
+
+    asyncio.run(scenario())

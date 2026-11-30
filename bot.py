@@ -1794,20 +1794,21 @@ async def dashboard_worker(user_id: int, message: Message):
     try:
         while True:
             await asyncio.sleep(30)
-            # Same per-message lock as navigation. Recheck ownership after
-            # waiting so an old refresh cannot overwrite the next screen.
-            async with callback_locks.get(message.chat.id, message.message_id):
-                if dashboard_tasks.get(user_id) is not current_task:
-                    return
-                view = await _dashboard_view(True, automatic=True)
-                result = await _edit_live_status(message, view)
-                if edit_result_status(result) == "gone":
-                    break
-                # A temporary Telegram cooldown is not a permanent pause.
+            try:
+                # Same per-message lock as navigation. Recheck ownership after
+                # waiting so an old refresh cannot overwrite the next screen.
+                async with callback_locks.get(message.chat.id, message.message_id):
+                    if dashboard_tasks.get(user_id) is not current_task:
+                        return
+                    view = await _dashboard_view(True, automatic=True)
+                    result = await _edit_live_status(message, view)
+                    if edit_result_status(result) == "gone":
+                        break
+                    # A temporary Telegram cooldown is not a permanent pause.
+            except Exception:
+                logger.exception("DASHBOARD | ошибка автообновления")
     except asyncio.CancelledError:
         raise
-    except Exception:
-        logger.exception("DASHBOARD | ошибка автообновления")
     finally:
         if dashboard_tasks.get(user_id) is current_task:
             dashboard_tasks.pop(user_id, None)
