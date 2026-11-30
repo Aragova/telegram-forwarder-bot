@@ -2944,3 +2944,45 @@ def test_live_status_video_drains_despite_nonvideo_physical_pending(repo):
     observe_completions(repo)
     assert state()["state"] == "completed"
     assert len(events()) == 1
+
+
+@pytest.mark.parametrize("final_status,kind", [("sent", "success"), ("faulty", "errors")])
+def test_live_status_first_observation_during_last_active_job(repo, final_status, kind):
+    from datetime import datetime, timezone
+    from app.live_status_repository import observe_completions, notification_settings
+
+    notification_settings(repo)
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12)
+    now = datetime.now(timezone.utc).isoformat()
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET created_date=%s,last_sent_at=%s WHERE id=%s",
+                        (now, now if final_status == "sent" else None, rule_id))
+            cur.execute("UPDATE deliveries SET status=%s,sent_at=%s WHERE id=ANY(%s)",
+                        (final_status, now if final_status == "sent" else None, ids))
+            cur.execute("UPDATE delivery_attempts SET status=%s WHERE idempotency_key=%s",
+                        ("verified" if final_status == "sent" else "failed_before_send", key))
+            cur.execute("""
+                INSERT INTO jobs(job_type,payload_json,status,queue)
+                VALUES('repost_single',%s::jsonb,'processing','light') RETURNING id
+            """, (json.dumps({"rule_id": rule_id, "delivery_id": ids[0]}),))
+            job_id = cur.fetchone()["id"]
+
+    def events():
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT kind FROM live_status_completion_events WHERE rule_id=%s",
+                            (rule_id,))
+                return list(cur.fetchall())
+
+    observe_completions(repo)
+    assert events() == []
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchone()["n"] == 0
+            cur.execute("UPDATE jobs SET status='done' WHERE id=%s", (job_id,))
+    observe_completions(repo)
+    assert events() == [{"kind": kind}]
+    observe_completions(repo)
+    assert events() == [{"kind": kind}]

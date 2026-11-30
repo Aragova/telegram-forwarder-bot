@@ -201,6 +201,15 @@ def _new_rule(row, initialized_at):
     return bool(created and created > initialized_at)
 
 
+def preserve_open_baseline(row, previous, initialized_at):
+    """Keep new evidence until outstanding work finishes, including first sight."""
+    if previous is not None:
+        return True
+    return _sent_changed(row, None, initialized_at) or bool(
+        _new_rule(row, initialized_at) and row["faulty_count"]
+    )
+
+
 def completion_candidate(row, previous, initialized_at):
     """Physical counts only prefilter; the canonical summary decides completion."""
     if (not row["is_active"] or row["rescan_owner_token"] or row["rescan_operation"]
@@ -312,7 +321,8 @@ def observe_completions(repo):
                     bool(summary.get("processing")) if summary is not None
                     else row["has_processing"] or row["has_pending"]
                 )
-                if old and row["is_active"] and open_now and not rescanning:
+                if (row["is_active"] and open_now and not rescanning
+                        and preserve_open_baseline(row, old, initialized_at)):
                     continue
                 if summary is not None:
                     logical_faults = int(summary["faulty"])

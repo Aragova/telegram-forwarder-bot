@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from html import escape
 
-from app.live_status_repository import completion_candidate, completion_kind, rule_state
+from app.live_status_repository import completion_candidate, completion_kind, preserve_open_baseline, rule_state
 from app.live_status_ui import completed_view, home_view, notification_view, settings_view
 
 
@@ -139,3 +139,17 @@ def test_video_completion_ignores_nonvideo_physical_rows_and_faults():
     assert completion_kind(mixed, summary(completed=9, faulty=1), old, started) == "errors"
     old["logical_faulty_count"] = 1
     assert completion_kind(mixed, summary(completed=9, faulty=1), old, started) is None
+
+
+def test_first_observation_preserves_new_completion_evidence_but_not_historical():
+    started = datetime(2026, 11, 30, 13, tzinfo=timezone.utc)
+    recent = row(active_job=True, created_date="2026-11-30T13:30:00+00:00")
+    assert preserve_open_baseline(recent, None, started)
+    assert not completion_candidate(recent, None, started)
+    assert completion_candidate(recent | {"active_job": False}, None, started)
+    fault = recent | {"last_sent_at": None, "faulty_count": 1}
+    assert preserve_open_baseline(fault, None, started)
+    assert completion_candidate(fault | {"active_job": False}, None, started)
+    historical = fault | {"created_date": "2026-01-01"}
+    assert not preserve_open_baseline(historical, None, started)
+    assert not completion_candidate(historical | {"active_job": False}, None, started)
