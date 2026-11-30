@@ -98,12 +98,23 @@ _WAIT_LOG = re.compile(r"Sleeping(?: early)? for (\d+)s .* on Get(?:Cdn)?FileReq
 
 @asynccontextmanager
 async def _idle_timeout(seconds):
-    async with asyncio.timeout(seconds) as deadline:
-        token = _active_idle.set((asyncio.current_task(), deadline, seconds))
-        try:
-            yield deadline
-        finally:
-            _active_idle.reset(token)
+    try:
+        async with asyncio.timeout(seconds) as deadline:
+            token = _active_idle.set((asyncio.current_task(), deadline, seconds))
+            try:
+                yield deadline
+            finally:
+                _active_idle.reset(token)
+    except TimeoutError as exc:
+        # asyncio.timeout converts only its own cancellation, not an external
+        # cancellation or a concurrent shutdown. Classify cleanup failures here
+        # instead of replacing CancelledError inside the protected operation.
+        cancellation = exc.__cause__
+        if isinstance(cancellation, asyncio.CancelledError):
+            failure = getattr(cancellation, "_video_cleanup_failure", None)
+            if failure is not None:
+                raise VideoDownloadCleanupFailed("Native iterator close failed") from failure
+        raise
 
 
 def _extend_idle_for_flood(seconds):
@@ -610,10 +621,10 @@ class NativeVideoIteratorOwner:
                 closing = asyncio.create_task(close())
                 try:
                     await _await_owned(closing)
-                except asyncio.CancelledError:
+                except asyncio.CancelledError as cancellation:
                     # _await_owned drains the child before propagating
-                    # cancellation. Inspect its outcome before the idle
-                    # context can turn cancellation into a retryable timeout.
+                    # cancellation. Carry its outcome to the timeout boundary
+                    # while unconditionally propagating cancellation itself.
                     if closing.done() and not closing.cancelled():
                         failure = closing.exception()
                         if failure is not None:
@@ -621,11 +632,8 @@ class NativeVideoIteratorOwner:
                                 type(failure), failure, failure.__traceback__,
                             ))
                             active = _active_idle.get()
-                            owner = asyncio.current_task()
-                            if (owner is not None and active is not None
-                                    and active[0] is owner and active[1].expired()
-                                    and owner.cancelling() == 1):
-                                raise VideoDownloadCleanupFailed("Native iterator close failed") from failure
+                            if active is not None and active[0] is asyncio.current_task():
+                                cancellation.__dict__["_video_cleanup_failure"] = failure
                     raise
                 except AttributeError as exc:
                     if getattr(exc, "name", None) == "_sender":

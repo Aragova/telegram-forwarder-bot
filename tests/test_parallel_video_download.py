@@ -1520,8 +1520,8 @@ def test_native_cdn_client_sender_is_owned_until_disconnect(stalled):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("idle", [True, False])
-def test_native_close_failure_during_cancellation_preserves_terminal_idle_error(idle):
+@pytest.mark.parametrize("mode", ["idle", "external", "both"])
+def test_native_close_failure_during_cancellation_preserves_terminal_idle_error(mode):
     from telethon.client.downloads import _DirectDownloadIter
 
     async def scenario():
@@ -1546,21 +1546,21 @@ def test_native_close_failure_during_cancellation_preserves_terminal_idle_error(
 
         stream = Client()._iter_download()
         async def close():
-            async with module._idle_timeout(0.02 if idle else 60):
+            async with module._idle_timeout(0.02 if mode != "external" else 60):
                 await stream.close()
 
         task = asyncio.create_task(close())
         try:
             await asyncio.wait_for(entered.wait(), 1)
-            if idle:
+            if mode != "external":
                 await asyncio.sleep(0.05)
-            else:
+            if mode != "idle":
                 task.cancel()
                 await asyncio.sleep(0)
             assert not task.done()
         finally:
             release.set()
-        if idle:
+        if mode == "idle":
             with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
                 await task
             assert isinstance(caught.value.__cause__, OSError)
