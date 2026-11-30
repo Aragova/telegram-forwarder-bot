@@ -236,3 +236,16 @@ def test_notification_loop_wakes_on_stop_and_does_not_admit_new_claim():
 
     asyncio.run(scenario(True))
     asyncio.run(scenario(False))
+
+
+def test_new_logical_fault_is_reported_even_if_another_recovers():
+    started = datetime(2026, 11, 30, 13, tzinfo=timezone.utc)
+    r = row(mode="video", faulty_count=1, fault_signature="changed")
+    old = {"last_sent_at": r["last_sent_at"], "faulty_count": 1,
+           "fault_signature": "old", "logical_faulty_count": 1,
+           "logical_fault_keys": ["video::1"]}
+    assert completion_candidate(r, old, started)
+    assert completion_kind(r, summary(completed=9, faulty=1, fault_keys=["video::2"]), old, started) == "errors"
+    assert completion_kind(r, summary(completed=9, faulty=1, fault_keys=["video::1"]), old, started) is None
+    old["logical_fault_keys"] = ["video::1", "video::2"]
+    assert completion_kind(r, summary(completed=9, faulty=1, fault_keys=["video::2"]), old, started) is None

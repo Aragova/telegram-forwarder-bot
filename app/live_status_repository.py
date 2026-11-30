@@ -25,14 +25,16 @@ CREATE TABLE IF NOT EXISTS live_status_rule_observations (
     logical_faulty_count BIGINT NOT NULL DEFAULT 0,
     fault_signature TEXT NOT NULL DEFAULT '',
     logical_total BIGINT NOT NULL DEFAULT 0,
-    logical_completed BIGINT NOT NULL DEFAULT 0
+    logical_completed BIGINT NOT NULL DEFAULT 0,
+    logical_fault_keys JSONB NULL
 );
 ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS logical_faulty_count BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS fault_signature TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS logical_total BIGINT NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS logical_completed BIGINT NOT NULL DEFAULT 0;
+    ADD COLUMN IF NOT EXISTS logical_completed BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS logical_fault_keys JSONB NULL;
 CREATE TABLE IF NOT EXISTS live_status_completion_events (
     id BIGSERIAL PRIMARY KEY,
     rule_id BIGINT NOT NULL,
@@ -123,7 +125,7 @@ def _metadata(conn):
         return [dict(row) for row in cur.fetchall()]
 
 
-def _summaries(repo, conn, ids):
+def _summaries(repo, conn, ids, *, include_fault_keys=False):
     if not ids:
         return {}
     result = {}
@@ -134,11 +136,13 @@ def _summaries(repo, conn, ids):
             first = next(group)
             items = repo._build_rule_logical_items_from_rows(
                 rule_id=int(rule_id), rows=chain((first,), group),
-                mode=first["mode"], compact=True,
+                mode=first["mode"], compact=True, include_identity=include_fault_keys,
             )
             # The canonical builder returns a list and the summary is eager.
             # Consume each group before advancing, without copying raw rows.
-            result[int(rule_id)] = repo._summarize_rule_logical_items(items)
+            result[int(rule_id)] = repo._summarize_rule_logical_items(
+                items, include_fault_keys=include_fault_keys,
+            )
     return result
 
 
@@ -284,10 +288,15 @@ def completion_kind(row, summary, previous, initialized_at):
         return "success"
     if state != "errors":
         return None
-    new_fault = (
-        _new_rule(row, initialized_at) if previous is None
-        else int(summary["faulty"]) > int(previous["logical_faulty_count"])
-    )
+    if previous is None:
+        new_fault = _new_rule(row, initialized_at)
+    elif previous.get("logical_fault_keys") is not None and "fault_keys" in summary:
+        # Membership, not just net count: a recovered item and a newly
+        # failed item may coexist in one observation interval.
+        new_fault = bool(set(summary["fault_keys"]) - set(previous["logical_fault_keys"]))
+    else:
+        # Upgrade from a count-only baseline without replaying old faults.
+        new_fault = int(summary["faulty"]) > int(previous["logical_faulty_count"])
     return "errors" if new_fault else None
 
 
@@ -338,9 +347,10 @@ def observe_completions(repo):
         baselines = {
             int(row["id"]) for row in rows
             if int(row["id"]) not in previous
+            or previous[int(row["id"])]["logical_fault_keys"] is None
             or row.get("fault_signature", "") != previous[int(row["id"])]["fault_signature"]
         }
-        summaries = _summaries(repo, conn, sorted(candidates | baselines))
+        summaries = _summaries(repo, conn, sorted(candidates | baselines), include_fault_keys=True)
         created = 0
         with conn.cursor() as cur:
             for row in rows:
@@ -373,30 +383,34 @@ def observe_completions(repo):
                     continue
                 if summary is not None:
                     logical_faults = int(summary["faulty"])
+                    fault_keys = summary["fault_keys"]
                 elif not row["faulty_count"]:
                     logical_faults = 0
+                    fault_keys = []
                 else:
                     logical_faults = int(old["logical_faulty_count"]) if old else 0
+                    fault_keys = old["logical_fault_keys"] if old else None
                 logical_total = int(summary["total"]) if summary is not None else int(old["logical_total"]) if old else 0
                 logical_completed = int(summary["completed"]) if summary is not None else int(old["logical_completed"]) if old else 0
                 new = (row["last_sent_at"], int(row["faulty_count"]), logical_faults,
-                       row["fault_signature"], logical_total, logical_completed)
+                       row["fault_signature"], logical_total, logical_completed, fault_keys)
                 fields = ("last_sent_at", "faulty_count", "logical_faulty_count",
-                          "fault_signature", "logical_total", "logical_completed")
+                          "fault_signature", "logical_total", "logical_completed", "logical_fault_keys")
                 if old and new == tuple(old[field] for field in fields):
                     continue
                 cur.execute("""
                     INSERT INTO live_status_rule_observations(
                         rule_id,last_sent_at,faulty_count,logical_faulty_count,
-                        fault_signature,logical_total,logical_completed)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s)
+                        fault_signature,logical_total,logical_completed,logical_fault_keys)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
                     ON CONFLICT(rule_id) DO UPDATE SET last_sent_at=EXCLUDED.last_sent_at,
                         faulty_count=EXCLUDED.faulty_count,
                         logical_faulty_count=EXCLUDED.logical_faulty_count,
                         fault_signature=EXCLUDED.fault_signature,
                         logical_total=EXCLUDED.logical_total,
-                        logical_completed=EXCLUDED.logical_completed
-                """, (rid, *new))
+                        logical_completed=EXCLUDED.logical_completed,
+                        logical_fault_keys=EXCLUDED.logical_fault_keys
+                """, (rid, *new[:-1], json.dumps(fault_keys) if fault_keys is not None else None))
         return created
 
 

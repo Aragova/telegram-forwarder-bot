@@ -3030,3 +3030,28 @@ def test_live_status_channel_lookup_is_single_row_even_with_legacy_duplicates(re
         rows = [r for r in _metadata(conn) if r["id"] == rule_id]
         assert len(rows) == 1
         assert rows[0]["source_title"] == rows[0]["target_title"] == "New"
+
+
+def test_live_status_detects_replaced_logical_failure_without_count_growth(repo):
+    from app.live_status_repository import observe_completions
+
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12, count=2)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='video',last_sent_at=NULL WHERE id=%s", (rule_id,))
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[1],))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[1],))
+    observe_completions(repo)
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind,payload FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            rows = cur.fetchall()
+            assert len(rows) == 1 and rows[0]["kind"] == "errors"
+            assert rows[0]["payload"]["faulty"] == 1
