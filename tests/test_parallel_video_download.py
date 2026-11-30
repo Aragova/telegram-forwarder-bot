@@ -1148,3 +1148,48 @@ def test_native_timeout_returns_borrowed_sender(data, tmp_path, monkeypatch):
     monkeypatch.setattr(module.settings, "video_download_parallel", False)
     monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
     asyncio.run(scenario())
+
+
+def test_slow_iterator_close_never_cancels_sender_return(monkeypatch, caplog):
+    from telethon.client.downloads import _DirectDownloadIter
+
+    async def scenario():
+        locked = asyncio.Lock()
+        await locked.acquire()
+        entered = asyncio.Event()
+        sender = object()
+        returned = []
+
+        class FakeClient:
+            async def _return_exported_sender(self, exported):
+                entered.set()
+                async with locked:
+                    returned.append(exported)
+
+        # Exercise Telethon's real close(), which clears _sender in finally
+        # even when returning the borrowed sender has been cancelled.
+        stream = object.__new__(_DirectDownloadIter)
+        stream.client = FakeClient()
+        stream._sender = sender
+        stream._exported = True
+        failures = []
+        task = asyncio.create_task(module._close_preserving_error(stream, None, failures))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.sleep(0.05)
+            assert "VIDEO_DOWNLOAD_ITERATOR_CLOSE_SLOW" in caplog.text
+            assert not task.done()
+            assert stream._sender is sender
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            locked.release()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert returned == [sender]
+        assert stream._sender is None
+        assert not failures
+
+    monkeypatch.setattr(module, "ITERATOR_CLOSE_WARN_SEC", 0.01)
+    asyncio.run(scenario())

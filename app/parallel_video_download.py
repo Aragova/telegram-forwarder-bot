@@ -27,7 +27,7 @@ COOLDOWN_SEC = 300
 PROBE_INTERVAL_SEC = 600
 CHUNK_IDLE_TIMEOUT_SEC = 90.0
 NATIVE_IDLE_TIMEOUT_SEC = 90.0
-ITERATOR_CLOSE_TIMEOUT_SEC = 30.0
+ITERATOR_CLOSE_WARN_SEC = 30.0
 RATE_ERRORS = (errors.FloodWaitError, TransportRateLimited)
 
 
@@ -167,8 +167,20 @@ class _RangeCleanupFailed(RuntimeError):
 
 async def _close_preserving_error(stream, failure, cleanup_errors):
     try:
-        async with asyncio.timeout(ITERATOR_CLOSE_TIMEOUT_SEC):
-            await stream.close()
+        # Telethon clears its _sender in close() even if cancellation
+        # interrupts _return_exported_sender. Never cancel that handoff.
+        closing = asyncio.ensure_future(stream.close())
+
+        def warn_slow_close():
+            if not closing.done():
+                logger.warning("VIDEO_DOWNLOAD_ITERATOR_CLOSE_SLOW | elapsed_sec=%s | action=await_sender_return",
+                               ITERATOR_CLOSE_WARN_SEC)
+
+        timer = asyncio.get_running_loop().call_later(ITERATOR_CLOSE_WARN_SEC, warn_slow_close)
+        try:
+            await _await_owned(closing)
+        finally:
+            timer.cancel()
     except Exception as exc:
         # Telethon 1.x may fail before _sender exists. Do not mask the
         # original initialization error by trying to return a missing sender.
