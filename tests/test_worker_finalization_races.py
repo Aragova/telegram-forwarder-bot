@@ -168,3 +168,74 @@ def test_setup_failure_releases_slot_and_heartbeat(monkeypatch):
         assert monitor_tasks[0].done()
 
     asyncio.run(check())
+
+
+def test_terminal_cleanup_persistence_recovery_never_downloads_again(monkeypatch):
+    from app.parallel_video_download import VideoDownloadCleanupFailed
+
+    class Repo:
+        def __init__(self):
+            self.actions = []
+            self.persist_calls = 0
+
+        def mark_job_processing(self, job_id, owner):
+            return True
+
+        def finalize_video_download_cleanup_failure(self, **kwargs):
+            self.persist_calls += 1
+            if self.persist_calls == 1:
+                raise ConnectionError("database unavailable")
+            return True
+
+        def finalize_owned_job(self, job_id, owner, action, *args):
+            self.actions.append((action, args))
+            if action == "defer_video_cleanup":
+                job["payload_json"]["terminal_video_cleanup_error"] = args[0]
+            return True
+
+        def get_delivery(self, delivery_id):
+            return {"status": "processing"}
+
+    class Limits:
+        def __init__(self, *args):
+            pass
+
+        def can_execute_admitted_job(self, tenant_id):
+            return True, None
+
+        def can_process_video(self, tenant_id):
+            return True, None
+
+    class Sender:
+        def __init__(self):
+            self.downloads = 0
+
+        async def execute_video_download_from_job(self, **kwargs):
+            self.downloads += 1
+            raise VideoDownloadCleanupFailed("cleanup failed")
+
+    async def no_receipt(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(runtime, "LimitService", Limits)
+    monkeypatch.setattr(runtime, "SubscriptionService", lambda repo: object())
+    monkeypatch.setattr(runtime, "UsageService", lambda repo: object())
+    monkeypatch.setattr(runtime, "existing_publication_key_for_job", no_receipt)
+    job = {"id": 919, "job_type": "video_download", "attempts": 0,
+           "payload_json": {"rule_id": 12, "delivery_id": 42, "message_id": 1,
+                            "source_channel": "-1001", "target_id": "-1002"}}
+    repo = Repo()
+    sender = Sender()
+
+    async def check():
+        for owner in ("first", "recovery"):
+            assert await runtime._process_job(
+                repo, sender, owner, "heavy", job,
+                policy=runtime.WorkerResourcePolicy(), state=runtime._InFlightState(),
+            )
+
+    asyncio.run(check())
+    assert sender.downloads == 1
+    assert repo.persist_calls == 2
+    assert repo.actions == [("defer_video_cleanup", ("cleanup failed", 30)),
+                            ("fail", ("cleanup failed",))]

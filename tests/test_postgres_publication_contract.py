@@ -2883,3 +2883,30 @@ def test_video_cleanup_failure_preserves_sent_and_logs_actual_post_once(repo):
     assert events[0]["post_id"] == unsent_before["post_id"]
     assert events[0]["status"] == "faulty"
     assert events[0]["tenant_id"] == 1
+
+
+def test_terminal_video_cleanup_deferral_is_fenced_and_does_not_consume_attempt(repo):
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO jobs(job_type,payload_json,queue,status,locked_by,attempts)
+                   VALUES ('video_download','{"delivery_id":42}'::jsonb,'heavy','processing','owner',2)
+                   RETURNING id"""
+            )
+            job_id = cur.fetchone()["id"]
+    try:
+        assert not repo.finalize_owned_job(job_id, "stale", "defer_video_cleanup", "cleanup failed", 30)
+        assert repo.finalize_owned_job(job_id, "owner", "defer_video_cleanup", "cleanup failed", 30)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status,attempts,locked_by,payload_json FROM jobs WHERE id=%s", (job_id,))
+                row = cur.fetchone()
+        assert row["status"] == "retry"
+        assert row["attempts"] == 2
+        assert row["locked_by"] is None
+        assert row["payload_json"]["terminal_video_cleanup_error"] == "cleanup failed"
+        assert row["payload_json"]["delivery_id"] == 42
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=%s", (job_id,))

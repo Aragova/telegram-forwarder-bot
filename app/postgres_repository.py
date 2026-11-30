@@ -8915,6 +8915,18 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 1 if action == "retry" else 0, max(1, int(delay_seconds)),
                 (error_text or "")[:1000], int(job_id), str(worker_id),
             )
+        elif action == "defer_video_cleanup":
+            sql = """
+                UPDATE jobs SET status = 'retry', lease_until = NULL, locked_by = NULL,
+                                run_at = NOW() + make_interval(secs => %s),
+                                error_text = %s, updated_at = NOW(),
+                                payload_json = jsonb_set(payload_json, '{terminal_video_cleanup_error}',
+                                                         to_jsonb(%s::text), true)
+                 WHERE id = %s AND status = 'processing' AND locked_by = %s
+                   AND job_type IN ('video_download', 'video_delivery')
+            """
+            error = (error_text or "")[:1000]
+            params = (max(1, int(delay_seconds)), error, error, int(job_id), str(worker_id))
         elif action == "fail":
             sql = """
                 UPDATE jobs SET status = 'failed', attempts = attempts + 1,

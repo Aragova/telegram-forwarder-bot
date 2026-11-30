@@ -534,12 +534,59 @@ async def _finish_unstarted_job(
     return bool(await asyncio.to_thread(method, job_id, error_text, delay))
 
 
+async def _settle_terminal_video_cleanup(
+    repo, *, job_id: int, worker_id: str, job_type: str, payload: dict,
+    tenant_id: int, error_text: str, finalization_started: Event,
+) -> None:
+    """Retry persistence only; a failed sender cleanup never authorizes another download."""
+    error_text = error_text or "Не удалось безопасно завершить скачивание видео"
+    try:
+        # A concurrent publication receipt takes precedence over a stale pre-send error.
+        key = await existing_publication_key_for_job(repo, job_type, payload, tenant_id)
+        if key is None:
+            await asyncio.to_thread(
+                repo.finalize_video_download_cleanup_failure,
+                delivery_id=int(payload["delivery_id"]), rule_id=int(payload["rule_id"]),
+                source_channel=str(payload["source_channel"]), target_id=str(payload["target_id"]),
+                target_thread_id=payload.get("target_thread_id"),
+                source_message_id=int(payload["message_id"]), error_text=error_text,
+            )
+            if await asyncio.to_thread(
+                _complete_job_if_delivery_already_sent, repo, job_id, payload,
+                stage="after_terminal_video_cleanup", worker_id=worker_id,
+                finalization_started=finalization_started,
+            ):
+                return
+            await _finish_owned_job(
+                repo, "fail", job_id, worker_id, error_text,
+                finalization_started=finalization_started,
+            )
+            return
+    except Exception:
+        logger.exception("VIDEO_CLEANUP_FAILURE_FINALIZATION_FAILED | job_id=%s", job_id)
+
+    # Durable owner-fenced marker and deferred job transition are one DB write.
+    # If even that write fails, retain ownership and retry the marker, never media.
+    while True:
+        try:
+            await _finish_owned_job(
+                repo, "defer_video_cleanup", job_id, worker_id, error_text, 30,
+                finalization_started=finalization_started,
+            )
+            return
+        except Exception:
+            logger.exception("VIDEO_CLEANUP_FAILURE_DEFER_FAILED | job_id=%s", job_id)
+            await asyncio.sleep(5)
+
+
 async def _process_job(repo, sender_service, worker_id: str, queue: str, job: dict, *, policy: WorkerResourcePolicy, state: _InFlightState) -> bool:
     job_id = int(job["id"])
     job_type = str(job["job_type"])
     payload = _safe_payload(job)
     payload.pop("job_id", None)
     payload.pop("tenant_id", None)
+    terminal_cleanup_error = payload.pop("terminal_video_cleanup_error", None)
+    terminal_cleanup_pending = job_type in {"video_download", "video_delivery"} and isinstance(terminal_cleanup_error, str)
     tenant_id = int(await asyncio.to_thread(
         getattr(repo, "get_rule_tenant_id", lambda _x: 1), int(payload.get("rule_id") or 0)
     ) or 1)
@@ -555,7 +602,7 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         limit_service.can_execute_admitted_job if job_type in DELIVERY_JOB_TYPES
         else limit_service.can_enqueue_job
     )
-    can_enqueue, enqueue_reason = (True, None) if reconcile_only else await asyncio.to_thread(admission_check, tenant_id)
+    can_enqueue, enqueue_reason = (True, None) if (reconcile_only or terminal_cleanup_pending) else await asyncio.to_thread(admission_check, tenant_id)
     if not can_enqueue:
         logger.warning("Worker блокирует выполнение job #%s tenant_id=%s: %s", job_id, tenant_id, enqueue_reason)
         if hasattr(repo, "create_billing_event"):
@@ -580,7 +627,7 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         await _finish_unstarted_job(repo, job_id, worker_id, "fail", enqueue_reason or "Подписка неактивна")
         return True
 
-    if not reconcile_only and str(job_type).startswith("video_"):
+    if not (reconcile_only or terminal_cleanup_pending) and str(job_type).startswith("video_"):
         can_video, video_reason = await asyncio.to_thread(limit_service.can_process_video, tenant_id)
         if not can_video:
             logger.warning("Видео не обработано: лимит тарифа tenant_id=%s reason=%s", tenant_id, video_reason or "unknown")
@@ -646,6 +693,8 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
             )
         )
         scope_token = enter_delivery_job(repo, job_type, int(payload.get("rule_id") or 0), job_id, worker_id)
+        if terminal_cleanup_pending and not reconcile_only:
+            raise VideoDownloadCleanupFailed(terminal_cleanup_error)
         # Late publication mappings may identify an already queued self-loop
         # echo. Suppress exact echoes before entering any Telegram RPC.
         if not reconcile_only and job_type in {"repost_single", "repost_album", "video_download", "video_process", "video_delivery", "video_send"}:
@@ -1037,6 +1086,13 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         return True
 
     except Exception as exc:
+        if isinstance(exc, VideoDownloadCleanupFailed) and job_type in {"video_download", "video_delivery"}:
+            await _settle_terminal_video_cleanup(
+                repo, job_id=job_id, worker_id=worker_id, job_type=job_type,
+                payload=payload, tenant_id=tenant_id, error_text=str(exc),
+                finalization_started=finalization_started,
+            )
+            return True
         if not finalization_started.is_set():
             try:
                 latest_key = await existing_publication_key_for_job(repo, job_type, payload, tenant_id)
