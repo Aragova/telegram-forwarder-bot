@@ -54,7 +54,9 @@ def test_rich_and_classic_callbacks_match_and_escape_routes():
     v = home_view(snapshot(r), running=False, forwarding_active=True)
     assert escape("<A>&") in v.rich_html
     assert "тема 12" in v.rich_html
-    assert "<tg-button-row" in v.rich_html
+    assert "<tg-button-row" not in v.rich_html
+    assert "<p>&#160;</p>" in v.rich_html
+    assert "№214" in v.rich_html
     callbacks = {b.callback_data for line in v.keyboard.inline_keyboard for b in line}
     assert "rule_card:214" in callbacks
     assert "dashboard_resume" in callbacks
@@ -189,19 +191,40 @@ def test_count_neutral_fault_replacement_is_a_candidate():
     assert completion_kind(r, summary(completed=9, faulty=1), old, started) == "errors"
 
 
-def test_auto_refresh_reuses_only_unchanged_summaries_with_bounded_age():
+def test_dashboard_refresh_staggers_expiry_and_prioritizes_dirty_rules():
     from datetime import timedelta
-    from app.live_status_repository import _reuse_summaries, LOGICAL_REFRESH_SECONDS
+    from app.live_status_repository import _summary_plan, _summary_key, DASHBOARD_REFRESH_SECONDS
 
     now = datetime.now(timezone.utc)
-    original = row(summary=summary(), fault_signature="a")
-    prior = {"rules": [original], "logical_read_at": now}
-    cached, stamp = _reuse_summaries(prior, [original], now + timedelta(seconds=30))
-    assert cached == {214: summary()} and stamp == now
-    changed = original | {"fault_signature": "b"}
-    assert _reuse_summaries(prior, [changed], now + timedelta(seconds=30))[0] == {}
-    assert _reuse_summaries(prior, [original], now + timedelta(seconds=LOGICAL_REFRESH_SECONDS))[0] == {}
-    assert _reuse_summaries(None, [original], now)[0] == {}
+    rows = [row(id=i, fault_signature="a") for i in range(40)]
+    cache, selected, pending = _summary_plan(None, rows, now, 16)
+    assert not cache and selected == list(range(16)) and pending == 24
+    cache = {i: {"key": _summary_key(rows[i]), "at": now, "summary": summary()}
+             for i in range(40)}
+    previous = {"summary_cache": cache}
+    changed = rows.copy()
+    changed[39] = changed[39] | {"fault_signature": "b"}
+    assert _summary_plan(previous, changed, now + timedelta(seconds=30), 16)[1:] == ([39], 0)
+    old_at = now - timedelta(seconds=DASHBOARD_REFRESH_SECONDS)
+    cache[3] = cache[3] | {"at": old_at}
+    assert _summary_plan(previous, rows, now, 16)[1:] == ([3], 0)
+    _, selected, pending = _summary_plan(previous, rows, now + timedelta(seconds=DASHBOARD_REFRESH_SECONDS), 16)
+    assert len(selected) == 16 and pending == 24 and selected[0] == 3
+    assert _summary_plan(previous, rows[:-1], now, 16)[0].keys() == set(range(39))
+
+
+def test_dashboard_errors_match_uncleared_count_and_unknown_totals_are_explicit():
+    r = row(state="waiting", summary=summary(faulty=8, pending=2))
+    s = snapshot(r) | {"uncleared_faulty": 0}
+    v = home_view(s, running=True, forwarding_active=True)
+    assert "Ошибки доставки: <b>0</b>" in v.text
+    assert "Посты с ошибками" not in v.text
+    assert any(btn.text == "⚠️ Ошибки · 0" for line in v.footer.inline_keyboard for btn in line)
+    partial = s | {"summary_missing": 1, "refresh_pending": 1}
+    v = home_view(partial, running=True, forwarding_active=True)
+    assert "Осталось отправить: <b>уточняется</b>" in v.text
+    assert v.refresh_delay == 5
+    assert rule_state(row(), None) == "checking"
 
 
 def test_notification_loop_wakes_on_stop_and_does_not_admit_new_claim():
@@ -470,3 +493,17 @@ def test_dashboard_callbacks_require_private_admin_chat():
         assert answer.await_count == 2
 
     asyncio.run(scenario())
+
+
+
+def test_completed_view_can_continue_bounded_loading_without_leaving_section():
+    pending = snapshot() | {"summary_missing": 40, "refresh_pending": 40}
+    view = completed_view(pending, 0)
+    assert "Данные уточняются" in view.text
+    assert any(b.text == "🔄 Обновить список" and b.callback_data == "dashboard_done:0"
+               for line in view.footer.inline_keyboard for b in line)
+    complete = snapshot(row(state="completed", summary=summary()))
+    view = completed_view(complete, 0)
+    assert "10 из 10" in view.text
+    assert all(b.text != "🔄 Обновить список"
+               for line in view.footer.inline_keyboard for b in line)
