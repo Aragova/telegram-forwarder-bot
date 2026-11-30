@@ -2790,3 +2790,97 @@ def test_local_video_staging_global_absence_probes_use_indexes(repo):
             finally:
                 cur.execute("ROLLBACK TO SAVEPOINT staging_plan")
                 cur.execute("RELEASE SAVEPOINT staging_plan")
+
+
+def test_live_status_completion_outbox_uses_committed_logical_state(repo):
+    from datetime import datetime, timezone
+    from app.live_status_repository import (
+        observe_completions, read_live_status, claim_notification, finish_notification,
+    )
+
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12, count=3)
+
+    def events():
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM live_status_completion_events WHERE rule_id=%s ORDER BY id",
+                    (rule_id,),
+                )
+                return list(cur.fetchall())
+
+    # Baseline an old, already completed album without historical spam.
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s",
+                        ("2026-01-01T00:00:00+00:00", rule_id))
+            cur.execute("UPDATE deliveries SET status='sent', sent_at=%s WHERE id=ANY(%s)",
+                        ("2026-01-01T00:00:00+00:00", ids))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    observe_completions(repo)
+    assert events() == []
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='pending',sent_at=NULL WHERE id=ANY(%s)", (ids,))
+            cur.execute("""
+                INSERT INTO jobs(job_type,payload_json,status,queue)
+                VALUES('repost_album',%s::jsonb,'processing','light') RETURNING id
+            """, (json.dumps({"rule_id": rule_id, "delivery_id": ids[0], "delivery_ids": ids}),))
+            job_id = cur.fetchone()["id"]
+    row = next(r for r in read_live_status(repo)["rules"] if r["id"] == rule_id)
+    assert row["summary"]["pending"] == 1
+    assert row["state"] == "processing"
+    now = datetime.now(timezone.utc).isoformat()
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s", (now, rule_id))
+            cur.execute("UPDATE deliveries SET status='sent',sent_at=%s WHERE id=ANY(%s)", (now, ids))
+    observe_completions(repo)
+    assert events() == []  # Sent deliveries alone do not prove the job finished.
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE jobs SET status='done' WHERE id=%s", (job_id,))
+    observe_completions(repo)
+    rows = events()
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "success"
+    assert rows[0]["payload"]["completed"] == rows[0]["payload"]["total"] == 1
+    assert repo.get_rule(rule_id).is_active is True
+
+    restarted = PostgresRepository()
+    try:
+        observe_completions(restarted)
+        assert len(events()) == 1
+    finally:
+        restarted.client.close_all_connections()
+
+    # A new attempt that ended ambiguously is never reported as completed.
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=ANY(%s)", (ids,))
+            cur.execute("UPDATE delivery_attempts SET status='failed_after_send' WHERE idempotency_key=%s", (key,))
+    observe_completions(repo)
+    assert len(events()) == 1
+    row = next(r for r in read_live_status(repo)["rules"] if r["id"] == rule_id)
+    assert row["state"] == "uncertain"
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE delivery_attempts SET status='failed_before_send' WHERE idempotency_key=%s", (key,))
+    observe_completions(repo)
+    rows = events()
+    assert len(rows) == 2 and rows[-1]["kind"] == "errors"
+    assert rows[-1]["payload"]["faulty"] == 1
+
+    # A crash after a durable send claim does not silently duplicate the alert.
+    event_id = rows[-1]["id"]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE live_status_completion_events SET send_status='sending',
+                    claimed_at=NOW()-INTERVAL '6 minutes' WHERE id=%s
+            """, (event_id,))
+    claimed = claim_notification(repo)
+    if claimed:
+        assert claimed["id"] != event_id
+        finish_notification(repo, claimed["id"], "pending")
+    assert events()[-1]["send_status"] == "uncertain"
