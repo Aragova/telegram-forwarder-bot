@@ -8613,7 +8613,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             item["payload_json"] = _safe_json_loads(item.get("payload_json"), {})
             return item
 
-    def lease_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30) -> list[dict]:
+    def lease_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30, *,
+                   exclude_job_types: list[str] | None = None) -> list[dict]:
         queue_name = (queue or "").strip().lower()
         with self.connect() as conn:
             with conn.cursor() as cur:
@@ -8623,6 +8624,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                         SELECT id
                         FROM jobs
                         WHERE queue = %s
+                          AND NOT (job_type = ANY(%s::text[]))
                           AND status IN ('pending', 'retry')
                           AND run_at <= NOW()
                           AND (lease_until IS NULL OR lease_until < NOW())
@@ -8639,7 +8641,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     WHERE j.id = picked.id
                     RETURNING j.*
                     """,
-                    (queue_name, max(1, int(limit)), worker_id, max(1, int(lease_seconds))),
+                    (queue_name, list(exclude_job_types or ()), max(1, int(limit)),
+                     worker_id, max(1, int(lease_seconds))),
                 )
                 rows = cur.fetchall() or []
             conn.commit()
@@ -8652,6 +8655,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         worker_id: str,
         limit: int = 1,
         lease_seconds: int = 30,
+        *,
+        exclude_job_types: list[str] | None = None,
     ) -> list[dict]:
         queue_name = (queue or "").strip().lower()
         with self.connect() as conn:
@@ -8663,6 +8668,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                         FROM jobs j
                         WHERE j.queue = %s
                           AND {_JOB_TENANT_SQL} = %s
+                          AND NOT (j.job_type = ANY(%s::text[]))
                           AND j.status IN ('pending', 'retry')
                           AND j.run_at <= NOW()
                           AND (j.lease_until IS NULL OR j.lease_until < NOW())
@@ -8682,6 +8688,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     (
                         queue_name,
                         int(tenant_id),
+                        list(exclude_job_types or ()),
                         max(1, int(limit)),
                         worker_id,
                         max(1, int(lease_seconds)),
@@ -8691,7 +8698,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
         return [dict(r) for r in rows]
 
-    def lease_fair_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30) -> list[dict]:
+    def lease_fair_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30, *,
+                        exclude_job_types: list[str] | None = None) -> list[dict]:
         queue_name = (queue or "").strip().lower()
         target_limit = max(1, int(limit))
         fair_service = TenantFairnessService(self)
@@ -8730,21 +8738,37 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 break
 
             candidates.sort(key=lambda item: (-item[0], item[1]))
-            selected_tenant = int(candidates[0][1])
-            batch = self.lease_jobs_for_tenant(
-                selected_tenant,
-                queue_name,
-                worker_id,
-                limit=1,
-                lease_seconds=lease_seconds,
-            )
-            if not batch:
-                # tenant мог быть перехвачен конкурентным worker; пробуем следующий слот
-                continue
-            leased.extend(batch)
-            picked_tenant_ids.add(selected_tenant)
+            # The highest-scoring tenant may only have saturated stages.
+            # Try other tenants instead of hiding eligible downstream work.
+            for _, selected_tenant in candidates:
+                kwargs = {"exclude_job_types": exclude_job_types} if exclude_job_types else {}
+                batch = self.lease_jobs_for_tenant(
+                    selected_tenant, queue_name, worker_id,
+                    limit=1, lease_seconds=lease_seconds, **kwargs,
+                )
+                if batch:
+                    leased.extend(batch)
+                    picked_tenant_ids.add(selected_tenant)
+                    break
+            else:
+                break
 
         return leased
+
+    def lease_stage_aware_job(self, worker_id: str, exclude_job_types: list[str]) -> list[dict]:
+        """Lease one heavy job from currently admissible stages, atomically in SQL."""
+        try:
+            return self.lease_fair_jobs(
+                "heavy", worker_id, limit=1, lease_seconds=30,
+                exclude_job_types=exclude_job_types,
+            )
+        except Exception:
+            logger.exception("HEAVY_STAGE_FAIR_LEASE_FAILED")
+            # Preserve the stage filter on the fallback as well.
+            return self.lease_jobs(
+                "heavy", worker_id, limit=1, lease_seconds=30,
+                exclude_job_types=exclude_job_types,
+            )
 
     def mark_job_processing(self, job_id: int, worker_id: str) -> bool:
         with self.connect() as conn:

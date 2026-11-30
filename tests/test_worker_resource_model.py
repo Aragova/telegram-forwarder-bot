@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from app.scheduler_runtime import scheduler_tick
 from app.worker_load_service import build_worker_load_snapshot
 from app.worker_resource_policy import WorkerResourcePolicy
-from app.worker_runtime import _InFlightState, _can_start_job, _run_one_job, compute_retry_delay_seconds, run_heavy_worker
+from app.worker_runtime import _InFlightState, _can_start_job, _excluded_heavy_types, _run_one_job, compute_retry_delay_seconds, run_heavy_worker
 
 
 class _Rule:
@@ -311,3 +311,31 @@ def test_heavy_saturation_does_not_block_light_path() -> None:
 
     assert tick["created"] >= 1
     assert any(job["job_type"] == "repost_single" for job in repo.jobs.values())
+
+
+def test_parallel_download_reserves_processing_and_send_capacity():
+    policy = WorkerResourcePolicy()
+    assert policy.heavy_download_max_concurrency == 2
+    assert policy.heavy_max_concurrency == 4
+    excluded = _excluded_heavy_types(["video_download", "video_download"], policy)
+    assert "video_download" in excluded
+    assert "video_delivery" in excluded
+    assert "video_process" not in excluded
+    assert "video_send" not in excluded
+
+
+def test_three_download_slots_and_downstream_backpressure():
+    policy = WorkerResourcePolicy(heavy_max_concurrency=5, heavy_download_max_concurrency=3)
+    assert "video_download" not in _excluded_heavy_types(["video_download"] * 2, policy)
+    excluded = _excluded_heavy_types(["video_download"] * 3, policy)
+    assert "video_download" in excluded
+    assert "video_process" not in excluded
+    assert "video_send" not in excluded
+    assert "video_download" in _excluded_heavy_types([], policy, buffered=4)
+    assert "video_send" not in _excluded_heavy_types([], policy, buffered=4)
+
+
+def test_legacy_video_reserves_all_three_stages():
+    excluded = _excluded_heavy_types(["video_delivery"], WorkerResourcePolicy())
+    assert "video_download" not in excluded
+    assert {"video_process", "video_send", "video_delivery"} <= set(excluded)

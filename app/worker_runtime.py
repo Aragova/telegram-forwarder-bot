@@ -458,11 +458,12 @@ def _can_start_job(queue: str, job_type: str, state: _InFlightState, policy: Wor
         return False, "Heavy worker достиг лимита concurrency"
 
     stage = _heavy_stage_key(job_type)
-    if stage == "download" and state.heavy_download_active >= int(policy.heavy_download_max_concurrency):
+    legacy = job_type == "video_delivery"
+    if (legacy or stage == "download") and state.heavy_download_active >= int(policy.heavy_download_max_concurrency):
         return False, "Heavy download stage достиг лимита concurrency"
-    if stage == "process" and state.heavy_process_active >= int(policy.heavy_process_max_concurrency):
+    if (legacy or stage == "process") and state.heavy_process_active >= int(policy.heavy_process_max_concurrency):
         return False, "Heavy process stage достиг лимита concurrency"
-    if stage == "send" and state.heavy_send_active >= int(policy.heavy_send_max_concurrency):
+    if (legacy or stage == "send") and state.heavy_send_active >= int(policy.heavy_send_max_concurrency):
         return False, "Heavy send stage достиг лимита concurrency"
     return True, None
 
@@ -473,11 +474,12 @@ def _inc_in_flight(queue: str, job_type: str, state: _InFlightState) -> None:
         return
     state.heavy_active += 1
     stage = _heavy_stage_key(job_type)
-    if stage == "download":
+    legacy = job_type == "video_delivery"
+    if legacy or stage == "download":
         state.heavy_download_active += 1
-    elif stage == "process":
+    if legacy or stage == "process":
         state.heavy_process_active += 1
-    elif stage == "send":
+    if legacy or stage == "send":
         state.heavy_send_active += 1
 
 
@@ -487,12 +489,29 @@ def _dec_in_flight(queue: str, job_type: str, state: _InFlightState) -> None:
         return
     state.heavy_active = max(0, state.heavy_active - 1)
     stage = _heavy_stage_key(job_type)
-    if stage == "download":
+    legacy = job_type == "video_delivery"
+    if legacy or stage == "download":
         state.heavy_download_active = max(0, state.heavy_download_active - 1)
-    elif stage == "process":
+    if legacy or stage == "process":
         state.heavy_process_active = max(0, state.heavy_process_active - 1)
-    elif stage == "send":
+    if legacy or stage == "send":
         state.heavy_send_active = max(0, state.heavy_send_active - 1)
+
+
+def _excluded_heavy_types(job_types, policy: WorkerResourcePolicy, buffered: int = 0) -> list[str]:
+    """Reserve capacity from lease through final cleanup, not just processing."""
+    reserved = _InFlightState()
+    for job_type in job_types:
+        _inc_in_flight("heavy", job_type, reserved)
+    excluded = {
+        job_type for job_type in _HEAVY_STAGE_TYPES
+        if not _can_start_job("heavy", job_type, reserved, policy)[0]
+    }
+    # Count incoming downloads before their downstream rows exist. Never
+    # throttle processing or sending because of download backpressure.
+    if buffered + reserved.heavy_download_active >= policy.heavy_video_buffer_limit:
+        excluded.add("video_download")
+    return sorted(excluded)
 
 
 async def _finish_unstarted_job(
@@ -588,16 +607,21 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
     can_start, reason = _can_start_job(queue, job_type, state, policy)
     if not can_start:
         logger.warning("%s | queue=%s | job_id=%s | job_type=%s", reason, queue, job_id, job_type)
-        attempts = int(job.get("attempts") or 0) + 1
-        delay = compute_retry_delay_seconds(queue, attempts, job_type, policy)
-        await _finish_unstarted_job(repo, job_id, worker_id, "retry", reason or "Лимит concurrency", delay)
+        await _finish_unstarted_job(repo, job_id, worker_id, "defer", reason or "Лимит concurrency", 5)
         return True
 
-    marked = await asyncio.to_thread(repo.mark_job_processing, job_id, worker_id)
+    # No await between checking and reserving capacity: DB latency must
+    # not let concurrent admissions oversubscribe a stage.
+    _inc_in_flight(queue, job_type, state)
+    try:
+        marked = await asyncio.to_thread(repo.mark_job_processing, job_id, worker_id)
+    except BaseException:
+        _dec_in_flight(queue, job_type, state)
+        raise
     if not marked:
+        _dec_in_flight(queue, job_type, state)
         return False
 
-    _inc_in_flight(queue, job_type, state)
     started_at = time.perf_counter()
 
     logger.info("JOB PROCESSING | %s обрабатывает задачу #%s (%s)", worker_id, job_id, job_type)
@@ -1076,6 +1100,7 @@ async def _run_one_job(repo, sender_service, worker_id: str, queue: str, *, poli
 async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, policy: WorkerResourcePolicy, stop_event: asyncio.Event | None = None) -> None:
     state = _InFlightState()
     in_flight: set[asyncio.Task] = set()
+    reservations: dict[asyncio.Task, str] = {}
     queue_limit = int(policy.light_max_concurrency if queue == "light" else policy.heavy_max_concurrency)
 
     logger.info("%s worker запущен: %s | max_concurrency=%s", queue.capitalize(), worker_id, queue_limit)
@@ -1136,7 +1161,14 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
             leased: list[dict[str, Any]] = []
             # Unique per batch: an old async attempt can never impersonate a new lease.
             lease_owner = f"{worker_id}:{uuid4().hex}"
-            if hasattr(repo, "lease_fair_jobs"):
+            stage_lease = getattr(repo, "lease_stage_aware_job", None)
+            if queue == "heavy" and callable(stage_lease):
+                excluded = _excluded_heavy_types(
+                    (kind for task, kind in reservations.items() if not task.done()),
+                    policy, load.buffered_video_jobs,
+                )
+                leased = await asyncio.to_thread(stage_lease, lease_owner, excluded)
+            elif hasattr(repo, "lease_fair_jobs"):
                 try:
                     leased = await asyncio.to_thread(repo.lease_fair_jobs, queue, lease_owner, lease_limit, 30)
                 except Exception as exc:
@@ -1168,7 +1200,13 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
                 logger.info("JOB LEASED | %s взял задачу #%s (%s)", worker_id, int(job["id"]), str(job["job_type"]))
                 task = asyncio.create_task(_process_job(repo, sender_service, lease_owner, queue, job, policy=policy, state=state))
                 in_flight.add(task)
-                task.add_done_callback(lambda t: in_flight.discard(t))
+                reservations[task] = str(job["job_type"])
+
+                def forget(done):
+                    in_flight.discard(done)
+                    reservations.pop(done, None)
+
+                task.add_done_callback(forget)
 
     except asyncio.CancelledError:
         logger.info("Worker получил сигнал отмены | queue=%s | worker_id=%s", queue, worker_id)

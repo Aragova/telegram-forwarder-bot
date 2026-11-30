@@ -1035,3 +1035,64 @@ def test_many_cancellations_drain_without_recursion():
         assert owner.done() and not owner.cancelled()
 
     asyncio.run(scenario())
+
+
+def test_stalled_range_times_out_releases_dc_and_cleans_file(data, tmp_path, monkeypatch):
+    async def scenario():
+        raw = Raw(data)
+        original = raw.iter_download
+
+        def stalled(*args, **kwargs):
+            stream = original(*args, **kwargs)
+
+            class Stall:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    await asyncio.Event().wait()
+
+                async def close(self):
+                    await stream.close()
+
+            return Stall()
+
+        raw.iter_download = stalled
+        profiles = {}
+        path = tmp_path / "stalled.mp4"
+        with pytest.raises(module.VideoDownloadStalled):
+            await asyncio.wait_for(module.download_source_video(
+                raw, message(len(data)), file=str(path),
+                progress_callback=None, profiles=profiles,
+            ), 2)
+        assert not list(tmp_path.iterdir())
+        assert all(stream.closed for stream in raw.streams)
+        assert profiles[2].users == 0
+        assert not profiles[2].lock.locked()
+        assert profiles[2].streams == 1
+        raw.download_media.assert_not_awaited()
+
+    monkeypatch.setattr(module, "CHUNK_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())
+
+
+def test_native_stall_after_progress_cleans_owned_file(data, tmp_path, monkeypatch):
+    async def scenario():
+        raw = Raw(data)
+
+        async def stalled(message, *, file, progress_callback):
+            Path(file).write_bytes(data[:1])
+            progress_callback(1, len(data))
+            await asyncio.Event().wait()
+
+        raw.download_media.side_effect = stalled
+        with pytest.raises(module.VideoDownloadStalled):
+            await asyncio.wait_for(module.download_source_video(
+                raw, message(len(data)), file=str(tmp_path / "stalled.mp4"),
+                progress_callback=None,
+            ), 2)
+        assert not list(tmp_path.iterdir())
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", False)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())

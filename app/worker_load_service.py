@@ -23,6 +23,7 @@ class WorkerLoadSnapshot:
     retry_storm_warning: bool
     heavy_soft_limit_exceeded: bool
     heavy_hard_limit_exceeded: bool
+    buffered_video_jobs: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -40,6 +41,7 @@ class WorkerLoadSnapshot:
             "retry_storm_warning": self.retry_storm_warning,
             "heavy_soft_limit_exceeded": self.heavy_soft_limit_exceeded,
             "heavy_hard_limit_exceeded": self.heavy_hard_limit_exceeded,
+            "buffered_video_jobs": self.buffered_video_jobs,
         }
 
 
@@ -95,6 +97,12 @@ def build_worker_load_snapshot(repo, policy: WorkerResourcePolicy) -> WorkerLoad
     pending_video_process = int((stage_counts.get("video_process", {}) or {}).get("pending", 0) or 0)
     pending_video_send = int((stage_counts.get("video_send", {}) or {}).get("pending", 0) or 0)
 
+    buffered_video_jobs = sum(
+        _safe_int(stage_counts.get(stage, {}), status)
+        for stage in ("video_process", "video_send")
+        for status in ("pending", "retry", "leased", "processing")
+    ) if isinstance(stage_counts, dict) else 0
+
     heavy_soft = heavy_pending >= int(policy.backlog_soft_limit_heavy)
     heavy_hard = heavy_pending >= int(policy.backlog_hard_limit_heavy)
     retry_storm = heavy_retry >= int(policy.max_heavy_retries_in_flight)
@@ -120,4 +128,5 @@ def build_worker_load_snapshot(repo, policy: WorkerResourcePolicy) -> WorkerLoad
         retry_storm_warning=retry_storm,
         heavy_soft_limit_exceeded=heavy_soft,
         heavy_hard_limit_exceeded=heavy_hard,
+        buffered_video_jobs=buffered_video_jobs,
     )

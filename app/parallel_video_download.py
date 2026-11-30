@@ -25,6 +25,9 @@ MIN_PARALLEL_BYTES = 32 * 1024 * 1024
 WINDOW_PARTS = 64  # 32 MiB; at most four outstanding requests.
 COOLDOWN_SEC = 300
 PROBE_INTERVAL_SEC = 600
+CHUNK_IDLE_TIMEOUT_SEC = 90.0
+NATIVE_IDLE_TIMEOUT_SEC = 90.0
+ITERATOR_CLOSE_TIMEOUT_SEC = 30.0
 RATE_ERRORS = (errors.FloodWaitError, TransportRateLimited)
 
 
@@ -154,13 +157,18 @@ def _ranges(first: int, stop: int, streams: int):
     ]
 
 
+class VideoDownloadStalled(TimeoutError):
+    """No new Telegram data within the bounded read interval."""
+
+
 class _RangeCleanupFailed(RuntimeError):
     """A failed close must not authorize fallback to another download."""
 
 
 async def _close_preserving_error(stream, failure, cleanup_errors):
     try:
-        await stream.close()
+        async with asyncio.timeout(ITERATOR_CLOSE_TIMEOUT_SEC):
+            await stream.close()
     except Exception as exc:
         # Telethon 1.x may fail before _sender exists. Do not mask the
         # original initialization error by trying to return a missing sender.
@@ -323,7 +331,12 @@ async def _read_range(client, document, writer: _DownloadWriter, first: int, sto
         # Telethon request or its internal exported-sender cleanup.
         while offset < end and not stopped.is_set():
             try:
-                chunk = await anext(iterator)
+                async with asyncio.timeout(CHUNK_IDLE_TIMEOUT_SEC):
+                    chunk = await anext(iterator)
+            except TimeoutError as exc:
+                logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon | offset=%s | timeout_sec=%s",
+                               offset, CHUNK_IDLE_TIMEOUT_SEC)
+                raise VideoDownloadStalled("Таймаут получения фрагмента видео") from exc
             except StopAsyncIteration:
                 break
             if stopped.is_set():
@@ -455,7 +468,25 @@ async def _download_windows(client, document, writer, profile, waits):
 
 async def _download_legacy(client, message, output, progress_callback):
     staging = await _file_io(output.prepare_legacy)
-    result = await client.download_media(message, file=staging, progress_callback=progress_callback)
+    loop = asyncio.get_running_loop()
+    high_water = 0
+    deadline = asyncio.timeout(NATIVE_IDLE_TIMEOUT_SEC)
+
+    def report(current, total):
+        nonlocal high_water
+        if current > high_water:
+            high_water = current
+            deadline.reschedule(loop.time() + NATIVE_IDLE_TIMEOUT_SEC)
+        if progress_callback is not None:
+            progress_callback(current, total)
+
+    try:
+        async with deadline:
+            result = await client.download_media(message, file=staging, progress_callback=report)
+    except TimeoutError as exc:
+        logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon_native | bytes=%s | timeout_sec=%s",
+                       high_water, NATIVE_IDLE_TIMEOUT_SEC)
+        raise VideoDownloadStalled("Нет прогресса скачивания видео через Telethon") from exc
     if result is None:
         return False
     if Path(result) != Path(staging):
@@ -597,6 +628,13 @@ async def _download_profiled(client, message, document, file, progress_callback,
             return await _download_atomic(client, message, document, Path(file), progress_callback, profile, waits)
         except RATE_ERRORS as exc:
             waits.explicit_seconds = max(waits.explicit_seconds, _wait_seconds(exc))
+            raise
+        except VideoDownloadStalled:
+            # Retry later at a conservative stream count; never start another
+            # transfer before this owned transaction and its ranges settle.
+            profile.streams = 1
+            profile.next_probe_at = 0.0
+            profile.cooldown_until = max(profile.cooldown_until, time.monotonic() + COOLDOWN_SEC)
             raise
         finally:
             if waits.count or waits.explicit_seconds:
