@@ -430,6 +430,51 @@ def test_faulty_counter_and_clear_preserve_pending_publication_evidence(repo):
             assert ":rescan:" in archived["idempotency_key"] and archived["expired_at"] is not None
 
 
+def test_live_dashboard_bounded_batches_and_acknowledged_error_count(repo, monkeypatch):
+    from app import live_status_repository as live
+
+    seeded = [seed(repo, uuid4().int % 10**12) for _ in range(3)]
+    rule_ids = {item[1] for item in seeded}
+    real_metadata = live._metadata
+    real_summaries = live._summaries
+    scans = []
+
+    def metadata(conn):
+        return [r for r in real_metadata(conn) if r["id"] in rule_ids]
+
+    def track(repo, conn, ids, **kwargs):
+        scans.append(tuple(ids))
+        return real_summaries(repo, conn, ids, **kwargs)
+
+    monkeypatch.setattr(live, "_metadata", metadata)
+    monkeypatch.setattr(live, "_summaries", track)
+    previous = None
+    for missing in (2, 1, 0):
+        previous = live.read_live_status(repo, previous=previous, max_rules=1)
+        assert previous["summary_missing"] == missing
+        assert previous["refresh_pending"] == missing
+        assert len(previous["summary_cache"]) == 3 - missing
+        assert previous["uncleared_faulty"] == repo.count_uncleared_faulty_deliveries()
+    assert len(scans) == 3 and all(len(ids) == 1 for ids in scans)
+    assert {ids[0] for ids in scans} == rule_ids
+    previous = live.read_live_status(repo, previous=previous, max_rules=1)
+    assert len(scans) == 3
+
+    key, rid, deliveries, _, _, _ = seeded[0]
+    baseline = previous["uncleared_faulty"]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='faulty',error_text='test failure' WHERE id=%s", (deliveries[0],))
+    previous = live.read_live_status(repo, previous=previous, max_rules=1)
+    assert scans[-1] == (rid,) and len(scans) == 4
+    assert previous["uncleared_faulty"] == baseline + 1
+    assert repo.clear_faulty_delivery_log(deliveries[0], admin_id=12345)
+    previous = live.read_live_status(repo, previous=previous, max_rules=1)
+    assert previous["uncleared_faulty"] == baseline
+    assert repo.get_delivery(deliveries[0])["status"] == "faulty"
+    assert len(scans) == 4
+
+
 def test_rescan_legacy_video_history_431_and_atomic_rebuild(repo, monkeypatch):
     _, rule_id, deliveries, source_ids, _, target = seed(repo, 131, count=3)
     with repo.connect() as conn:
