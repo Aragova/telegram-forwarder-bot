@@ -4,10 +4,11 @@ import logging
 import mimetypes
 from pathlib import Path
 
-from aiogram.types import FSInputFile, InputMediaDocument, InputMediaPhoto, InputMediaVideo
+from aiogram.types import InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramEntityTooLarge, TelegramRetryAfter
 
 from .config import settings
+from .local_bot_api_upload import local_upload_input
 from .send_intent import PublicationWriteUnavailable, authorize_next_album_member
 from .transport_policy import TransportRateLimited
 from . import sender_primitives as _sender_primitives
@@ -263,7 +264,7 @@ class SenderReuploadHelpers:
                 path = Path(file_path)
                 downloaded_paths.append(path)
 
-                input_file = FSInputFile(path)
+                input_file = await local_upload_input(self.owner.bot, path)
                 mime, _ = mimetypes.guess_type(path.name)
                 mime = (mime or "").lower()
 
@@ -490,7 +491,7 @@ class SenderReuploadHelpers:
 
             html_text = raw_text if caption_override is not None else _sender_primitives._prepare_html_text(raw_text)
             bot_entities = _sender_primitives._telethon_entities_to_bot(raw_entities) if caption_override is not None else None
-            input_file = FSInputFile(path)
+            input_file = await local_upload_input(self.owner.bot, path)
 
             logger.info("REUPLOAD_MESSAGE | BOTAPI_MEDIA_FALLBACK | START | mime=%s", mime)
 

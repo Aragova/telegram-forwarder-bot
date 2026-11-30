@@ -195,7 +195,7 @@ def test_album_telethon_send_receives_override_without_copy():
     assert owner.captured[0]["caption_override"] == caption
 
 
-def test_repost_sender_never_uses_copy_when_caption_active():
+def test_repost_caption_override_keeps_builder_guard_for_unsupported_media():
     source = Path("app/repost_single_delivery.py").read_text(encoding="utf-8")
     album = Path("app/repost_album_delivery.py").read_text(encoding="utf-8")
     for code in (source, album):

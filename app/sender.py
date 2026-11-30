@@ -2203,7 +2203,7 @@ class SenderService:
             idempotency_key=idempotency_key,
         )
 
-    async def _copy_single_via_bot(self, source_channel, target_id, message_id, target_thread_id):
+    async def _copy_single_via_bot(self, source_channel, target_id, message_id, target_thread_id, *, caption=None):
         from .sender_botapi_copy_helpers import SenderBotApiCopyHelpers
 
         return await SenderBotApiCopyHelpers(self).copy_single_via_bot(
@@ -2211,6 +2211,7 @@ class SenderService:
             target_id,
             message_id,
             target_thread_id,
+            **({"caption": caption} if caption is not None else {}),
         )
 
     async def _copy_album_via_bot(self, source_channel, target_id, message_ids, target_thread_id):
