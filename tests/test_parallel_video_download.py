@@ -1518,3 +1518,55 @@ def test_native_cdn_client_sender_is_owned_until_disconnect(stalled):
             module._native_iterators.reset(scope)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_native_close_failure_during_cancellation_preserves_terminal_idle_error(idle):
+    from telethon.client.downloads import _DirectDownloadIter
+
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class Base:
+            async def _return_exported_sender(self, exported):
+                entered.set()
+                await release.wait()
+                raise OSError("sender return failed")
+
+            def _iter_download(self):
+                stream = object.__new__(_DirectDownloadIter)
+                stream.client = self
+                stream._sender = object()
+                stream._exported = True
+                return stream
+
+        class Client(module.NativeVideoIteratorOwner, Base):
+            pass
+
+        stream = Client()._iter_download()
+        async def close():
+            async with module._idle_timeout(0.02 if idle else 60):
+                await stream.close()
+
+        task = asyncio.create_task(close())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            if idle:
+                await asyncio.sleep(0.05)
+            else:
+                task.cancel()
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        if idle:
+            with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
+                await task
+            assert isinstance(caught.value.__cause__, OSError)
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert stream._sender is None
+
+    asyncio.run(scenario())

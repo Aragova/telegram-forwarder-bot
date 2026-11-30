@@ -239,3 +239,36 @@ def test_terminal_cleanup_persistence_recovery_never_downloads_again(monkeypatch
     assert repo.persist_calls == 2
     assert repo.actions == [("defer_video_cleanup", ("cleanup failed", 30)),
                             ("fail", ("cleanup failed",))]
+
+
+def test_terminal_download_cleanup_defers_if_publication_appears_during_finalize(monkeypatch):
+    class Repo:
+        def __init__(self):
+            self.actions = []
+            self.receipt = False
+
+        def finalize_video_download_cleanup_failure(self, **kwargs):
+            self.receipt = True
+            return False
+
+        def get_delivery(self, delivery_id):
+            return {"status": "processing"}
+
+        def finalize_owned_job(self, job_id, owner, action, *args):
+            self.actions.append(action)
+            return True
+
+    repo = Repo()
+
+    async def lookup(repo, job_type, payload, tenant_id):
+        assert job_type == "video_send"
+        return "receipt" if repo.receipt else None
+
+    monkeypatch.setattr(runtime, "existing_publication_key_for_job", lookup)
+    asyncio.run(runtime._settle_terminal_video_cleanup(
+        repo, job_id=1, worker_id="owner", job_type="video_download",
+        payload={"delivery_id": 42, "rule_id": 12, "message_id": 1,
+                 "source_channel": "-1001", "target_id": "-1002"},
+        tenant_id=1, error_text="cleanup failed", finalization_started=Event(),
+    ))
+    assert repo.actions == ["defer_video_cleanup"]

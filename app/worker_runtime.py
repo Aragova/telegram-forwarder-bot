@@ -542,7 +542,7 @@ async def _settle_terminal_video_cleanup(
     error_text = error_text or "Не удалось безопасно завершить скачивание видео"
     try:
         # A concurrent publication receipt takes precedence over a stale pre-send error.
-        key = await existing_publication_key_for_job(repo, job_type, payload, tenant_id)
+        key = await existing_publication_key_for_job(repo, "video_send", payload, tenant_id)
         if key is None:
             await asyncio.to_thread(
                 repo.finalize_video_download_cleanup_failure,
@@ -557,11 +557,14 @@ async def _settle_terminal_video_cleanup(
                 finalization_started=finalization_started,
             ):
                 return
-            await _finish_owned_job(
-                repo, "fail", job_id, worker_id, error_text,
-                finalization_started=finalization_started,
-            )
-            return
+            # Receipt registration may have won the routing lock after the
+            # first lookup. Preserve the job for reconciliation in that case.
+            if await existing_publication_key_for_job(repo, "video_send", payload, tenant_id) is None:
+                await _finish_owned_job(
+                    repo, "fail", job_id, worker_id, error_text,
+                    finalization_started=finalization_started,
+                )
+                return
     except Exception:
         logger.exception("VIDEO_CLEANUP_FAILURE_FINALIZATION_FAILED | job_id=%s", job_id)
 
@@ -594,7 +597,9 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
     usage_service = UsageService(repo)
     limit_service = LimitService(repo, subscription_service, usage_service)
 
-    publication_key = await existing_publication_key_for_job(repo, job_type, payload, tenant_id)
+    publication_key = await existing_publication_key_for_job(
+        repo, "video_send" if terminal_cleanup_pending else job_type, payload, tenant_id,
+    )
     reconcile_only = publication_key is not None
     # Delivery jobs have already consumed quota at admission, including retries
     # and all stages of a video. Keep the subscription gate, not a second quota gate.

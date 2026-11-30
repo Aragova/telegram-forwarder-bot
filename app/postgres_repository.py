@@ -8082,6 +8082,12 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         with self.connect() as conn:
             with conn.cursor() as cur:
                 self._guard_current_delivery_job(cur, rule_id)
+                # The receipt registration/finalization paths take this same
+                # lock, including callers without a current delivery job.
+                cur.execute("SELECT rescan_owner_token FROM routing WHERE id=%s FOR UPDATE", (int(rule_id),))
+                route = cur.fetchone()
+                if not route or route["rescan_owner_token"] is not None:
+                    return False
                 cur.execute(
                     """
                     WITH changed AS (
@@ -8091,6 +8097,14 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                         FROM routing r
                         WHERE d.id = %s AND d.rule_id = %s AND r.id = d.rule_id
                           AND d.status IN ('pending', 'processing', 'failed')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM telegram_publication_receipts receipt
+                              JOIN delivery_attempts a ON a.idempotency_key = receipt.idempotency_key
+                              WHERE receipt.rule_id = d.rule_id
+                                AND receipt.delivery_ids @> ARRAY[d.id]::bigint[]
+                                AND receipt.published_ids IS NULL AND receipt.expired_at IS NULL
+                                AND a.status = 'accepted'
+                          )
                         RETURNING d.id, d.rule_id, d.post_id, r.tenant_id,
                                   r.source_id, r.source_thread_id, r.target_id, r.target_thread_id
                     )

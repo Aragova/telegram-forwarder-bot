@@ -607,8 +607,25 @@ class NativeVideoIteratorOwner:
         async def close_owned():
             close = original_close()
             if close is not None:
+                closing = asyncio.create_task(close())
                 try:
-                    await _await_owned(asyncio.create_task(close()))
+                    await _await_owned(closing)
+                except asyncio.CancelledError:
+                    # _await_owned drains the child before propagating
+                    # cancellation. Inspect its outcome before the idle
+                    # context can turn cancellation into a retryable timeout.
+                    if closing.done() and not closing.cancelled():
+                        failure = closing.exception()
+                        if failure is not None:
+                            logger.error("VIDEO_NATIVE_CLOSE_FAILED_DURING_CANCEL", exc_info=(
+                                type(failure), failure, failure.__traceback__,
+                            ))
+                            active = _active_idle.get()
+                            owner = asyncio.current_task()
+                            if (active is not None and active[0] is owner
+                                    and active[1].expired() and owner.cancelling() == 1):
+                                raise VideoDownloadCleanupFailed("Native iterator close failed") from failure
+                    raise
                 except AttributeError as exc:
                     if getattr(exc, "name", None) == "_sender":
                         raise

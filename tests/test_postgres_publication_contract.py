@@ -2910,3 +2910,22 @@ def test_terminal_video_cleanup_deferral_is_fenced_and_does_not_consume_attempt(
         with repo.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM jobs WHERE id=%s", (job_id,))
+
+
+def test_video_cleanup_failure_does_not_invalidate_accepted_publication_receipt(repo):
+    seeded = seed(repo, uuid4().int % 10**12)
+    key, rule_id, deliveries, source_ids, source, target = seeded
+    assert register(repo, seeded, [77])
+    delivery_id = deliveries[0]
+    before = repo.get_delivery(delivery_id)
+    assert not repo.finalize_video_download_cleanup_failure(
+        delivery_id=delivery_id, rule_id=rule_id, source_channel=source,
+        target_id=target, target_thread_id=None, source_message_id=source_ids[0],
+        error_text="stale cleanup failed",
+    )
+    assert repo.get_delivery(delivery_id) == before
+    assert not any(row["event_type"] == "video_processing_failed"
+                   for row in repo.get_audit_for_delivery(delivery_id))
+    repo.record_telegram_publication_mappings(123, int(target), [(77, 900)])
+    assert repo.finalize_publication_receipt(key, [900])
+    assert repo.get_delivery(delivery_id)["status"] == "sent"
