@@ -1869,22 +1869,22 @@ async def live_status_notification_loop(stop_event: asyncio.Event):
                 if not event:
                     break
                 if stop_event.is_set() or not runtime_ownership.can_poll:
-                    await run_db(live_status_repo.finish_notification, db, event["id"], "pending")
+                    await run_db(live_status_repo.finish_notification, db, event["id"], event["claim_token"], "pending")
                     return
-                if not await run_db(live_status_repo.begin_notification, db, event["id"]):
+                if not await run_db(live_status_repo.begin_notification, db, event["id"], event["claim_token"]):
                     continue
                 try:
                     outcome = await _send_live_status_until_stop(event, stop_event)
                 except asyncio.CancelledError:
                     await wait_for_db_task(asyncio.create_task(run_db(
-                        live_status_repo.finish_notification, db, event["id"], "uncertain",
+                        live_status_repo.finish_notification, db, event["id"], event["claim_token"], "uncertain",
                     )))
                     raise
                 except Exception:
                     logger.exception("LIVE_STATUS_NOTIFICATION_SEND_FAILED")
                     outcome = "uncertain"
                 await wait_for_db_task(asyncio.create_task(run_db(
-                    live_status_repo.finish_notification, db, event["id"], outcome,
+                    live_status_repo.finish_notification, db, event["id"], event["claim_token"], outcome,
                 )))
                 if outcome != "sent":
                     break

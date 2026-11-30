@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from itertools import chain, groupby
 import json
+from uuid import uuid4
 
 from app.delivery_job_fence import DELIVERY_JOB_TYPES
 
@@ -56,6 +57,8 @@ CREATE TABLE IF NOT EXISTS live_status_completion_events (
 -- Existing sending rows may already have reached Telegram; default TRUE is conservative.
 ALTER TABLE live_status_completion_events
     ADD COLUMN IF NOT EXISTS send_started BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE live_status_completion_events
+    ADD COLUMN IF NOT EXISTS claim_token TEXT NULL;
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_pending
     ON live_status_completion_events(id) WHERE send_status='pending';
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_sending
@@ -594,8 +597,12 @@ def claim_notification(repo):
     """Commit a claim before sending; do not blindly repeat an ambiguous send."""
     with repo.connect() as conn:
         with conn.cursor() as cur:
+            _ensure_settings(cur)
+            cur.execute("SELECT singleton FROM live_status_notification_settings WHERE singleton FOR UPDATE")
             cur.execute("""
-                UPDATE live_status_completion_events SET send_status='uncertain'
+                UPDATE live_status_completion_events
+                SET send_status=CASE WHEN send_started THEN 'uncertain' ELSE 'pending' END,
+                    claimed_at=NULL, claim_token=NULL
                 WHERE send_status='sending' AND claimed_at < NOW()-INTERVAL '5 minutes'
             """)
             cur.execute("""
@@ -612,15 +619,15 @@ def claim_notification(repo):
                     FOR UPDATE SKIP LOCKED LIMIT 1
                 )
                 UPDATE live_status_completion_events e
-                SET send_status='sending', claimed_at=NOW(), send_started=FALSE
+                SET send_status='sending', claimed_at=NOW(), send_started=FALSE, claim_token=%s
                 FROM candidate c WHERE e.id=c.id
-                RETURNING e.id,e.rule_id,e.kind,e.payload,e.created_at,e.send_status
-            """)
+                RETURNING e.id,e.rule_id,e.kind,e.payload,e.created_at,e.send_status,e.claim_token
+            """, (uuid4().hex,))
             row = cur.fetchone()
             return dict(row) if row else None
 
 
-def begin_notification(repo, event_id):
+def begin_notification(repo, event_id, claim_token):
     """Serialize send admission with category changes; do not hold locks over Telegram."""
     with repo.connect() as conn:
         with conn.cursor() as cur:
@@ -630,15 +637,15 @@ def begin_notification(repo, event_id):
                 UPDATE live_status_completion_events e SET send_started=TRUE
                 FROM live_status_notification_settings s
                 WHERE s.singleton AND e.id=%s AND e.send_status='sending'
-                  AND NOT e.send_started
+                  AND e.claim_token=%s AND NOT e.send_started
                   AND ((e.kind='success' AND s.success_enabled)
                     OR (e.kind='errors' AND s.errors_enabled))
                 RETURNING e.id
-            """, (event_id,))
+            """, (event_id, claim_token))
             return cur.fetchone() is not None
 
 
-def finish_notification(repo, event_id, outcome):
+def finish_notification(repo, event_id, claim_token, outcome):
     if outcome not in {"sent", "pending", "uncertain", "failed"}:
         raise ValueError("Invalid notification outcome")
     with repo.connect() as conn:
@@ -651,16 +658,16 @@ def finish_notification(repo, event_id, outcome):
                     UPDATE live_status_completion_events e
                     SET send_status=CASE WHEN (e.kind='success' AND s.success_enabled)
                         OR (e.kind='errors' AND s.errors_enabled) THEN 'pending' ELSE 'disabled' END,
-                        notified_at=NULL
+                        notified_at=NULL, claimed_at=NULL, claim_token=NULL
                     FROM live_status_notification_settings s
-                    WHERE s.singleton AND e.id=%s AND e.send_status='sending'
-                """, (event_id,))
+                    WHERE s.singleton AND e.id=%s AND e.send_status='sending' AND e.claim_token=%s
+                """, (event_id, claim_token))
             else:
                 cur.execute("""
                     UPDATE live_status_completion_events
                     SET send_status=%s, notified_at=CASE WHEN %s='sent' THEN NOW() ELSE NULL END
-                    WHERE id=%s AND send_status='sending'
-                """, (outcome, outcome, event_id))
+                    WHERE id=%s AND send_status='sending' AND claim_token=%s
+                """, (outcome, outcome, event_id, claim_token))
 
 
 def notification_failure_status(reason):

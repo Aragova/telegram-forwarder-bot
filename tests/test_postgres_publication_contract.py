@@ -2885,7 +2885,7 @@ def test_live_status_completion_outbox_uses_committed_logical_state(repo):
     claimed = claim_notification(repo)
     if claimed:
         assert claimed["id"] != event_id
-        finish_notification(repo, claimed["id"], "pending")
+        finish_notification(repo, claimed["id"], claimed["claim_token"], "pending")
     assert events()[-1]["send_status"] == "uncertain"
 
 
@@ -3257,31 +3257,72 @@ def test_live_status_disable_revokes_unstarted_claim_but_not_admitted_send(repo)
         with repo.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    INSERT INTO live_status_completion_events(rule_id,kind,payload,send_status,claimed_at,send_started)
-                    VALUES(-1,'success','{}','sending',NOW(),FALSE) RETURNING id
-                """)
-                return cur.fetchone()["id"]
+                    INSERT INTO live_status_completion_events(rule_id,kind,payload,send_status,claimed_at,send_started,claim_token)
+                    VALUES(-1,'success','{}','sending',NOW(),FALSE,%s) RETURNING id,claim_token
+                """, (uuid4().hex,))
+                return cur.fetchone()
 
-    def state(event_id):
+    def state(event):
         with repo.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT send_status FROM live_status_completion_events WHERE id=%s", (event_id,))
+                cur.execute("SELECT send_status FROM live_status_completion_events WHERE id=%s", (event["id"],))
                 return cur.fetchone()["send_status"]
 
     set_notification(repo, "success", True)
     unstarted, admitted = insert_claim(), insert_claim()
     try:
-        assert begin_notification(repo, admitted)
+        assert begin_notification(repo, admitted["id"], admitted["claim_token"])
         set_notification(repo, "success", False)
         assert state(unstarted) == "disabled"
         assert state(admitted) == "sending"
-        assert not begin_notification(repo, unstarted)
-        finish_notification(repo, admitted, "pending")
+        assert not begin_notification(repo, unstarted["id"], unstarted["claim_token"])
+        finish_notification(repo, admitted["id"], admitted["claim_token"], "pending")
         assert state(admitted) == "disabled"
         set_notification(repo, "success", True)
-        assert not begin_notification(repo, unstarted)
+        assert not begin_notification(repo, unstarted["id"], unstarted["claim_token"])
     finally:
         set_notification(repo, "success", True)
         with repo.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM live_status_completion_events WHERE id=ANY(%s)", ([unstarted, admitted],))
+                cur.execute("DELETE FROM live_status_completion_events WHERE id=ANY(%s)", ([unstarted["id"], admitted["id"]],))
+
+
+def test_live_status_recovers_unstarted_claim_and_fences_old_owner(repo):
+    from app.live_status_repository import (
+        begin_notification, claim_notification, finish_notification, set_notification,
+    )
+
+    # Negative IDs isolate ordering from other fixture events.
+    unstarted_id = -(uuid4().int % 10**12 + 10**12)
+    started_id = unstarted_id - 1
+    old_token = uuid4().hex
+    set_notification(repo, "success", True)
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                for event_id, started in ((unstarted_id, False), (started_id, True)):
+                    cur.execute("""
+                        INSERT INTO live_status_completion_events
+                        (id,rule_id,kind,payload,send_status,claimed_at,send_started,claim_token)
+                        VALUES(%s,-1,'success','{}','sending',NOW()-INTERVAL '6 minutes',%s,%s)
+                    """, (event_id, started, old_token))
+        event = claim_notification(repo)
+        assert event["id"] == unstarted_id
+        token = event["claim_token"]
+        assert token != old_token
+        assert not begin_notification(repo, unstarted_id, old_token)
+        finish_notification(repo, unstarted_id, old_token, "pending")
+        assert begin_notification(repo, unstarted_id, token)
+        finish_notification(repo, unstarted_id, token, "sent")
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id,send_status FROM live_status_completion_events WHERE id=ANY(%s)",
+                            ([unstarted_id, started_id],))
+                assert {r["id"]: r["send_status"] for r in cur.fetchall()} == {
+                    unstarted_id: "sent", started_id: "uncertain",
+                }
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM live_status_completion_events WHERE id=ANY(%s)",
+                            ([unstarted_id, started_id],))

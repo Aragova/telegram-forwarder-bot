@@ -122,7 +122,8 @@ class PostgresClient:
                              connect_timeout=5) as conn:
             with conn.cursor() as cur:
                 cur.execute("SET statement_timeout = 0")
-                cur.execute("SET lock_timeout = '2s'")
+                # Explicit maintenance only: concurrent DDL must be able to wait for old snapshots.
+                cur.execute("SET lock_timeout = 0")
             yield conn
 
     def close_thread_connection(self) -> None:

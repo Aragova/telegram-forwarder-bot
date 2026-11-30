@@ -364,12 +364,12 @@ def test_live_status_shutdown_cancels_stalled_send_and_records_uncertainty():
 
         async def run_db(fn, *args):
             if fn is repo.claim_notification:
-                return {"id": 42}
+                return {"id": 42, "claim_token": "claim-42"}
             if fn is repo.begin_notification:
                 return True
             if fn is repo.finish_notification:
                 assert cancelled.is_set()
-                finished.append(args[-2:])
+                finished.append(args[-3:])
 
         async def deliver(event):
             started.set()
@@ -386,6 +386,6 @@ def test_live_status_shutdown_cancels_stalled_send_and_records_uncertainty():
         await asyncio.wait_for(started.wait(), timeout=1)
         stop.set()
         await asyncio.wait_for(task, timeout=1)
-        assert finished == [(42, "uncertain")]
+        assert finished == [(42, "claim-42", "uncertain")]
 
     asyncio.run(scenario())
