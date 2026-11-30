@@ -263,12 +263,12 @@ def notification_view(event):
     v.line(f'📤 Получатель: {escape(_channel(p["target"], p.get("target_thread"), 120))}')
     v.line()
     v.line(f'📦 Всего постов: <b>{number(p["total"])}</b>')
-    v.line(f'✅ Опубликовано: <b>{number(p["completed"])}</b>')
+    v.line(f'✅ Завершено: <b>{number(p["completed"])}</b>')
     v.line(f'⚠️ С ошибками: <b>{number(p["faulty"])}</b>')
     v.line(f'🕒 Зафиксировано: {time_label(event["created_at"], full=True)}')
     v.line()
     if event["kind"] == "success":
-        v.line("На момент завершения все посты очереди были опубликованы. Правило остаётся включённым и ждёт новые посты.")
+        v.line("На момент завершения в очереди не осталось элементов к отправке. Правило остаётся включённым и ждёт новые посты.")
     else:
         v.line("Часть публикаций завершилась с ошибками или без подтверждения. Откройте правило и проверьте ошибки.")
         v.buttons(("⚠️ Посмотреть ошибки", "faulty_page:0", "danger"))

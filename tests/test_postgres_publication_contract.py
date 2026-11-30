@@ -3060,12 +3060,17 @@ def test_live_status_detects_replaced_logical_failure_without_count_growth(repo)
             assert rows[0]["payload"]["faulty"] == 1
 
 
-def test_live_status_reviewed_receipt_does_not_block_terminal_errors(repo):
+@pytest.mark.parametrize("anchorless", [False, True])
+def test_live_status_reviewed_receipt_does_not_block_terminal_errors(repo, anchorless):
     from app.live_status_repository import observe_completions, read_live_status
 
-    seeded = seed(repo, uuid4().int % 10**12)
+    seeded = seed(repo, uuid4().int % 10**12, count=2 if anchorless else 1)
     key, rule_id, ids, _, _, _ = seeded
-    assert register(repo, seeded, [901])
+    if anchorless:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE delivery_attempts SET delivery_id=0 WHERE idempotency_key=%s", (key,))
+    assert register(repo, seeded, [901, 902] if anchorless else [901])
     observe_completions(repo)
     with repo.connect() as conn:
         with conn.cursor() as cur:
@@ -3076,6 +3081,7 @@ def test_live_status_reviewed_receipt_does_not_block_terminal_errors(repo):
         with conn.cursor() as cur:
             cur.execute("UPDATE routing SET is_active=FALSE WHERE id=%s", (rule_id,))
     assert repo.acknowledge_expired_publication_receipt(key, operator="test", note="reviewed")
+    observe_completions(repo)
     with repo.connect() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE routing SET is_active=TRUE WHERE id=%s", (rule_id,))
@@ -3238,14 +3244,19 @@ def test_live_status_index_concurrent_migration_is_idempotent(repo):
         assert conn.autocommit
         with conn.cursor() as cur:
             cur.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_live_status_active_jobs_rule")
+    def index_state():
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                assert not conn.autocommit
+                cur.execute("""SELECT indexrelid AS oid,indisvalid FROM pg_index
+                    WHERE indexrelid=to_regclass('idx_live_status_active_jobs_rule')""")
+                return cur.fetchone()
+
     ensure_active_jobs_index(repo.client)
+    initial = index_state()
+    assert initial["indisvalid"]
     ensure_active_jobs_index(repo.client)
-    with repo.connect() as conn:
-        with conn.cursor() as cur:
-            assert not conn.autocommit
-            cur.execute("""SELECT indisvalid FROM pg_index
-                WHERE indexrelid=to_regclass('idx_live_status_active_jobs_rule')""")
-            assert cur.fetchone()["indisvalid"]
+    assert index_state() == initial
 
 
 def test_live_status_disable_revokes_unstarted_claim_but_not_admitted_send(repo):
@@ -3326,3 +3337,40 @@ def test_live_status_recovers_unstarted_claim_and_fences_old_owner(repo):
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM live_status_completion_events WHERE id=ANY(%s)",
                             ([unstarted_id, started_id],))
+
+
+def test_live_status_reopened_item_plus_new_post_reports_completion(repo):
+    from datetime import datetime, timezone
+    from app.live_status_repository import observe_completions
+
+    key, rule_id, ids, _, source, _ = seed(repo, uuid4().int % 10**12, count=2)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='video',last_sent_at='2026-01-01T00:00:00+00:00' WHERE id=%s", (rule_id,))
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=ANY(%s)", (ids,))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[-1],))
+            cur.execute("""INSERT INTO posts(message_id,source_channel,content_json,created_at)
+                           VALUES(2001,%s,'{"media_kind":"video"}','2026-11-30') RETURNING id""", (source,))
+            post_id = cur.fetchone()["id"]
+            cur.execute("""INSERT INTO deliveries(rule_id,post_id,status,created_at,tenant_id)
+                           VALUES(%s,%s,'pending','2026-11-30',1)""", (rule_id, post_id))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT reopened FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchone()["reopened"]
+            cur.execute("UPDATE deliveries SET status='sent' WHERE rule_id=%s", (rule_id,))
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s",
+                        (datetime.now(timezone.utc).isoformat(), rule_id))
+    observe_completions(repo)
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchall() == [{"kind": "success"}]
+            cur.execute("SELECT reopened FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
+            assert not cur.fetchone()["reopened"]

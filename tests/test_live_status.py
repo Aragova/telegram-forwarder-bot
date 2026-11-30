@@ -229,10 +229,20 @@ def test_notification_loop_wakes_on_stop_and_does_not_admit_new_claim():
               "run_db": db_call, "live_status_repo": repo, "db": object(), "logger": Mock()}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "bot.py", "exec"), ns)
         task = asyncio.create_task(ns["live_status_notification_loop"](stop))
-        await observed.wait()
-        stop.set()
-        await asyncio.wait_for(task, timeout=1)
-        assert db_call.await_count == (1 if stop_during_observe else 2)
+        observation = asyncio.create_task(observed.wait())
+        try:
+            done, _ = await asyncio.wait((task, observation), timeout=1, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                task.result()
+            assert observed.is_set(), "Live status observation did not start"
+            stop.set()
+            await asyncio.wait_for(task, timeout=1)
+            assert db_call.await_count == (1 if stop_during_observe else 2)
+        finally:
+            for pending in (task, observation):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, observation, return_exceptions=True)
 
     asyncio.run(scenario(True))
     asyncio.run(scenario(False))

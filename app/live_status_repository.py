@@ -41,7 +41,9 @@ ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS logical_fault_keys JSONB NULL,
     ADD COLUMN IF NOT EXISTS mode TEXT NULL,
     ADD COLUMN IF NOT EXISTS last_open_scan_key JSONB NULL,
-    ADD COLUMN IF NOT EXISTS last_open_scan_at TIMESTAMPTZ NULL;
+    ADD COLUMN IF NOT EXISTS last_open_scan_at TIMESTAMPTZ NULL,
+    ADD COLUMN IF NOT EXISTS logical_completed_keys JSONB NULL,
+    ADD COLUMN IF NOT EXISTS reopened BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS live_status_completion_events (
     id BIGSERIAL PRIMARY KEY,
     rule_id BIGINT NOT NULL,
@@ -127,7 +129,7 @@ SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
        faults.faulty_count, faults.fault_signature,
        EXISTS (
            SELECT 1 FROM delivery_attempts a
-           JOIN deliveries d ON d.id=a.delivery_id AND d.rule_id=a.rule_id
+           LEFT JOIN deliveries d ON d.id=a.delivery_id AND d.rule_id=a.rule_id
            LEFT JOIN telegram_publication_receipts pr ON pr.idempotency_key=a.idempotency_key
            WHERE a.rule_id=r.id AND a.status IN ('sending','accepted','failed_after_send')
              AND a.idempotency_key NOT LIKE 'archived:%%'
@@ -230,14 +232,23 @@ def _summaries(repo, conn, ids, *, include_fault_keys=False):
             )
             # The canonical builder returns a list and the summary is eager.
             # Consume each group before advancing, without copying raw rows.
-            result[int(rule_id)] = repo._summarize_rule_logical_items(
+            summary = repo._summarize_rule_logical_items(
                 items, include_fault_keys=include_fault_keys,
             )
+            if include_fault_keys:
+                summary["open_keys"] = sorted(item["logical_key"] for item in items if not item["is_done"])
+                summary["completed_keys"] = (
+                    sorted(item["logical_key"] for item in items)
+                    if summary["total"] == summary["completed"] else None
+                )
+            result[int(rule_id)] = summary
     for rule_id in ids:
         if int(rule_id) not in result:
             result[int(rule_id)] = repo._summarize_rule_logical_items(
                 [], include_fault_keys=include_fault_keys,
             )
+            if include_fault_keys:
+                result[int(rule_id)].update(open_keys=[], completed_keys=[])
     return result
 
 
@@ -382,7 +393,8 @@ def completion_kind(row, summary, previous, initialized_at):
             # is ordinary forwarding, not a new backlog completion.
             total = previous.get("logical_total", 0)
             done = previous.get("logical_completed", 0)
-            if total > 0 and summary["total"] == total + 1 and summary["completed"] == done + 1:
+            if (not previous.get("reopened") and total > 0
+                    and summary["total"] == total + 1 and summary["completed"] == done + 1):
                 return None
         return "success"
     if state != "errors":
@@ -437,6 +449,16 @@ def _skip_open_scan(row, old, now):
                 and 0 <= (now - stamp).total_seconds() < LOGICAL_REFRESH_SECONDS)
 
 
+def _needs_reopen_scan(row, old):
+    """Check actual logical identities only for a previously drained queue."""
+    return bool(
+        old and old["mode"] == row["mode"] and row["is_active"]
+        and not row["rescan_owner_token"] and not row["rescan_operation"]
+        and not old["reopened"] and old["logical_completed_keys"]
+        and (row["has_pending"] or row["has_processing"] or row["faulty_count"])
+    )
+
+
 def observe_completions(repo):
     """Observe committed terminal states and persist events and baselines atomically.
 
@@ -466,14 +488,21 @@ def observe_completions(repo):
             int(row["id"]) for row in rows
             if int(row["id"]) not in previous
             or previous[int(row["id"])]["logical_fault_keys"] is None
+            or (previous[int(row["id"])]["logical_completed_keys"] is None
+                and previous[int(row["id"])]["logical_total"] > 0
+                and previous[int(row["id"])]["logical_total"] == previous[int(row["id"])]["logical_completed"])
             or row["mode"] != previous[int(row["id"])]["mode"]
             or row.get("fault_signature", "") != previous[int(row["id"])]["fault_signature"]
         }
         now = datetime.now(timezone.utc)
         scan_ids = sorted(
             int(row["id"]) for row in rows
-            if int(row["id"]) in candidates | baselines
-            and not _skip_open_scan(row, previous.get(int(row["id"])), now)
+            if _needs_reopen_scan(row, previous.get(int(row["id"])))
+            or (int(row["id"]) in candidates | baselines
+                and not _skip_open_scan(row, previous.get(int(row["id"])), now)
+                and (row["is_active"] or int(row["id"]) not in previous
+                     or previous[int(row["id"])]["mode"] != row["mode"]
+                     or row["rescan_owner_token"] or row["rescan_operation"]))
         )
         summaries = _summaries(repo, conn, scan_ids, include_fault_keys=True) if scan_ids else {}
         created = 0
@@ -484,6 +513,13 @@ def observe_completions(repo):
                 mode_changed = old is not None and old["mode"] != row["mode"]
                 rescanning = bool(row["rescan_owner_token"] or row["rescan_operation"])
                 summary = summaries.get(rid)
+                if old is not None and not row["is_active"] and not mode_changed and not rescanning:
+                    # Preserve new evidence until the rule is resumed.
+                    continue
+                if _needs_reopen_scan(row, old) and summary is not None:
+                    if set(summary["open_keys"]).intersection(old["logical_completed_keys"]):
+                        cur.execute("UPDATE live_status_rule_observations SET reopened=TRUE WHERE rule_id=%s", (rid,))
+                        old["reopened"] = True
                 kind = (
                     completion_kind(row, summary, old, initialized_at)
                     if rid in candidates and summary is not None else None
@@ -538,17 +574,22 @@ def observe_completions(repo):
                 logical_total = int(summary["total"]) if summary is not None else int(old["logical_total"]) if old else 0
                 logical_completed = int(summary["completed"]) if summary is not None else int(old["logical_completed"]) if old else 0
                 baseline_sent = initialized_at.isoformat() if first_open else row["last_sent_at"]
+                completed_keys = (summary["completed_keys"] if summary is not None
+                                  else old["logical_completed_keys"] if old else None)
                 new = (baseline_sent, int(row["faulty_count"]), logical_faults,
-                       row["fault_signature"], logical_total, logical_completed, row["mode"], fault_keys)
+                       row["fault_signature"], logical_total, logical_completed, row["mode"],
+                       fault_keys, completed_keys, False)
                 fields = ("last_sent_at", "faulty_count", "logical_faulty_count",
-                          "fault_signature", "logical_total", "logical_completed", "mode", "logical_fault_keys")
+                          "fault_signature", "logical_total", "logical_completed", "mode",
+                          "logical_fault_keys", "logical_completed_keys", "reopened")
                 if old and new == tuple(old[field] for field in fields):
                     continue
                 cur.execute("""
                     INSERT INTO live_status_rule_observations(
                         rule_id,last_sent_at,faulty_count,logical_faulty_count,
-                        fault_signature,logical_total,logical_completed,mode,logical_fault_keys)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+                        fault_signature,logical_total,logical_completed,mode,logical_fault_keys,
+                        logical_completed_keys,reopened)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s)
                     ON CONFLICT(rule_id) DO UPDATE SET last_sent_at=EXCLUDED.last_sent_at,
                         faulty_count=EXCLUDED.faulty_count,
                         logical_faulty_count=EXCLUDED.logical_faulty_count,
@@ -556,8 +597,10 @@ def observe_completions(repo):
                         logical_total=EXCLUDED.logical_total,
                         logical_completed=EXCLUDED.logical_completed,
                         mode=EXCLUDED.mode,logical_fault_keys=EXCLUDED.logical_fault_keys,
+                        logical_completed_keys=EXCLUDED.logical_completed_keys,reopened=FALSE,
                         last_open_scan_key=NULL,last_open_scan_at=NULL
-                """, (rid, *new[:-1], json.dumps(fault_keys) if fault_keys is not None else None))
+                """, (rid, *new[:7], json.dumps(fault_keys) if fault_keys is not None else None,
+                      json.dumps(completed_keys) if completed_keys is not None else None, False))
         return created
 
 
