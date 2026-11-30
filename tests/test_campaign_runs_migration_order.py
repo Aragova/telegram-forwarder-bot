@@ -46,7 +46,6 @@ def test_campaign_runs_scheduled_post_index_created_only_after_alter(monkeypatch
     executed_sql: list[str] = []
 
     monkeypatch.setattr(repo.client, "execute_script", lambda sql: init_sql_payload.append(sql))
-    monkeypatch.setattr("app.live_status_repository.ensure_active_jobs_index", lambda client: None)
 
     @contextmanager
     def _fake_connect():

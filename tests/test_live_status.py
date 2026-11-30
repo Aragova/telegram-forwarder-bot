@@ -341,3 +341,51 @@ def test_dashboard_worker_recovers_after_transient_refresh_failure():
         assert tasks == {}
 
     asyncio.run(scenario())
+
+
+
+def test_live_status_shutdown_cancels_stalled_send_and_records_uncertainty():
+    import asyncio
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.runtime_utils import wait_for_db_task
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8"))
+    nodes = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+             and n.name in {"_send_live_status_until_stop", "live_status_notification_loop"}]
+
+    async def scenario():
+        stop, started, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        repo = SimpleNamespace(observe_completions=object(), claim_notification=object(),
+                               begin_notification=object(), finish_notification=object())
+        finished = []
+
+        async def run_db(fn, *args):
+            if fn is repo.claim_notification:
+                return {"id": 42}
+            if fn is repo.begin_notification:
+                return True
+            if fn is repo.finish_notification:
+                assert cancelled.is_set()
+                finished.append(args[-2:])
+
+        async def deliver(event):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        ns = {"asyncio": asyncio, "runtime_ownership": SimpleNamespace(can_poll=True),
+              "run_db": run_db, "live_status_repo": repo, "db": object(), "logger": Mock(),
+              "wait_for_db_task": wait_for_db_task, "_deliver_live_status_notification": deliver}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "bot.py", "exec"), ns)
+        task = asyncio.create_task(ns["live_status_notification_loop"](stop))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
+        assert finished == [(42, "uncertain")]
+
+    asyncio.run(scenario())

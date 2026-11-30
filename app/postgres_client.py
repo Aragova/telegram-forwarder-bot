@@ -121,7 +121,8 @@ class PostgresClient:
         with psycopg.connect(self.get_dsn(), autocommit=True, row_factory=dict_row,
                              connect_timeout=5) as conn:
             with conn.cursor() as cur:
-                cur.execute("SET statement_timeout = '60s'")
+                cur.execute("SET statement_timeout = 0")
+                cur.execute("SET lock_timeout = '2s'")
             yield conn
 
     def close_thread_connection(self) -> None:

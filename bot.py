@@ -1832,6 +1832,26 @@ async def _deliver_live_status_notification(event):
     return live_status_repo.notification_failure_status(result.reason)
 
 
+async def _send_live_status_until_stop(event, stop_event):
+    """Bound Telegram work, cancel and join it before persisting an unknown result."""
+    if stop_event.is_set():
+        return "pending"  # No send has started.
+    sending = asyncio.create_task(_deliver_live_status_notification(event))
+    stopping = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            (sending, stopping), timeout=20, return_when=asyncio.FIRST_COMPLETED,
+        )
+        if sending in done:
+            return sending.result()
+        return "uncertain"
+    finally:
+        for task in (sending, stopping):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(sending, stopping, return_exceptions=True)
+
+
 async def live_status_notification_loop(stop_event: asyncio.Event):
     """Observe committed DB states until the polling runtime signals shutdown."""
     while not stop_event.is_set() and runtime_ownership.can_poll:
@@ -1848,8 +1868,24 @@ async def live_status_notification_loop(stop_event: asyncio.Event):
                 event = await run_db(live_status_repo.claim_notification, db)
                 if not event:
                     break
-                outcome = await _deliver_live_status_notification(event)
-                await run_db(live_status_repo.finish_notification, db, event["id"], outcome)
+                if stop_event.is_set() or not runtime_ownership.can_poll:
+                    await run_db(live_status_repo.finish_notification, db, event["id"], "pending")
+                    return
+                if not await run_db(live_status_repo.begin_notification, db, event["id"]):
+                    continue
+                try:
+                    outcome = await _send_live_status_until_stop(event, stop_event)
+                except asyncio.CancelledError:
+                    await wait_for_db_task(asyncio.create_task(run_db(
+                        live_status_repo.finish_notification, db, event["id"], "uncertain",
+                    )))
+                    raise
+                except Exception:
+                    logger.exception("LIVE_STATUS_NOTIFICATION_SEND_FAILED")
+                    outcome = "uncertain"
+                await wait_for_db_task(asyncio.create_task(run_db(
+                    live_status_repo.finish_notification, db, event["id"], outcome,
+                )))
                 if outcome != "sent":
                     break
         except asyncio.CancelledError:

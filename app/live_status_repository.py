@@ -50,8 +50,12 @@ CREATE TABLE IF NOT EXISTS live_status_completion_events (
     send_status TEXT NOT NULL CHECK (send_status IN
         ('pending','sending','sent','uncertain','disabled','failed')),
     claimed_at TIMESTAMPTZ NULL,
-    notified_at TIMESTAMPTZ NULL
+    notified_at TIMESTAMPTZ NULL,
+    send_started BOOLEAN NOT NULL DEFAULT TRUE
 );
+-- Existing sending rows may already have reached Telegram; default TRUE is conservative.
+ALTER TABLE live_status_completion_events
+    ADD COLUMN IF NOT EXISTS send_started BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_pending
     ON live_status_completion_events(id) WHERE send_status='pending';
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_sending
@@ -60,8 +64,8 @@ CREATE INDEX IF NOT EXISTS idx_live_status_completion_rule
     ON live_status_completion_events(rule_id, id DESC);
 """
 
-# Run separately from transactional schema initialization. A failed concurrent
-# build may leave an invalid index; retry on the next startup.
+# Explicit maintenance migration: never run from ordinary role startup.
+# Run when no other role is performing schema initialization.
 def ensure_active_jobs_index(client):
     with client.connect_ddl() as conn:
         with conn.cursor() as cur:
@@ -77,11 +81,26 @@ def ensure_active_jobs_index(client):
                 return
             if existing:
                 cur.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_live_status_active_jobs_rule")
-            cur.execute("""
-                CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_live_status_active_jobs_rule
-                ON jobs ((payload_json->>'rule_id'), status, job_type)
-                WHERE status IN ('pending','leased','processing','retry')
-            """)
+            try:
+                cur.execute("""
+                    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_live_status_active_jobs_rule
+                    ON jobs ((payload_json->>'rule_id'), status, job_type)
+                    WHERE status IN ('pending','leased','processing','retry')
+                """)
+            except BaseException:
+                # Best effort: never drop a valid index after an ambiguous failure.
+                try:
+                    cur.execute("""
+                        SELECT indisvalid FROM pg_index
+                        WHERE indexrelid=to_regclass('idx_live_status_active_jobs_rule')
+                    """)
+                    failed = cur.fetchone()
+                    if failed and not failed["indisvalid"]:
+                        cur.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_live_status_active_jobs_rule")
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception("LIVE_STATUS_INVALID_INDEX_CLEANUP_FAILED")
+                raise
 
 
 # Use the existing rule/status indexes for cheap background observation.
@@ -153,9 +172,43 @@ ORDER BY r.id, p.id
 """
 
 
+# Without the optional index, scan active jobs once instead of once per rule.
+_METADATA_FALLBACK_SQL = (
+    """
+    WITH active_jobs AS MATERIALIZED (
+        SELECT payload_json->>'rule_id' AS rule_id,
+               MIN(job_type) FILTER (WHERE status='processing') AS stage
+        FROM jobs
+        WHERE status IN ('pending','leased','processing','retry') AND job_type=ANY(%s)
+        GROUP BY payload_json->>'rule_id'
+    )
+    """
+    + _METADATA_SQL.replace(
+        """       EXISTS (
+           SELECT 1 FROM jobs j WHERE j.payload_json->>'rule_id'=r.id::text
+             AND j.status IN ('pending','leased','processing','retry')
+             AND j.job_type=ANY(%s)
+       ) AS active_job,
+       (SELECT j.job_type FROM jobs j WHERE j.payload_json->>'rule_id'=r.id::text
+          AND j.status='processing' AND j.job_type=ANY(%s)
+        ORDER BY j.job_type LIMIT 1) AS stage,""",
+        "       (aj.rule_id IS NOT NULL) AS active_job, aj.stage AS stage,",
+    ).replace("FROM routing r\n", "FROM routing r\nLEFT JOIN active_jobs aj ON aj.rule_id=r.id::text\n", 1)
+)
+
+
 def _metadata(conn):
     with conn.cursor() as cur:
-        cur.execute(_METADATA_SQL, (sorted(DELIVERY_JOB_TYPES), sorted(DELIVERY_JOB_TYPES)))
+        cur.execute("""
+            SELECT indisvalid FROM pg_index
+            WHERE indexrelid=to_regclass('idx_live_status_active_jobs_rule')
+        """)
+        index = cur.fetchone()
+        types = sorted(DELIVERY_JOB_TYPES)
+        if index and index["indisvalid"]:
+            cur.execute(_METADATA_SQL, (types, types))
+        else:
+            cur.execute(_METADATA_FALLBACK_SQL, (types,))
         return [dict(row) for row in cur.fetchall()]
 
 
@@ -522,7 +575,8 @@ def set_notification(repo, kind, enabled):
             if not enabled:
                 cur.execute("""
                     UPDATE live_status_completion_events SET send_status='disabled'
-                    WHERE kind=%s AND send_status='pending'
+                    WHERE kind=%s AND (send_status='pending'
+                        OR (send_status='sending' AND NOT send_started))
                 """, (kind,))
 
 
@@ -558,7 +612,7 @@ def claim_notification(repo):
                     FOR UPDATE SKIP LOCKED LIMIT 1
                 )
                 UPDATE live_status_completion_events e
-                SET send_status='sending', claimed_at=NOW()
+                SET send_status='sending', claimed_at=NOW(), send_started=FALSE
                 FROM candidate c WHERE e.id=c.id
                 RETURNING e.id,e.rule_id,e.kind,e.payload,e.created_at,e.send_status
             """)
@@ -566,16 +620,47 @@ def claim_notification(repo):
             return dict(row) if row else None
 
 
+def begin_notification(repo, event_id):
+    """Serialize send admission with category changes; do not hold locks over Telegram."""
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            _ensure_settings(cur)
+            cur.execute("SELECT singleton FROM live_status_notification_settings WHERE singleton FOR UPDATE")
+            cur.execute("""
+                UPDATE live_status_completion_events e SET send_started=TRUE
+                FROM live_status_notification_settings s
+                WHERE s.singleton AND e.id=%s AND e.send_status='sending'
+                  AND NOT e.send_started
+                  AND ((e.kind='success' AND s.success_enabled)
+                    OR (e.kind='errors' AND s.errors_enabled))
+                RETURNING e.id
+            """, (event_id,))
+            return cur.fetchone() is not None
+
+
 def finish_notification(repo, event_id, outcome):
     if outcome not in {"sent", "pending", "uncertain", "failed"}:
         raise ValueError("Invalid notification outcome")
     with repo.connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
-                UPDATE live_status_completion_events
-                SET send_status=%s, notified_at=CASE WHEN %s='sent' THEN NOW() ELSE NULL END
-                WHERE id=%s AND send_status='sending'
-            """, (outcome, outcome, event_id))
+            if outcome == "pending":
+                # A definite rejection may be retried only while the category is enabled.
+                _ensure_settings(cur)
+                cur.execute("SELECT singleton FROM live_status_notification_settings WHERE singleton FOR UPDATE")
+                cur.execute("""
+                    UPDATE live_status_completion_events e
+                    SET send_status=CASE WHEN (e.kind='success' AND s.success_enabled)
+                        OR (e.kind='errors' AND s.errors_enabled) THEN 'pending' ELSE 'disabled' END,
+                        notified_at=NULL
+                    FROM live_status_notification_settings s
+                    WHERE s.singleton AND e.id=%s AND e.send_status='sending'
+                """, (event_id,))
+            else:
+                cur.execute("""
+                    UPDATE live_status_completion_events
+                    SET send_status=%s, notified_at=CASE WHEN %s='sent' THEN NOW() ELSE NULL END
+                    WHERE id=%s AND send_status='sending'
+                """, (outcome, outcome, event_id))
 
 
 def notification_failure_status(reason):

@@ -1711,15 +1711,6 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 )
             conn.commit()
 
-        # A dashboard optimization must not block publication writes or
-        # prevent startup if PostgreSQL cannot finish the concurrent build.
-        from app.live_status_repository import ensure_active_jobs_index
-
-        try:
-            ensure_active_jobs_index(self.client)
-        except Exception:
-            logger.warning("LIVE_STATUS_INDEX_MIGRATION_DEFERRED", exc_info=True)
-
         self._ensure_payment_intents_status_constraint()
         self._ensure_reaction_jobs_status_constraint()
         self._ensure_default_plans()

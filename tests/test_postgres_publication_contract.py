@@ -3207,8 +3207,9 @@ def test_live_status_existing_rule_first_seen_open_reports_new_failure(repo):
 
 
 def test_live_status_job_lookup_scoped_to_rule_and_indexed(repo):
-    from app.live_status_repository import _metadata
+    from app.live_status_repository import _metadata, ensure_active_jobs_index
 
+    ensure_active_jobs_index(repo.client)
     _, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12)
     with repo.connect() as conn:
         with conn.cursor() as cur:
@@ -3245,3 +3246,42 @@ def test_live_status_index_concurrent_migration_is_idempotent(repo):
             cur.execute("""SELECT indisvalid FROM pg_index
                 WHERE indexrelid=to_regclass('idx_live_status_active_jobs_rule')""")
             assert cur.fetchone()["indisvalid"]
+
+
+def test_live_status_disable_revokes_unstarted_claim_but_not_admitted_send(repo):
+    from app.live_status_repository import (
+        begin_notification, finish_notification, set_notification,
+    )
+
+    def insert_claim():
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO live_status_completion_events(rule_id,kind,payload,send_status,claimed_at,send_started)
+                    VALUES(-1,'success','{}','sending',NOW(),FALSE) RETURNING id
+                """)
+                return cur.fetchone()["id"]
+
+    def state(event_id):
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT send_status FROM live_status_completion_events WHERE id=%s", (event_id,))
+                return cur.fetchone()["send_status"]
+
+    set_notification(repo, "success", True)
+    unstarted, admitted = insert_claim(), insert_claim()
+    try:
+        assert begin_notification(repo, admitted)
+        set_notification(repo, "success", False)
+        assert state(unstarted) == "disabled"
+        assert state(admitted) == "sending"
+        assert not begin_notification(repo, unstarted)
+        finish_notification(repo, admitted, "pending")
+        assert state(admitted) == "disabled"
+        set_notification(repo, "success", True)
+        assert not begin_notification(repo, unstarted)
+    finally:
+        set_notification(repo, "success", True)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM live_status_completion_events WHERE id=ANY(%s)", ([unstarted, admitted],))
