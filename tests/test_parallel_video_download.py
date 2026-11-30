@@ -1438,3 +1438,83 @@ def test_idle_timeout_disconnects_unregistered_exported_sender(monkeypatch, phas
         assert not client._borrow_sender_lock.locked()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+def test_native_cdn_client_sender_is_owned_until_disconnect(stalled):
+    import logging
+    from collections import defaultdict
+    from telethon.client.downloads import _DirectDownloadIter
+    from telethon.sessions import MemorySession
+
+    async def scenario():
+        created = []
+
+        class Sender:
+            def __init__(self):
+                self.auth_key = None
+                self.connected = False
+                self.disconnected = 0
+
+            async def connect(self, connection):
+                self.connected = True
+                if stalled:
+                    await asyncio.Event().wait()
+
+            async def disconnect(self):
+                self.connected = False
+                self.disconnected += 1
+
+        class Base:
+            def __init__(self, session, api_id, api_hash, **kwargs):
+                self.session = session
+                self.api_id = api_id
+                self.api_hash = api_hash
+                self._sender = Sender()
+                created.append(self)
+                self._exported_sessions = {}
+                self._proxy = self._local_addr = None
+                self._timeout = 10
+                self._log = defaultdict(lambda: logging.getLogger("test"))
+                self.loop = asyncio.get_running_loop()
+
+            async def _get_dc(self, dc_id, *, cdn=False):
+                assert cdn
+                return SimpleNamespace(id=dc_id, ip_address="127.0.0.1", port=443)
+
+            def _connection(self, *args, **kwargs):
+                return object()
+
+        class Client(module.NativeVideoIteratorOwner, Base):
+            pass
+
+        session = MemorySession()
+        session.set_dc(1, "127.0.0.1", 443)
+        client = Client(session, 1, "hash")
+        stream = object.__new__(_DirectDownloadIter)
+        stream.client = client
+        cdn_senders = []
+        redirect = SimpleNamespace(dc_id=3, file_token=b"token")
+        scope = module._native_iterators.set((client, asyncio.current_task(), [stream], cdn_senders))
+        try:
+            async def init():
+                async with module._idle_timeout(0.05):
+                    await stream._init(None, 3, 0, module.CHUNK_BYTES,
+                                       module.CHUNK_BYTES, module.CHUNK_BYTES,
+                                       module.CHUNK_BYTES, None, cdn_redirect=redirect)
+            if stalled:
+                with pytest.raises(TimeoutError):
+                    await init()
+                assert not cdn_senders
+            else:
+                await init()
+                assert cdn_senders == [created[1]._sender]
+                await module._close_native_iterators([stream], None, cdn_senders)
+            assert len(created) == 2
+            assert created[1]._sender.disconnected == 1
+            assert not created[1]._sender.connected
+            assert client._sender.disconnected == 0
+        finally:
+            module._native_iterators.reset(scope)
+
+    asyncio.run(scenario())

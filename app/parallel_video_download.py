@@ -15,7 +15,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from telethon import errors, functions, types
+from telethon import errors, functions, types, utils
 from telethon.network import MTProtoSender
 from telethon.tl.alltlobjects import LAYER
 from telethon.client import downloads as telethon_downloads
@@ -557,6 +557,46 @@ class NativeVideoIteratorOwner:
             raise
         return sender
 
+    async def _get_cdn_client(self, cdn_redirect):
+        # Telethon 1.x creates a separate client before connecting its sender.
+        # An idle timeout during that connect must not orphan the socket.
+        active = _active_idle.get()
+        if active is None or active[0] is not asyncio.current_task():
+            return await super()._get_cdn_client(cdn_redirect)
+
+        session = self._exported_sessions.get(cdn_redirect.dc_id)
+        if not session:
+            dc = await self._get_dc(cdn_redirect.dc_id, cdn=True)
+            session = await utils.maybe_async(self.session.clone())
+            await utils.maybe_async(session.set_dc(dc.id, dc.ip_address, dc.port))
+            self._exported_sessions[cdn_redirect.dc_id] = session
+
+        client = self.__class__(
+            session, self.api_id, self.api_hash, proxy=self._proxy,
+            timeout=self._timeout, loop=self.loop,
+        )
+        sender = client._sender
+        try:
+            session.auth_key = self._sender.auth_key
+            await sender.connect(self._connection(
+                session.server_address, session.port, session.dc_id,
+                loggers=self._log, proxy=self._proxy, local_addr=self._local_addr,
+            ))
+        except BaseException as failure:
+            # Close the temporary sender, not the cached session shared by CDN reads.
+            try:
+                await _await_owned(asyncio.create_task(sender.disconnect()))
+            except Exception as cleanup:
+                logger.exception("VIDEO_CDN_SENDER_CLEANUP_FAILED | dc_id=%s", cdn_redirect.dc_id)
+                if not isinstance(failure, asyncio.CancelledError) or active[1].expired():
+                    raise VideoDownloadCleanupFailed("Не удалось закрыть соединение Telegram CDN") from cleanup
+            raise
+
+        scope = _native_iterators.get()
+        if scope is not None and scope[0] is self and scope[1] is asyncio.current_task():
+            scope[3].append(sender)
+        return client
+
     def _iter_download(self, *args, **kwargs):
         stream = super()._iter_download(*args, **kwargs)
         # Telethon also calls self.close() *inside* anext() at EOF. Guard
@@ -583,7 +623,7 @@ class NativeVideoIteratorOwner:
         return stream
 
 
-async def _close_native_iterators(streams, failure):
+async def _close_native_iterators(streams, failure, cdn_senders=()):
     cleanup_errors = []
     for stream in reversed(streams):
         # The native iterator closes itself on EOF; Telethon close is
@@ -591,6 +631,12 @@ async def _close_native_iterators(streams, failure):
         if getattr(stream, "_sender", object()) is None:
             continue
         await _close_preserving_error(stream, failure, cleanup_errors)
+    for sender in reversed(cdn_senders):
+        try:
+            await _await_owned(asyncio.create_task(sender.disconnect()))
+        except Exception as exc:
+            cleanup_errors.append(exc)
+            logger.warning("VIDEO_CDN_SENDER_CLOSE_FAILED", exc_info=True)
     if cleanup_errors:
         if isinstance(failure, asyncio.CancelledError):
             logger.error("VIDEO_DOWNLOAD_NATIVE_CLEANUP_FAILED_DURING_CANCEL")
@@ -616,7 +662,8 @@ async def _download_legacy(client, message, output, progress_callback):
             progress_callback(current, total)
 
     streams = []
-    token = _native_iterators.set((client, asyncio.current_task(), streams))
+    cdn_senders = []
+    token = _native_iterators.set((client, asyncio.current_task(), streams, cdn_senders))
     failure = None
     try:
         try:
@@ -631,10 +678,12 @@ async def _download_legacy(client, message, output, progress_callback):
         raise
     finally:
         _native_iterators.reset(token)
-        if streams:
+        if streams or cdn_senders:
             # Even repeated external cancellation must not release the media
-            # slot before the native iterator has returned its borrowed sender.
-            await _await_owned(asyncio.create_task(_close_native_iterators(streams, failure)))
+            # slot before all borrowed and temporary CDN senders settle.
+            await _await_owned(asyncio.create_task(
+                _close_native_iterators(streams, failure, cdn_senders),
+            ))
     if result is None:
         return False
     if Path(result) != Path(staging):
