@@ -583,7 +583,18 @@ def _observe_completions_once(repo):
                               and _sent_changed(row, None, initialized_at))
                 if (row["is_active"] and open_now and not rescanning and not mode_changed
                         and not first_open and preserve_open_baseline(row, old, initialized_at)):
-                    if old is not None and summary is not None:
+                    if old is None:
+                        # A new rule may already have sent or failed work.
+                        # Persist only a pre-evidence baseline and scan key:
+                        # the eventual terminal snapshot still reports it.
+                        cur.execute("""
+                            INSERT INTO live_status_rule_observations(
+                                rule_id,last_sent_at,faulty_count,mode,logical_fault_keys,
+                                last_open_scan_key,last_open_scan_at)
+                            VALUES(%s,%s,0,%s,'[]'::jsonb,%s::jsonb,NOW())
+                        """, (rid, initialized_at.isoformat(), row["mode"],
+                              json.dumps(_open_scan_key(row))))
+                    elif summary is not None:
                         # Keep the drained baseline intact; only record the
                         # observation of a still-open logical queue.
                         cur.execute("""

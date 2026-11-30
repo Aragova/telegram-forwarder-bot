@@ -2950,8 +2950,9 @@ def test_live_status_video_drains_despite_nonvideo_physical_pending(repo):
 
 
 @pytest.mark.parametrize("final_status,kind", [("sent", "success"), ("faulty", "errors")])
-def test_live_status_first_observation_during_last_active_job(repo, final_status, kind):
+def test_live_status_first_observation_during_last_active_job(repo, final_status, kind, monkeypatch):
     from datetime import datetime, timezone
+    from app import live_status_repository as live
     from app.live_status_repository import observe_completions, notification_settings
 
     notification_settings(repo)
@@ -2978,12 +2979,27 @@ def test_live_status_first_observation_during_last_active_job(repo, final_status
                             (rule_id,))
                 return list(cur.fetchall())
 
-    observe_completions(repo)
-    assert events() == []
+    real = live._summaries
+    scans = []
+
+    def track(repo, conn, requested, **kwargs):
+        if rule_id in requested:
+            scans.append(rule_id)
+        return real(repo, conn, requested, **kwargs)
+
+    monkeypatch.setattr(live, "_summaries", track)
+    for _ in range(3):
+        observe_completions(repo)
+        assert events() == []
+    assert scans == [rule_id]
     with repo.connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
-            assert cur.fetchone()["n"] == 0
+            cur.execute("""SELECT logical_total,logical_fault_keys,last_open_scan_key
+                FROM live_status_rule_observations WHERE rule_id=%s""", (rule_id,))
+            baseline = cur.fetchone()
+            assert baseline["logical_total"] == 0
+            assert baseline["logical_fault_keys"] == []
+            assert baseline["last_open_scan_key"] is not None
             cur.execute("UPDATE jobs SET status='done' WHERE id=%s", (job_id,))
     observe_completions(repo)
     assert events() == [{"kind": kind}]
