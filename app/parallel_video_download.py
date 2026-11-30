@@ -11,10 +11,13 @@ import tempfile
 import time
 from weakref import WeakMethod
 from contextlib import asynccontextmanager, contextmanager, suppress
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from telethon import errors, types
+from telethon import errors, functions, types
+from telethon.network import MTProtoSender
+from telethon.tl.alltlobjects import LAYER
 from telethon.client import downloads as telethon_downloads
 
 from .config import settings
@@ -519,6 +522,40 @@ _native_iterators = contextvars.ContextVar("native_video_iterators", default=Non
 
 class NativeVideoIteratorOwner:
     """Protect Telethon iterator ownership, including internal EOF close."""
+
+    async def _create_exported_sender(self, dc_id):
+        # Telethon 1.x registers a newly exported sender only after the
+        # authorization handshake returns. Under a video idle deadline we
+        # must own the temporary connection from construction, not from
+        # the later registry insertion. Other operations retain upstream
+        # behavior and the existing _borrow_exported_sender lock.
+        active = _active_idle.get()
+        if active is None or active[0] is not asyncio.current_task():
+            return await super()._create_exported_sender(dc_id)
+
+        dc = await self._get_dc(dc_id)
+        sender = MTProtoSender(None, loggers=self._log)
+        try:
+            connection = self._connection(
+                dc.ip_address, dc.port, dc.id,
+                loggers=self._log, proxy=self._proxy, local_addr=self._local_addr,
+            )
+            await sender.connect(connection)
+            exported = await self(functions.auth.ExportAuthorizationRequest(dc_id))
+            init = copy(self._init_request)
+            init.query = functions.auth.ImportAuthorizationRequest(id=exported.id, bytes=exported.bytes)
+            await sender.send(functions.InvokeWithLayerRequest(LAYER, init))
+        except BaseException as failure:
+            # Even a partially completed connect/authentication can own
+            # sockets. Do not release the borrow lock before they settle.
+            try:
+                await _await_owned(asyncio.create_task(sender.disconnect()))
+            except Exception as cleanup:
+                logger.exception("VIDEO_EXPORTED_SENDER_CLEANUP_FAILED | dc_id=%s", dc_id)
+                if not isinstance(failure, asyncio.CancelledError) or active[1].expired():
+                    raise VideoDownloadCleanupFailed("Не удалось закрыть соединение Telegram при авторизации") from cleanup
+            raise
+        return sender
 
     def _iter_download(self, *args, **kwargs):
         stream = super()._iter_download(*args, **kwargs)

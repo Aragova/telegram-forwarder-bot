@@ -1368,3 +1368,73 @@ def test_flood_deadline_is_scoped_to_owning_task():
         assert module._active_idle.get() is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["connect", "export", "import"])
+def test_idle_timeout_disconnects_unregistered_exported_sender(monkeypatch, phase):
+    import logging
+    from collections import defaultdict
+    from telethon.client.telegrambaseclient import TelegramBaseClient
+
+    async def scenario():
+        entered = asyncio.Event()
+        created = []
+
+        async def handshake(name):
+            if name == phase:
+                entered.set()
+                await asyncio.Event().wait()
+
+        class Sender:
+            def __init__(self, *args, **kwargs):
+                self.connected = False
+                self.disconnected = 0
+                created.append(self)
+
+            async def connect(self, connection):
+                self.connected = True
+                await handshake("connect")
+
+            async def send(self, request):
+                await handshake("import")
+
+            async def disconnect(self):
+                self.disconnected += 1
+                self.connected = False
+
+        class Base:
+            _borrow_exported_sender = TelegramBaseClient._borrow_exported_sender
+
+            def __init__(self):
+                self._borrow_sender_lock = asyncio.Lock()
+                self._borrowed_senders = {}
+                self._log = defaultdict(lambda: logging.getLogger("test"))
+                self._proxy = self._local_addr = None
+                self._init_request = SimpleNamespace(query=None)
+
+            async def _get_dc(self, dc_id):
+                return SimpleNamespace(id=dc_id, ip_address="127.0.0.1", port=443)
+
+            def _connection(self, *args, **kwargs):
+                return object()
+
+            async def __call__(self, request):
+                await handshake("export")
+                return SimpleNamespace(id=1, bytes=b"auth")
+
+        class Client(module.NativeVideoIteratorOwner, Base):
+            pass
+
+        monkeypatch.setattr(module, "MTProtoSender", Sender)
+        client = Client()
+        with pytest.raises(TimeoutError):
+            async with module._idle_timeout(0.05):
+                await client._borrow_exported_sender(2)
+        assert entered.is_set()
+        assert len(created) == 1
+        assert created[0].disconnected == 1
+        assert not created[0].connected
+        assert not client._borrowed_senders
+        assert not client._borrow_sender_lock.locked()
+
+    asyncio.run(scenario())
