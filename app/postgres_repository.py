@@ -8069,6 +8069,48 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 )
             conn.commit()
 
+    def finalize_video_download_cleanup_failure(
+        self, *, delivery_id: int, rule_id: int, source_channel: str,
+        target_id: str, target_thread_id: int | None, source_message_id: int,
+        error_text: str,
+    ) -> bool:
+        """Atomically record a terminal pre-send failure, never downgrade sent work."""
+        extra = {
+            "mode": "video", "source_channel": source_channel, "target_id": target_id,
+            "target_thread_id": target_thread_id, "source_message_id": source_message_id,
+        }
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                self._guard_current_delivery_job(cur, rule_id)
+                cur.execute(
+                    """
+                    WITH changed AS (
+                        UPDATE deliveries d
+                        SET status = 'faulty', error_text = %s,
+                            attempt_count = attempt_count + 1
+                        FROM routing r
+                        WHERE d.id = %s AND d.rule_id = %s AND r.id = d.rule_id
+                          AND d.status IN ('pending', 'processing', 'failed')
+                        RETURNING d.id, d.rule_id, d.post_id, r.tenant_id,
+                                  r.source_id, r.source_thread_id, r.target_id, r.target_thread_id
+                    )
+                    INSERT INTO audit_log(
+                        created_at, event_type, rule_id, delivery_id, post_id,
+                        source_id, source_thread_id, target_id, target_thread_id,
+                        status, error_text, extra_json, tenant_id
+                    )
+                    SELECT %s, 'video_processing_failed', rule_id, id, post_id,
+                           source_id, source_thread_id, target_id, target_thread_id,
+                           'faulty', %s, %s, tenant_id
+                    FROM changed
+                    """,
+                    ((error_text or "")[:1000], int(delivery_id), int(rule_id),
+                     utc_now_iso(), (error_text or "")[:1000], _json_dumps(extra)),
+                )
+                updated = cur.rowcount > 0
+            conn.commit()
+        return updated
+
     def mark_delivery_faulty_if_attempt_unverified(
         self, delivery_id: int, idempotency_key: str, error_text: str
     ) -> bool:

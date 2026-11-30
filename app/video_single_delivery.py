@@ -395,6 +395,15 @@ class VideoSingleDelivery:
                 return await post_send_failure(exc)
             logger.exception("Ошибка video delivery rule=%s delivery=%s", rule.id, delivery_id)
 
+            if isinstance(exc, VideoDownloadCleanupFailed):
+                await run_db(
+                    owner.db.finalize_video_download_cleanup_failure,
+                    delivery_id=delivery_id, rule_id=rule.id, source_channel=source_channel,
+                    target_id=target_id, target_thread_id=target_thread_id,
+                    source_message_id=message_id, error_text=str(exc),
+                )
+                raise
+
             await run_db(
                 owner._finalize_video_failure_sync,
                 delivery_id=delivery_id,
@@ -406,7 +415,7 @@ class VideoSingleDelivery:
                 source_message_id=message_id,
                 error_text=str(exc),
             )
-            if isinstance(exc, (TelegramEntityTooLarge, VideoDownloadCleanupFailed)):
+            if isinstance(exc, TelegramEntityTooLarge):
                 raise
             return False
 

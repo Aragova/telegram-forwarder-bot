@@ -386,3 +386,29 @@ def test_document_invalid_after_local_upload_is_a_definite_rejection(tmp_path):
     assert client.send_count == 1
     assert result.transport_attempted is False
     assert result.error_text == "repost_original_document_invalid_non_retryable"
+
+
+def test_staged_cleanup_failure_uses_conditional_terminal_finalizer():
+    from unittest.mock import Mock
+    from app.parallel_video_download import VideoDownloadCleanupFailed
+
+    async def fetch(*args):
+        return object()
+
+    async def download(*args, **kwargs):
+        raise VideoDownloadCleanupFailed("cleanup failed")
+
+    finalize = Mock(return_value=False)  # A concurrent publication already succeeded.
+    owner = SimpleNamespace(
+        db=SimpleNamespace(finalize_video_download_cleanup_failure=finalize),
+        _fetch_message=fetch, _download_video_source=download,
+    )
+    result = asyncio.run(VideoPipelineStages(owner).execute_download_from_job(
+        rule_id=1, delivery_id=2, message_id=3, source_channel="-1001",
+        target_id="-1002", target_thread_id=4,
+    ))
+    assert result == {"ok": False, "retryable": False, "error_text": "cleanup failed"}
+    finalize.assert_called_once_with(
+        delivery_id=2, rule_id=1, source_channel="-1001", target_id="-1002",
+        target_thread_id=4, source_message_id=3, error_text="cleanup failed",
+    )

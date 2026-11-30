@@ -53,9 +53,12 @@ class VideoPipelineStages:
                 source_message_id=int(message_id),
             )
         except VideoDownloadCleanupFailed as exc:
-            await run_db(owner._finalize_video_failure_sync, delivery_id=delivery_id, rule_id=rule_id,
-                         post_id=None, source_channel=source_channel, target_id=target_id,
-                         target_thread_id=target_thread_id, source_message_id=message_id, error_text=str(exc))
+            await run_db(
+                owner.db.finalize_video_download_cleanup_failure,
+                delivery_id=delivery_id, rule_id=rule_id, source_channel=source_channel,
+                target_id=target_id, target_thread_id=target_thread_id,
+                source_message_id=message_id, error_text=str(exc),
+            )
             return {"ok": False, "retryable": False, "error_text": str(exc)}
         if not path:
             logger.warning("VIDEO STAGE FAILED | не удалось скачать видео для delivery_id=%s", delivery_id)

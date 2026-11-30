@@ -2852,3 +2852,34 @@ def test_stage_fairness_scores_only_runnable_eligible_jobs(repo, monkeypatch):
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM jobs WHERE id=ANY(%s)", (ids,))
             conn.commit()
+
+
+def test_video_cleanup_failure_preserves_sent_and_logs_actual_post_once(repo):
+    _, rule_id, deliveries, source_ids, source, target = seed(repo, uuid4().int % 10**12, count=2)
+    sent_id, unsent_id = deliveries
+    repo.mark_delivery_sent(sent_id)
+    sent_before = repo.get_delivery(sent_id)
+    unsent_before = repo.get_delivery(unsent_id)
+
+    def fail(delivery_id, message_id):
+        return repo.finalize_video_download_cleanup_failure(
+            delivery_id=delivery_id, rule_id=rule_id, source_channel=source,
+            target_id=target, target_thread_id=None, source_message_id=message_id,
+            error_text="cleanup failed",
+        )
+
+    assert not fail(sent_id, source_ids[0])
+    assert repo.get_delivery(sent_id) == sent_before
+    assert not any(row["event_type"] == "video_processing_failed"
+                   for row in repo.get_audit_for_delivery(sent_id))
+    assert fail(unsent_id, source_ids[1])
+    assert not fail(unsent_id, source_ids[1])
+    delivery = repo.get_delivery(unsent_id)
+    assert delivery["status"] == "faulty"
+    assert delivery["attempt_count"] == unsent_before["attempt_count"] + 1
+    events = [row for row in repo.get_audit_for_delivery(unsent_id)
+              if row["event_type"] == "video_processing_failed"]
+    assert len(events) == 1
+    assert events[0]["post_id"] == unsent_before["post_id"]
+    assert events[0]["status"] == "faulty"
+    assert events[0]["tenant_id"] == 1
