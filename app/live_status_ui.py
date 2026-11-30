@@ -68,11 +68,11 @@ class View:
     rich: list[str] = field(default_factory=list)
     classic_rows: list = field(default_factory=list)
     footer_rows: list = field(default_factory=list)
+    refresh_delay: int = 30
 
     def line(self, text=""):
         self.lines.append(text)
-        if text:
-            self.rich.append(f"<p>{text}</p>")
+        self.rich.append(f"<p>{text}</p>" if text else "<p>&#160;</p>")
 
     def buttons(self, *specs, footer=False):
         row = []
@@ -108,7 +108,8 @@ class View:
 
 
 def _rule_button(v, row, style="primary"):
-    v.buttons((f'№{row["id"]} · {route(row)}', f'rule_card:{row["id"]}', style))
+    v.line(escape(route(row)))
+    v.buttons((f'📂 Правило №{row["id"]}', f'rule_card:{row["id"]}', style))
 
 
 def _event_title(event):
@@ -117,6 +118,7 @@ def _event_title(event):
 
 def home_view(snapshot, *, running, forwarding_active):
     v = View()
+    v.refresh_delay = 5 if snapshot.get("refresh_pending") else 30
     v.line("📊 <b>ЖИВОЙ СТАТУС</b>")
     roles = {row["role"]: parse_time(row["last_seen_at"]) for row in snapshot["roles"]}
     now = datetime.now(timezone.utc)
@@ -128,14 +130,23 @@ def home_view(snapshot, *, running, forwarding_active):
     v.line()
     rows = snapshot["rules"]
     counts = snapshot["counts"]
+    missing = snapshot.get("summary_missing", 0)
     active = counts.get("waiting", 0) + counts.get("processing", 0)
     finished = counts.get("completed", 0) + counts.get("errors", 0)
     remaining = sum(r["summary"].get("pending", 0) + r["summary"].get("processing", 0) for r in rows)
-    faults = sum(r["summary"].get("faulty", 0) for r in rows)
-    v.line("📋 <b>Правила и публикации</b>")
-    v.line(f"🟢 Активные: <b>{number(active)}</b> · 🏁 Завершены: <b>{number(finished)}</b>")
-    v.line(f"📦 Осталось отправить: <b>{number(remaining)}</b>")
-    v.line(f"⚠️ Посты с ошибками: <b>{number(faults)}</b>")
+    faults = snapshot.get("uncleared_faulty")
+    fault_label = number(faults) if faults is not None else "уточняется"
+    def count_label(value):
+        return "уточняется" if missing else number(value)
+    v.line("📋 <b>ПРАВИЛА И ПУБЛИКАЦИИ</b>")
+    v.line(f"🟢 Активные: <b>{count_label(active)}</b>")
+    v.line(f"🏁 Завершены: <b>{count_label(finished)}</b>")
+    v.line(f"📦 Осталось отправить: <b>{count_label(remaining)}</b>")
+    v.line(f"⚠️ Ошибки доставки: <b>{fault_label}</b>")
+    if missing:
+        v.line(f"⏳ Уточняются данные правил: {number(missing)} из {number(len(rows))}")
+    elif snapshot.get("refresh_pending"):
+        v.line("⏳ Обновляются ранее рассчитанные счётчики")
     other = [(label, counts.get(key, 0)) for key, label in (
         ("paused", "⏸ Пауза"), ("rescan", "🔄 Пересканирование"),
         ("uncertain", "⚠️ Без подтверждения"), ("empty", "⚪ Пустые"),
@@ -145,16 +156,16 @@ def home_view(snapshot, *, running, forwarding_active):
         v.line(" · ".join(f"{label}: <b>{number(n)}</b>" for label,n in other))
     current = [r for r in rows if r["state"] == "processing"]
     v.line()
-    v.line("⚡ <b>Сейчас выполняются</b>")
+    v.line("⚡ <b>ТЕКУЩИЕ ЗАДАЧИ</b>")
     if not current:
-        v.line("Нет активных задач")
+        v.line("Нет активных задач" if not missing else "Данные уточняются")
     for row in current[:3]:
-        v.line(STAGES.get(row["stage"], "⏳ Задача ожидает выполнения"))
-        _rule_button(v, row)
+        v.line(f'<b>№{row["id"]}</b> · {STAGES.get(row["stage"], "⏳ Задача ожидает выполнения")}')
+        v.line(escape(route(row)))
     if len(current) > 3:
         v.line(f'Ещё {number(len(current)-3)} в работе')
     v.line()
-    v.line("📅 <b>Ближайшие публикации</b>")
+    v.line("📅 <b>БЛИЖАЙШИЕ ПУБЛИКАЦИИ</b>")
     due = [
         r for r in rows if forwarding_active is not False and r["state"] == "waiting"
         and r["summary"].get("pending", 0) and parse_time(r["next_run_at"])
@@ -162,27 +173,32 @@ def home_view(snapshot, *, running, forwarding_active):
     ]
     due.sort(key=lambda r: (parse_time(r["next_run_at"]), r["id"]))
     if not due:
-        v.line("Нет запланированных публикаций")
+        v.line("Нет запланированных публикаций" if not missing else "Данные уточняются")
     for row in due[:3]:
-        v.line(f'{time_label(row["next_run_at"])} · осталось {number(row["summary"]["pending"])}')
-        _rule_button(v, row)
-    v.line()
-    v.line("🔔 <b>Последние завершения</b>")
+        v.line(f'🕒 <b>{time_label(row["next_run_at"])} · №{row["id"]}</b>')
+        v.line(escape(route(row)))
+        v.line(f'Осталось: <b>{number(row["summary"]["pending"])}</b>')
+        v.line()
+    if not due:
+        v.line()
+    v.line("🔔 <b>ПОСЛЕДНИЕ ЗАВЕРШЕНИЯ</b>")
     if not snapshot["events"]:
         v.line("Новых завершений пока нет")
     for event in snapshot["events"]:
         v.line(f'{_event_title(event)} · №{event["rule_id"]} · {time_label(event["created_at"])}')
     v.line()
-    v.buttons((f"🏁 Завершённые · {finished}", "dashboard_done:0", "success"),
-              ("📋 Все правила", "rf:list:-1:0", "primary"))
-    v.buttons(("⚠️ Ошибки", "faulty_page:0", "danger"),
-              ("🔔 Уведомления", "dashboard_notifications", None))
-    v.buttons(("🧾 Журнал событий", "syslog_page:all:0", None),
-              ("⚙️ Диагностика", "diag_center", None))
-    v.line()
     stamp = snapshot["read_at"].astimezone(USER_TZ).strftime("%H:%M:%S")
-    logical_stamp = snapshot.get("logical_read_at", snapshot["read_at"]).astimezone(USER_TZ).strftime("%H:%M:%S")
-    v.line(f"<i>Статус на {stamp} · счётчики с {logical_stamp} · автообновление {'включено' if running else 'на паузе'}</i>")
+    v.line(f"<i>Обновлено: {stamp}</i>")
+    v.line("🟢 Автообновление включено" if running else "⏸ Автообновление на паузе")
+    for group in (current[:3], due[:3]):
+        if group:
+            v.buttons(*[(f'№{r["id"]}', f'rule_card:{r["id"]}', None) for r in group], footer=True)
+    v.buttons(("📋 Все правила", "rf:list:-1:0", "primary"),
+              (f"🏁 Завершённые · {finished}" if not missing else "🏁 Завершённые", "dashboard_done:0", "success"), footer=True)
+    v.buttons((f"⚠️ Ошибки · {fault_label}", "faulty_page:0", "danger" if faults else None),
+              ("🔔 Уведомления", "dashboard_notifications", None), footer=True)
+    v.buttons(("🧾 Журнал событий", "syslog_page:all:0", None),
+              ("⚙️ Диагностика", "diag_center", None), footer=True)
     v.buttons(("🔄 Обновить", "dashboard_refresh", "primary"),
               ("⏸ Пауза" if running else "▶️ Возобновить", "dashboard_stop" if running else "dashboard_resume", None),
               footer=True)
@@ -197,9 +213,13 @@ def completed_view(snapshot, page):
     page = max(0, min(page, pages-1))
     v = View()
     v.line("🏁 <b>ЗАВЕРШЁННЫЕ ПРАВИЛА</b>")
-    v.line(f"Всего: <b>{number(len(rows))}</b> · страница {page+1}/{pages}")
+    if snapshot.get("summary_missing"):
+        v.line(f"Подтверждено: <b>{number(len(rows))}</b> · данные уточняются")
+        v.line(f"Страница {page+1}/{pages}")
+    else:
+        v.line(f"Всего: <b>{number(len(rows))}</b> · страница {page+1}/{pages}")
     if not rows:
-        v.line("Завершённых очередей пока нет.")
+        v.line("Данные уточняются" if snapshot.get("summary_missing") else "Завершённых очередей пока нет.")
     for row in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
         s = row["summary"]
         v.line()
@@ -208,6 +228,8 @@ def completed_view(snapshot, page):
             v.line(f'С ошибками: {number(s["faulty"])}')
         _rule_button(v, row, "success" if row["state"] == "completed" else "danger")
     _pagination(v, "dashboard_done", page, pages)
+    if snapshot.get("summary_missing") or snapshot.get("refresh_pending"):
+        v.buttons(("🔄 Обновить список", f"dashboard_done:{page}", "primary"), footer=True)
     v.buttons(("⬅️ Живой статус", "dashboard_home", None), footer=True)
     return v
 

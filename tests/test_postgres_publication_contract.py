@@ -430,6 +430,51 @@ def test_faulty_counter_and_clear_preserve_pending_publication_evidence(repo):
             assert ":rescan:" in archived["idempotency_key"] and archived["expired_at"] is not None
 
 
+def test_live_dashboard_bounded_batches_and_acknowledged_error_count(repo, monkeypatch):
+    from app import live_status_repository as live
+
+    seeded = [seed(repo, uuid4().int % 10**12) for _ in range(3)]
+    rule_ids = {item[1] for item in seeded}
+    real_metadata = live._metadata
+    real_summaries = live._summaries
+    scans = []
+
+    def metadata(conn):
+        return [r for r in real_metadata(conn) if r["id"] in rule_ids]
+
+    def track(repo, conn, ids, **kwargs):
+        scans.append(tuple(ids))
+        return real_summaries(repo, conn, ids, **kwargs)
+
+    monkeypatch.setattr(live, "_metadata", metadata)
+    monkeypatch.setattr(live, "_summaries", track)
+    previous = None
+    for missing in (2, 1, 0):
+        previous = live.read_live_status(repo, previous=previous, max_rules=1)
+        assert previous["summary_missing"] == missing
+        assert previous["refresh_pending"] == missing
+        assert len(previous["summary_cache"]) == 3 - missing
+        assert previous["uncleared_faulty"] == repo.count_uncleared_faulty_deliveries()
+    assert len(scans) == 3 and all(len(ids) == 1 for ids in scans)
+    assert {ids[0] for ids in scans} == rule_ids
+    previous = live.read_live_status(repo, previous=previous, max_rules=1)
+    assert len(scans) == 3
+
+    key, rid, deliveries, _, _, _ = seeded[0]
+    baseline = previous["uncleared_faulty"]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='faulty',error_text='test failure' WHERE id=%s", (deliveries[0],))
+    previous = live.read_live_status(repo, previous=previous, max_rules=1)
+    assert scans[-1] == (rid,) and len(scans) == 4
+    assert previous["uncleared_faulty"] == baseline + 1
+    assert repo.clear_faulty_delivery_log(deliveries[0], admin_id=12345)
+    previous = live.read_live_status(repo, previous=previous, max_rules=1)
+    assert previous["uncleared_faulty"] == baseline
+    assert repo.get_delivery(deliveries[0])["status"] == "faulty"
+    assert len(scans) == 4
+
+
 def test_rescan_legacy_video_history_431_and_atomic_rebuild(repo, monkeypatch):
     _, rule_id, deliveries, source_ids, _, target = seed(repo, 131, count=3)
     with repo.connect() as conn:
@@ -3489,7 +3534,8 @@ def test_live_status_disable_serializes_with_observation(repo, monkeypatch):
         live.set_notification(repo, "success", True)
 
 
-def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monkeypatch):
+@pytest.mark.parametrize("postgres_timestamp", [False, True])
+def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monkeypatch, postgres_timestamp):
     from datetime import datetime, timezone
     from app import live_status_repository as live
 
@@ -3499,6 +3545,18 @@ def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monk
             cur.execute("UPDATE routing SET mode='repost',last_sent_at='2026-01-01T00:00:00+00:00' WHERE id=%s", (rule_id,))
             cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[0],))
             cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    if postgres_timestamp:
+        real_metadata = live._metadata
+
+        def timestamp_metadata(conn):
+            rows = real_metadata(conn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT last_sent_at::timestamptz AS stamp FROM routing WHERE id=%s", (rule_id,))
+                stamp = cur.fetchone()["stamp"]
+            assert isinstance(stamp, datetime)
+            return [r | {"last_sent_at": stamp} if r["id"] == rule_id else r for r in rows]
+
+        monkeypatch.setattr(live, "_metadata", timestamp_metadata)
     live.observe_completions(repo)
     with repo.connect() as conn:
         with conn.cursor() as cur:

@@ -265,8 +265,10 @@ def rule_state(row, summary):
         return "uncertain"
     if not row["is_active"]:
         return "paused"
-    if row["active_job"] or summary.get("processing"):
+    if row["active_job"] or (summary and summary.get("processing")):
         return "processing"
+    if summary is None:
+        return "checking"
     if summary.get("pending"):
         return "waiting"
     if summary.get("faulty"):
@@ -298,43 +300,77 @@ _SUMMARY_KEYS = ("mode", "source_id", "source_thread_id", "target_id", "target_t
                  "has_pending", "has_processing", "active_job", "uncertain", "fault_signature", "open_signature")
 
 
-def _reuse_summaries(previous, rows, now):
-    """Auto-refresh can reuse unchanged summaries briefly, never past the TTL."""
-    if not previous or (now - previous["logical_read_at"]).total_seconds() >= LOGICAL_REFRESH_SECONDS:
-        return {}, now
-    old = {int(row["id"]): row for row in previous["rules"]}
-    cached = {
-        int(row["id"]): old[int(row["id"])]["summary"]
-        for row in rows
-        if int(row["id"]) in old
-        and all(row.get(key) == old[int(row["id"])].get(key) for key in _SUMMARY_KEYS)
-    }
-    return cached, previous["logical_read_at"] if cached else now
+# Dashboard only: stagger expensive logical rebuilds, independently of the
+# completion observer's safety/reconciliation interval.
+DASHBOARD_REFRESH_SECONDS = 300
+DASHBOARD_SCAN_BATCH = 16
 
 
-def read_live_status(repo, *, previous=None):
-    """Fresh metadata/events; reuse unchanged logical summaries only on auto-refresh."""
+def _summary_key(row):
+    return tuple(row.get(key) for key in _SUMMARY_KEYS)
+
+
+def _summary_plan(previous, rows, now, max_rules):
+    """Retain per-rule timestamps; prioritize missing/changed, then oldest."""
+    old = (previous or {}).get("summary_cache", {})
+    cache = {int(row["id"]): old[int(row["id"])] for row in rows
+             if int(row["id"]) in old}
+    dirty = []
+    expired = []
+    for row in rows:
+        rid = int(row["id"])
+        entry = cache.get(rid)
+        if entry is None or entry["key"] != _summary_key(row):
+            dirty.append(rid)
+        elif not 0 <= (now - entry["at"]).total_seconds() < DASHBOARD_REFRESH_SECONDS:
+            expired.append(rid)
+    def age(rid):
+        return (cache[rid]["at"] if rid in cache else datetime.min.replace(tzinfo=timezone.utc), rid)
+    requested = sorted(dirty, key=age) + sorted(expired, key=age)
+    selected = requested if max_rules is None else requested[:max_rules]
+    return cache, selected, len(requested) - len(selected)
+
+
+def read_live_status(repo, *, previous=None, max_rules=None):
+    """Read fresh metadata and a bounded batch of canonical logical summaries.
+
+    A changed rule with no new summary is explicitly unknown; unchanged but
+    expired summaries can be displayed as last-known while awaiting refresh.
+    """
     now = datetime.now(timezone.utc)
     with repo.connect() as conn:
-        # Transaction-local isolation: the psycopg 3 connection is reused by other callers.
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         rows = _metadata(conn)
-        summaries, logical_read_at = _reuse_summaries(previous, rows, now)
-        summaries.update(_summaries(repo, conn, [row["id"] for row in rows
-                                                 if int(row["id"]) not in summaries]))
+        cache, selected, refresh_pending = _summary_plan(previous, rows, now, max_rules)
+        row_by_id = {int(row["id"]): row for row in rows}
+        summaries = _summaries(repo, conn, selected) if selected else {}
+        for rid, summary in summaries.items():
+            cache[rid] = {"key": _summary_key(row_by_id[rid]), "summary": summary, "at": now}
         events = _event_rows(conn)
+        errors = repo.count_uncleared_faulty_deliveries(conn=conn)
         with conn.cursor() as cur:
             cur.execute("SELECT role, last_seen_at FROM runtime_heartbeat")
             roles = [dict(row) for row in cur.fetchall()]
     counts = Counter()
+    missing = 0
+    stamps = []
     for row in rows:
-        row["summary"] = summaries.get(int(row["id"]), {})
-        row["state"] = rule_state(row, row["summary"])
+        entry = cache.get(int(row["id"]))
+        valid = entry is not None and entry["key"] == _summary_key(row)
+        summary = entry["summary"] if valid else None
+        row["summary"] = summary if valid else {}
+        row["state"] = rule_state(row, summary)
         counts[row["state"]] += 1
+        if valid:
+            stamps.append(entry["at"])
+        else:
+            missing += 1
     return {"rules": rows, "counts": dict(counts), "events": events,
             "roles": roles, "read_at": datetime.now(timezone.utc),
-            "logical_read_at": logical_read_at}
+            "logical_read_at": min(stamps, default=now), "summary_cache": cache,
+            "summary_missing": missing, "refresh_pending": refresh_pending,
+            "uncleared_faulty": errors}
 
 
 def parse_time(value):
@@ -435,9 +471,15 @@ def _ensure_settings(cur):
     """)
 
 
+def _sent_at_key(value):
+    """Canonical JSON/text representation for both legacy TEXT and TIMESTAMPTZ."""
+    parsed = parse_time(value)
+    return parsed.astimezone(timezone.utc).isoformat() if parsed is not None else value
+
+
 def _open_scan_key(row):
     # This is a cache key, never publication evidence or an eligibility fence.
-    return [row["mode"], row["last_sent_at"], row["fault_signature"],
+    return [row["mode"], _sent_at_key(row["last_sent_at"]), row["fault_signature"],
             row["has_pending"], row["has_processing"], row["active_job"], row["uncertain"],
             row.get("open_signature", "")]
 
@@ -623,7 +665,7 @@ def _observe_completions_once(repo):
                     fault_keys = old["logical_fault_keys"] if old else None
                 logical_total = int(summary["total"]) if summary is not None else int(old["logical_total"]) if old else 0
                 logical_completed = int(summary["completed"]) if summary is not None else int(old["logical_completed"]) if old else 0
-                baseline_sent = initialized_at.isoformat() if first_open else row["last_sent_at"]
+                baseline_sent = _sent_at_key(initialized_at if first_open else row["last_sent_at"])
                 completed_keys = (summary["completed_keys"] if summary is not None
                                   else old["logical_completed_keys"] if old else None)
                 new = (baseline_sent, int(row["faulty_count"]), logical_faults,
@@ -632,7 +674,7 @@ def _observe_completions_once(repo):
                 fields = ("last_sent_at", "faulty_count", "logical_faulty_count",
                           "fault_signature", "logical_total", "logical_completed", "mode",
                           "logical_fault_keys", "logical_completed_keys", "reopened")
-                if old and new == tuple(old[field] for field in fields):
+                if old and new == (_sent_at_key(old["last_sent_at"]), *(old[field] for field in fields[1:])):
                     continue
                 cur.execute("""
                     INSERT INTO live_status_rule_observations(

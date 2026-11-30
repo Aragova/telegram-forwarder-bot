@@ -731,3 +731,24 @@ def test_stalled_post_send_reaction_returns_nonfatal_timeout(monkeypatch):
         delivery_id=692691,
     ))
     assert result == {"applied": False, "enqueued": False, "reason": "reaction_timeout"}
+
+
+
+def test_normal_reaction_unresolved_peer_does_not_retry_other_emojis(caplog):
+    from app.reaction_delivery import ReactionDelivery
+
+    class UnresolvedClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def __call__(self, _request):
+            self.calls += 1
+            raise ValueError("Could not find the input entity for PeerChannel(channel_id=3989519193) (PeerChannel).")
+
+    client = UnresolvedClient()
+    result = asyncio.run(ReactionDelivery(None)._try_add_normal_reaction(
+        client, -1003989519193, 886, "reactor_2", rule_id=269,
+    ))
+    assert result is False
+    assert client.calls == 1
+    assert "NORMAL_REACTION_PEER_UNRESOLVED" in caplog.text
