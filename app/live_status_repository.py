@@ -449,13 +449,16 @@ def _skip_open_scan(row, old, now):
                 and 0 <= (now - stamp).total_seconds() < LOGICAL_REFRESH_SECONDS)
 
 
-def _needs_reopen_scan(row, old):
+def _needs_reopen_scan(row, old, now):
     """Check actual logical identities only for a previously drained queue."""
     return bool(
         old and old["mode"] == row["mode"] and row["is_active"]
         and not row["rescan_owner_token"] and not row["rescan_operation"]
         and not old["reopened"] and old["logical_completed_keys"]
         and (row["has_pending"] or row["has_processing"] or row["faulty_count"])
+        and not (row["mode"] == "video" and old["last_open_scan_at"]
+                 and old["last_open_scan_key"] == _open_scan_key(row)
+                 and 0 <= (now - old["last_open_scan_at"]).total_seconds() < LOGICAL_REFRESH_SECONDS)
     )
 
 
@@ -494,11 +497,12 @@ def observe_completions(repo):
             or row["mode"] != previous[int(row["id"])]["mode"]
             or row.get("fault_signature", "") != previous[int(row["id"])]["fault_signature"]
         }
+        watched = candidates | baselines
         now = datetime.now(timezone.utc)
         scan_ids = sorted(
             int(row["id"]) for row in rows
-            if _needs_reopen_scan(row, previous.get(int(row["id"])))
-            or (int(row["id"]) in candidates | baselines
+            if _needs_reopen_scan(row, previous.get(int(row["id"])), now)
+            or (int(row["id"]) in watched
                 and not _skip_open_scan(row, previous.get(int(row["id"])), now)
                 and (row["is_active"] or int(row["id"]) not in previous
                      or previous[int(row["id"])]["mode"] != row["mode"]
@@ -516,10 +520,18 @@ def observe_completions(repo):
                 if old is not None and not row["is_active"] and not mode_changed and not rescanning:
                     # Preserve new evidence until the rule is resumed.
                     continue
-                if _needs_reopen_scan(row, old) and summary is not None:
+                if _needs_reopen_scan(row, old, now) and summary is not None:
                     if set(summary["open_keys"]).intersection(old["logical_completed_keys"]):
                         cur.execute("UPDATE live_status_rule_observations SET reopened=TRUE WHERE rule_id=%s", (rid,))
                         old["reopened"] = True
+                    elif row["mode"] == "video":
+                        # Excluded photos can keep physical pending flags set
+                        # indefinitely. Bound repeated negative logical scans.
+                        cur.execute("""
+                            UPDATE live_status_rule_observations
+                            SET last_open_scan_key=%s::jsonb,last_open_scan_at=NOW()
+                            WHERE rule_id=%s
+                        """, (json.dumps(_open_scan_key(row)), rid))
                 kind = (
                     completion_kind(row, summary, old, initialized_at)
                     if rid in candidates and summary is not None else None
@@ -653,7 +665,8 @@ def claim_notification(repo):
                 FROM live_status_notification_settings s
                 WHERE s.singleton AND e.send_status='pending'
                   AND ((e.kind='success' AND NOT s.success_enabled)
-                    OR (e.kind='errors' AND NOT s.errors_enabled))
+                    OR (e.kind='errors' AND NOT s.errors_enabled)
+                    OR NOT EXISTS (SELECT 1 FROM routing r WHERE r.id=e.rule_id))
             """)
             cur.execute("""
                 WITH candidate AS (
@@ -676,6 +689,20 @@ def begin_notification(repo, event_id, claim_token):
         with conn.cursor() as cur:
             _ensure_settings(cur)
             cur.execute("SELECT singleton FROM live_status_notification_settings WHERE singleton FOR UPDATE")
+            # Serialize admission with rule deletion. Once admitted, the
+            # external send cannot be recalled, just as with category disable.
+            cur.execute("""
+                SELECT r.id FROM routing r
+                JOIN live_status_completion_events e ON e.rule_id=r.id
+                WHERE e.id=%s AND e.claim_token=%s AND e.send_status='sending'
+                AND NOT e.send_started FOR KEY SHARE OF r
+            """, (event_id, claim_token))
+            if cur.fetchone() is None:
+                cur.execute("""
+                    UPDATE live_status_completion_events SET send_status='disabled'
+                    WHERE id=%s AND claim_token=%s AND send_status='sending' AND NOT send_started
+                """, (event_id, claim_token))
+                return False
             cur.execute("""
                 UPDATE live_status_completion_events e SET send_started=TRUE
                 FROM live_status_notification_settings s
@@ -699,8 +726,10 @@ def finish_notification(repo, event_id, claim_token, outcome):
                 cur.execute("SELECT singleton FROM live_status_notification_settings WHERE singleton FOR UPDATE")
                 cur.execute("""
                     UPDATE live_status_completion_events e
-                    SET send_status=CASE WHEN (e.kind='success' AND s.success_enabled)
-                        OR (e.kind='errors' AND s.errors_enabled) THEN 'pending' ELSE 'disabled' END,
+                    SET send_status=CASE WHEN ((e.kind='success' AND s.success_enabled)
+                        OR (e.kind='errors' AND s.errors_enabled))
+                        AND EXISTS (SELECT 1 FROM routing r WHERE r.id=e.rule_id)
+                        THEN 'pending' ELSE 'disabled' END,
                         notified_at=NULL, claimed_at=NULL, claim_token=NULL
                     FROM live_status_notification_settings s
                     WHERE s.singleton AND e.id=%s AND e.send_status='sending' AND e.claim_token=%s

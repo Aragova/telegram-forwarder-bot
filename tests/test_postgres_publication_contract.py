@@ -3264,13 +3264,15 @@ def test_live_status_disable_revokes_unstarted_claim_but_not_admitted_send(repo)
         begin_notification, finish_notification, set_notification,
     )
 
+    _, rule_id, _, _, _, _ = seed(repo, uuid4().int % 10**12)
+
     def insert_claim():
         with repo.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
                     INSERT INTO live_status_completion_events(rule_id,kind,payload,send_status,claimed_at,send_started,claim_token)
-                    VALUES(-1,'success','{}','sending',NOW(),FALSE,%s) RETURNING id,claim_token
-                """, (uuid4().hex,))
+                    VALUES(%s,'success','{}','sending',NOW(),FALSE,%s) RETURNING id,claim_token
+                """, (rule_id, uuid4().hex))
                 return cur.fetchone()
 
     def state(event):
@@ -3307,6 +3309,7 @@ def test_live_status_recovers_unstarted_claim_and_fences_old_owner(repo):
     unstarted_id = -(uuid4().int % 10**12 + 10**12)
     started_id = unstarted_id - 1
     old_token = uuid4().hex
+    _, rule_id, _, _, _, _ = seed(repo, uuid4().int % 10**12)
     set_notification(repo, "success", True)
     try:
         with repo.connect() as conn:
@@ -3315,8 +3318,8 @@ def test_live_status_recovers_unstarted_claim_and_fences_old_owner(repo):
                     cur.execute("""
                         INSERT INTO live_status_completion_events
                         (id,rule_id,kind,payload,send_status,claimed_at,send_started,claim_token)
-                        VALUES(%s,-1,'success','{}','sending',NOW()-INTERVAL '6 minutes',%s,%s)
-                    """, (event_id, started, old_token))
+                        VALUES(%s,%s,'success','{}','sending',NOW()-INTERVAL '6 minutes',%s,%s)
+                    """, (event_id, rule_id, started, old_token))
         event = claim_notification(repo)
         assert event["id"] == unstarted_id
         token = event["claim_token"]
@@ -3374,3 +3377,34 @@ def test_live_status_reopened_item_plus_new_post_reports_completion(repo):
             assert cur.fetchall() == [{"kind": "success"}]
             cur.execute("SELECT reopened FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
             assert not cur.fetchone()["reopened"]
+
+
+def test_live_status_deleted_rule_cannot_admit_unstarted_notification(repo):
+    from app.live_status_repository import begin_notification, claim_notification, set_notification
+
+    suffix = uuid4().hex
+    event_id = -(uuid4().int % 10**12 + 10**12)
+    set_notification(repo, "success", True)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO routing(source_id,target_id,created_date,tenant_id) VALUES(%s,%s,'2026-01-01',1) RETURNING id",
+                        (f"source-{suffix}", f"target-{suffix}"))
+            rid = cur.fetchone()["id"]
+            cur.execute("""INSERT INTO live_status_completion_events(id,rule_id,kind,payload,send_status)
+                           VALUES(%s,%s,'success','{}','pending')""", (event_id, rid))
+    try:
+        event = claim_notification(repo)
+        assert event["id"] == event_id
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM routing WHERE id=%s", (rid,))
+        assert not begin_notification(repo, event_id, event["claim_token"])
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT send_status FROM live_status_completion_events WHERE id=%s", (event_id,))
+                assert cur.fetchone()["send_status"] == "disabled"
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM live_status_completion_events WHERE id=%s", (event_id,))
+                cur.execute("DELETE FROM routing WHERE id=%s", (rid,))
