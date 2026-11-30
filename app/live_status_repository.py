@@ -58,10 +58,31 @@ CREATE INDEX IF NOT EXISTS idx_live_status_completion_sending
     ON live_status_completion_events(claimed_at) WHERE send_status='sending';
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_rule
     ON live_status_completion_events(rule_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_live_status_active_jobs_rule
-    ON jobs ((payload_json->>'rule_id'), status, job_type)
-    WHERE status IN ('pending','leased','processing','retry');
 """
+
+# Run separately from transactional schema initialization. A failed concurrent
+# build may leave an invalid index; retry on the next startup.
+def ensure_active_jobs_index(client):
+    with client.connect_ddl() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(174526031, 2) AS acquired")
+            if not cur.fetchone()["acquired"]:
+                return
+            cur.execute("""
+                SELECT indisvalid FROM pg_index
+                WHERE indexrelid=to_regclass('idx_live_status_active_jobs_rule')
+            """)
+            existing = cur.fetchone()
+            if existing and existing["indisvalid"]:
+                return
+            if existing:
+                cur.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_live_status_active_jobs_rule")
+            cur.execute("""
+                CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_live_status_active_jobs_rule
+                ON jobs ((payload_json->>'rule_id'), status, job_type)
+                WHERE status IN ('pending','leased','processing','retry')
+            """)
+
 
 # Use the existing rule/status indexes for cheap background observation.
 # In-flight attempts and unresolved publication receipts fence a completion.

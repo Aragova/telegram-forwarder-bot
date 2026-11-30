@@ -3227,3 +3227,21 @@ def test_live_status_job_lookup_scoped_to_rule_and_indexed(repo):
             assert "idx_live_status_active_jobs_rule" in plan
         item = next(row for row in _metadata(conn) if row["id"] == rule_id)
         assert item["active_job"] and item["stage"] == "video_delivery"
+
+
+def test_live_status_index_concurrent_migration_is_idempotent(repo):
+    from app.live_status_repository import SCHEMA, ensure_active_jobs_index
+
+    assert "idx_live_status_active_jobs_rule" not in SCHEMA
+    with repo.client.connect_ddl() as conn:
+        assert conn.autocommit
+        with conn.cursor() as cur:
+            cur.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_live_status_active_jobs_rule")
+    ensure_active_jobs_index(repo.client)
+    ensure_active_jobs_index(repo.client)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            assert not conn.autocommit
+            cur.execute("""SELECT indisvalid FROM pg_index
+                WHERE indexrelid=to_regclass('idx_live_status_active_jobs_rule')""")
+            assert cur.fetchone()["indisvalid"]
