@@ -204,7 +204,7 @@ def completed_view(snapshot, page):
         v.line()
         v.line(f'{STATE_LABELS[row["state"]]} · <b>{number(s["completed"])} из {number(s["total"])}</b>')
         if s["faulty"]:
-            v.line(f'Не отправлено: {number(s["faulty"])}')
+            v.line(f'С ошибками: {number(s["faulty"])}')
         _rule_button(v, row, "success" if row["state"] == "completed" else "danger")
     _pagination(v, "dashboard_done", page, pages)
     v.buttons(("⬅️ Живой статус", "dashboard_home", None), footer=True)
@@ -263,13 +263,13 @@ def notification_view(event):
     v.line()
     v.line(f'📦 Всего постов: <b>{number(p["total"])}</b>')
     v.line(f'✅ Опубликовано: <b>{number(p["completed"])}</b>')
-    v.line(f'⚠️ Не отправлено: <b>{number(p["faulty"])}</b>')
+    v.line(f'⚠️ С ошибками: <b>{number(p["faulty"])}</b>')
     v.line(f'🕒 Зафиксировано: {time_label(event["created_at"], full=True)}')
     v.line()
     if event["kind"] == "success":
         v.line("На момент завершения все посты очереди были опубликованы. Правило остаётся включённым и ждёт новые посты.")
     else:
-        v.line("Часть публикаций не отправлена. Откройте правило и проверьте ошибки.")
+        v.line("Часть публикаций завершилась с ошибками или без подтверждения. Откройте правило и проверьте ошибки.")
         v.buttons(("⚠️ Посмотреть ошибки", "faulty_page:0", "danger"))
     v.buttons(("📂 Открыть правило", f'rule_card:{event["rule_id"]}', "primary"))
     v.buttons(("📊 Живой статус", "dashboard_home", None), footer=True)

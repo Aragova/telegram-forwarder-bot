@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS live_status_rule_observations (
     fault_signature TEXT NOT NULL DEFAULT '',
     logical_total BIGINT NOT NULL DEFAULT 0,
     logical_completed BIGINT NOT NULL DEFAULT 0,
-    logical_fault_keys JSONB NULL
+    logical_fault_keys JSONB NULL,
+    mode TEXT NULL
 );
 ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS logical_faulty_count BIGINT NOT NULL DEFAULT 0;
@@ -34,7 +35,8 @@ ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS fault_signature TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS logical_total BIGINT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS logical_completed BIGINT NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS logical_fault_keys JSONB NULL;
+    ADD COLUMN IF NOT EXISTS logical_fault_keys JSONB NULL,
+    ADD COLUMN IF NOT EXISTS mode TEXT NULL;
 CREATE TABLE IF NOT EXISTS live_status_completion_events (
     id BIGSERIAL PRIMARY KEY,
     rule_id BIGINT NOT NULL,
@@ -55,7 +57,8 @@ CREATE INDEX IF NOT EXISTS idx_live_status_completion_rule
 """
 
 # Use the existing rule/status indexes for cheap background observation.
-# Only currently relevant non-sent deliveries can fence a completion.
+# In-flight attempts and unresolved publication receipts fence a completion.
+# Terminal faulty deliveries remain errors; this view never authorizes replay.
 _METADATA_SQL = """
 WITH active_jobs AS (
     SELECT payload_json->>'rule_id' AS rule_key,
@@ -76,10 +79,15 @@ SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
        EXISTS (
            SELECT 1 FROM delivery_attempts a
            JOIN deliveries d ON d.id=a.delivery_id AND d.rule_id=a.rule_id
-           WHERE a.rule_id=r.id AND d.status<>'sent'
-             AND a.status IN ('sending','accepted','failed_after_send')
+           LEFT JOIN telegram_publication_receipts pr ON pr.idempotency_key=a.idempotency_key
+           WHERE a.rule_id=r.id AND a.status IN ('sending','accepted','failed_after_send')
              AND a.idempotency_key NOT LIKE 'archived:%%'
              AND a.idempotency_key NOT LIKE '%%:rescan:%%'
+             AND (
+                 (pr.idempotency_key IS NULL AND d.status IN ('pending','processing'))
+                 OR (a.status='accepted' AND pr.rule_id=a.rule_id
+                     AND pr.published_ids IS NULL AND pr.manual_review IS NULL)
+             )
        ) AS uncertain,
        EXISTS (
            SELECT 1 FROM campaign_top_time_pauses cp
@@ -142,6 +150,11 @@ def _summaries(repo, conn, ids, *, include_fault_keys=False):
             # Consume each group before advancing, without copying raw rows.
             result[int(rule_id)] = repo._summarize_rule_logical_items(
                 items, include_fault_keys=include_fault_keys,
+            )
+    for rule_id in ids:
+        if int(rule_id) not in result:
+            result[int(rule_id)] = repo._summarize_rule_logical_items(
+                [], include_fault_keys=include_fault_keys,
             )
     return result
 
@@ -263,6 +276,8 @@ def completion_candidate(row, previous, initialized_at):
         return False
     if row["mode"] != "video" and (row["has_pending"] or row["has_processing"]):
         return False
+    if previous is not None and "mode" in previous and previous["mode"] != row["mode"]:
+        return False
     if _sent_changed(row, previous, initialized_at):
         return True
     if previous is None:
@@ -273,6 +288,8 @@ def completion_candidate(row, previous, initialized_at):
 
 def completion_kind(row, summary, previous, initialized_at):
     """An ignored non-video fault must not generate a completion notification."""
+    if previous is not None and "mode" in previous and previous["mode"] != row["mode"]:
+        return None
     state = rule_state(row, summary)
     sent_changed = _sent_changed(row, previous, initialized_at)
     if state == "completed":
@@ -348,6 +365,7 @@ def observe_completions(repo):
             int(row["id"]) for row in rows
             if int(row["id"]) not in previous
             or previous[int(row["id"])]["logical_fault_keys"] is None
+            or row["mode"] != previous[int(row["id"])]["mode"]
             or row.get("fault_signature", "") != previous[int(row["id"])]["fault_signature"]
         }
         summaries = _summaries(repo, conn, sorted(candidates | baselines), include_fault_keys=True)
@@ -356,6 +374,7 @@ def observe_completions(repo):
             for row in rows:
                 rid = int(row["id"])
                 old = previous.get(rid)
+                mode_changed = old is not None and old["mode"] != row["mode"]
                 rescanning = bool(row["rescan_owner_token"] or row["rescan_operation"])
                 summary = summaries.get(rid)
                 kind = (
@@ -378,7 +397,7 @@ def observe_completions(repo):
                     bool(summary.get("processing") or summary.get("pending")) if summary is not None
                     else row["has_processing"] or row["has_pending"]
                 )
-                if (row["is_active"] and open_now and not rescanning
+                if (row["is_active"] and open_now and not rescanning and not mode_changed
                         and preserve_open_baseline(row, old, initialized_at)):
                     continue
                 if summary is not None:
@@ -393,23 +412,23 @@ def observe_completions(repo):
                 logical_total = int(summary["total"]) if summary is not None else int(old["logical_total"]) if old else 0
                 logical_completed = int(summary["completed"]) if summary is not None else int(old["logical_completed"]) if old else 0
                 new = (row["last_sent_at"], int(row["faulty_count"]), logical_faults,
-                       row["fault_signature"], logical_total, logical_completed, fault_keys)
+                       row["fault_signature"], logical_total, logical_completed, row["mode"], fault_keys)
                 fields = ("last_sent_at", "faulty_count", "logical_faulty_count",
-                          "fault_signature", "logical_total", "logical_completed", "logical_fault_keys")
+                          "fault_signature", "logical_total", "logical_completed", "mode", "logical_fault_keys")
                 if old and new == tuple(old[field] for field in fields):
                     continue
                 cur.execute("""
                     INSERT INTO live_status_rule_observations(
                         rule_id,last_sent_at,faulty_count,logical_faulty_count,
-                        fault_signature,logical_total,logical_completed,logical_fault_keys)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+                        fault_signature,logical_total,logical_completed,mode,logical_fault_keys)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
                     ON CONFLICT(rule_id) DO UPDATE SET last_sent_at=EXCLUDED.last_sent_at,
                         faulty_count=EXCLUDED.faulty_count,
                         logical_faulty_count=EXCLUDED.logical_faulty_count,
                         fault_signature=EXCLUDED.fault_signature,
                         logical_total=EXCLUDED.logical_total,
                         logical_completed=EXCLUDED.logical_completed,
-                        logical_fault_keys=EXCLUDED.logical_fault_keys
+                        mode=EXCLUDED.mode,logical_fault_keys=EXCLUDED.logical_fault_keys
                 """, (rid, *new[:-1], json.dumps(fault_keys) if fault_keys is not None else None))
         return created
 

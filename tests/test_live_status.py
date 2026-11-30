@@ -70,7 +70,7 @@ def test_completed_and_notification_views_are_russian_and_safe():
                               total=10, completed=9, faulty=1))
     view = notification_view(event)
     assert escape("<A>&") in view.text
-    assert "Не отправлено: <b>1</b>" in view.text
+    assert "С ошибками: <b>1</b>" in view.text
     assert "failed_after_send" not in view.text
     assert "dashboard_notify:success:0" in settings_view(dict(success_enabled=True, errors_enabled=False)).rich_html
 
@@ -290,3 +290,12 @@ def test_legacy_admin_alert_preserves_attempt_cooldown_for_rejected_and_unknown_
                    "retry_after", "chat_retry_after_active"):
         asyncio.run(scenario(reason))
     asyncio.run(scenario(None, fallback=True))
+
+
+def test_completion_never_compares_logical_counts_across_modes():
+    started = datetime(2026, 11, 30, 13, tzinfo=timezone.utc)
+    old = {"mode":"repost","last_sent_at":None,"faulty_count":0,
+           "logical_faulty_count":0,"logical_total":1,"logical_completed":1}
+    r = row(mode="video")
+    assert not completion_candidate(r, old, started)
+    assert completion_kind(r, summary(total=3,completed=3), old, started) is None

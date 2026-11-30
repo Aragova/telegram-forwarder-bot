@@ -2854,19 +2854,22 @@ def test_live_status_completion_outbox_uses_committed_logical_state(repo):
     finally:
         restarted.client.close_all_connections()
 
-    # A new attempt that ended ambiguously is never reported as completed.
+    # An ambiguous in-flight attempt cannot be reported as completed.
     with repo.connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=ANY(%s)", (ids,))
+            cur.execute("UPDATE deliveries SET status='processing' WHERE id=ANY(%s)", (ids,))
             cur.execute("UPDATE delivery_attempts SET status='failed_after_send' WHERE idempotency_key=%s", (key,))
     observe_completions(repo)
     assert len(events()) == 1
     row = next(r for r in read_live_status(repo)["rules"] if r["id"] == rule_id)
     assert row["state"] == "uncertain"
+    # Terminal quarantine is an error, not proof of failure or a replay grant.
     with repo.connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE delivery_attempts SET status='failed_before_send' WHERE idempotency_key=%s", (key,))
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=ANY(%s)", (ids,))
     observe_completions(repo)
+    assert next(r for r in read_live_status(repo)["rules"] if r["id"] == rule_id)["state"] == "errors"
+    assert repo.get_delivery_attempt_by_idempotency_key(key)["status"] == "failed_after_send"
     rows = events()
     assert len(rows) == 2 and rows[-1]["kind"] == "errors"
     assert rows[-1]["payload"]["faulty"] == 1
@@ -3055,3 +3058,65 @@ def test_live_status_detects_replaced_logical_failure_without_count_growth(repo)
             rows = cur.fetchall()
             assert len(rows) == 1 and rows[0]["kind"] == "errors"
             assert rows[0]["payload"]["faulty"] == 1
+
+
+def test_live_status_reviewed_receipt_does_not_block_terminal_errors(repo):
+    from app.live_status_repository import observe_completions, read_live_status
+
+    seeded = seed(repo, uuid4().int % 10**12)
+    key, rule_id, ids, _, _, _ = seeded
+    assert register(repo, seeded, [901])
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE telegram_publication_receipts SET deadline_at=NOW()-INTERVAL '1 second' WHERE idempotency_key=%s", (key,))
+    assert repo.expire_publication_receipt(key, "publication_receipt_expired_no_resend")
+    assert next(r for r in read_live_status(repo)["rules"] if r["id"] == rule_id)["state"] == "uncertain"
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET is_active=FALSE WHERE id=%s", (rule_id,))
+    assert repo.acknowledge_expired_publication_receipt(key, operator="test", note="reviewed")
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET is_active=TRUE WHERE id=%s", (rule_id,))
+    assert next(r for r in read_live_status(repo)["rules"] if r["id"] == rule_id)["state"] == "errors"
+    observe_completions(repo)
+    assert repo.get_delivery_attempt_by_idempotency_key(key)["status"] == "accepted"
+    assert repo.get_delivery(ids[0])["status"] == "faulty"
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            assert all(row["kind"] == "errors" for row in cur.fetchall())
+
+
+def test_live_status_rebaselines_mode_switch_before_single_live_video(repo):
+    from datetime import datetime, timezone
+    from app.live_status_repository import observe_completions
+
+    key, rule_id, ids, _, source, _ = seed(repo, uuid4().int % 10**12, count=3)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='repost',last_sent_at='2026-01-01T00:00:00+00:00' WHERE id=%s", (rule_id,))
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=ANY(%s)", (ids,))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='video' WHERE id=%s", (rule_id,))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT mode,logical_total,logical_completed FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchone() == {"mode":"video","logical_total":3,"logical_completed":3}
+            cur.execute("""INSERT INTO posts(message_id,source_channel,content_json,created_at)
+                           VALUES(2001,%s,'{"media_kind":"video"}','2026-11-30') RETURNING id""", (source,))
+            post_id = cur.fetchone()["id"]
+            cur.execute("""INSERT INTO deliveries(rule_id,post_id,status,created_at,tenant_id)
+                           VALUES(%s,%s,'sent','2026-11-30',1)""", (rule_id, post_id))
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s",
+                        (datetime.now(timezone.utc).isoformat(), rule_id))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchone()["n"] == 0
