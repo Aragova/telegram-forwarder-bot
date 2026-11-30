@@ -153,3 +153,86 @@ def test_first_observation_preserves_new_completion_evidence_but_not_historical(
     historical = fault | {"created_date": "2026-01-01"}
     assert not preserve_open_baseline(historical, None, started)
     assert not completion_candidate(historical | {"active_job": False}, None, started)
+
+
+def test_notification_failure_classifies_definitive_rejection():
+    from app.live_status_repository import notification_failure_status
+
+    for reason in ("forbidden", "chat_not_found", "telegram_bad_request_unknown", "message_id_invalid"):
+        assert notification_failure_status(reason) == "failed"
+    for reason in ("unexpected_error", "timeout", None):
+        assert notification_failure_status(reason) == "uncertain"
+
+
+def test_live_post_does_not_repeat_backlog_completion_or_old_error():
+    started = datetime(2026, 11, 30, 13, tzinfo=timezone.utc)
+    old = {"last_sent_at": "2026-11-30T13:30:00+00:00",
+           "faulty_count": 0, "logical_faulty_count": 0,
+           "logical_total": 10, "logical_completed": 10}
+    assert completion_kind(row(), summary(total=11, completed=11), old, started) is None
+    assert completion_kind(row(), summary(total=12, completed=12), old, started) == "success"
+    assert completion_kind(row(), summary(), old, started) == "success"  # replay
+    old["logical_faulty_count"] = 1
+    assert completion_kind(row(faulty_count=1), summary(total=11, completed=10, faulty=1), old, started) is None
+    assert completion_kind(row(faulty_count=2), summary(total=12, completed=10, faulty=2), old, started) == "errors"
+
+
+def test_count_neutral_fault_replacement_is_a_candidate():
+    started = datetime(2026, 11, 30, 13, tzinfo=timezone.utc)
+    r = row(mode="video", faulty_count=1, fault_signature="video")
+    old = {"last_sent_at": r["last_sent_at"], "faulty_count": 1,
+           "fault_signature": "photo", "logical_faulty_count": 0}
+    assert completion_candidate(r, old, started)
+    assert completion_kind(r, summary(completed=9, faulty=1), old, started) == "errors"
+
+
+def test_auto_refresh_reuses_only_unchanged_summaries_with_bounded_age():
+    from datetime import timedelta
+    from app.live_status_repository import _reuse_summaries, LOGICAL_REFRESH_SECONDS
+
+    now = datetime.now(timezone.utc)
+    original = row(summary=summary(), fault_signature="a")
+    prior = {"rules": [original], "logical_read_at": now}
+    cached, stamp = _reuse_summaries(prior, [original], now + timedelta(seconds=30))
+    assert cached == {214: summary()} and stamp == now
+    changed = original | {"fault_signature": "b"}
+    assert _reuse_summaries(prior, [changed], now + timedelta(seconds=30))[0] == {}
+    assert _reuse_summaries(prior, [original], now + timedelta(seconds=LOGICAL_REFRESH_SECONDS))[0] == {}
+    assert _reuse_summaries(None, [original], now)[0] == {}
+
+
+def test_notification_loop_wakes_on_stop_and_does_not_admit_new_claim():
+    import asyncio
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                and n.name == "live_status_notification_loop")
+
+    async def scenario(stop_during_observe):
+        stop = asyncio.Event()
+        observed = asyncio.Event()
+        repo = SimpleNamespace(observe_completions=object(), claim_notification=object())
+
+        async def run_db(fn, *args):
+            if fn is repo.observe_completions:
+                observed.set()
+                if stop_during_observe:
+                    stop.set()
+            return None
+
+        db_call = AsyncMock(side_effect=run_db)
+        ns = {"asyncio": asyncio, "runtime_ownership": SimpleNamespace(can_poll=True),
+              "run_db": db_call, "live_status_repo": repo, "db": object(), "logger": Mock()}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "bot.py", "exec"), ns)
+        task = asyncio.create_task(ns["live_status_notification_loop"](stop))
+        await observed.wait()
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
+        assert db_call.await_count == (1 if stop_during_observe else 2)
+
+    asyncio.run(scenario(True))
+    asyncio.run(scenario(False))

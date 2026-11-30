@@ -415,6 +415,7 @@ def test_shutdown_persists_late_evidence_before_propagating_failed_drain():
             "runtime_ownership": SimpleNamespace(begin_shutdown=lambda: None),
             "scheduler_runtime_task": None, "rescan_recovery_task": None,
             "rescan_recovery_stop": None, "rescan_recovery_job": None,
+            "live_status_notification_stop": None, "live_status_notification_task": None,
             "reaction_worker_task": None, "reaction_worker_stop": None,
             "rule_ui_tasks": {}, "dashboard_tasks": {},
             "channel_title_sync_task": None, "job_watchdog_task": None,

@@ -180,7 +180,8 @@ def home_view(snapshot, *, running, forwarding_active):
               ("⚙️ Диагностика", "diag_center", None))
     v.line()
     stamp = snapshot["read_at"].astimezone(USER_TZ).strftime("%H:%M:%S")
-    v.line(f"<i>Данные на {stamp} · автообновление {'включено' if running else 'на паузе'}</i>")
+    logical_stamp = snapshot.get("logical_read_at", snapshot["read_at"]).astimezone(USER_TZ).strftime("%H:%M:%S")
+    v.line(f"<i>Статус на {stamp} · счётчики с {logical_stamp} · автообновление {'включено' if running else 'на паузе'}</i>")
     v.buttons(("🔄 Обновить", "dashboard_refresh", "primary"),
               ("⏸ Пауза" if running else "▶️ Возобновить", "dashboard_stop" if running else "dashboard_resume", None),
               footer=True)

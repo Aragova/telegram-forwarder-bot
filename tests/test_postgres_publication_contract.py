@@ -2986,3 +2986,47 @@ def test_live_status_first_observation_during_last_active_job(repo, final_status
     assert events() == [{"kind": kind}]
     observe_completions(repo)
     assert events() == [{"kind": kind}]
+
+
+def test_live_status_fault_signature_detects_count_neutral_video_failure(repo):
+    from app.live_status_repository import observe_completions
+
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12, count=2)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='video',last_sent_at=NULL WHERE id=%s", (rule_id,))
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[1],))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+            cur.execute("""UPDATE posts SET content_json='{"media_kind":"photo"}'
+                WHERE id=(SELECT post_id FROM deliveries WHERE id=%s)""", (ids[1],))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[1],))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind,payload FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            rows = cur.fetchall()
+            assert len(rows) == 1 and rows[0]["kind"] == "errors"
+            assert rows[0]["payload"]["faulty"] == 1
+
+
+def test_live_status_channel_lookup_is_single_row_even_with_legacy_duplicates(repo):
+    from app.live_status_repository import _metadata
+
+    _, rule_id, _, _, source, target = seed(repo, uuid4().int % 10**12)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            # Shadow the production table in this transaction; do not remove
+            # or weaken the real unique index.
+            cur.execute("CREATE TEMP TABLE channels (LIKE public.channels INCLUDING DEFAULTS) ON COMMIT DROP")
+            for channel, kind in ((source, "source"), (target, "target")):
+                for title in ("Old", "New"):
+                    cur.execute("""INSERT INTO channels(channel_id,channel_type,title,added_date,tenant_id)
+                                   VALUES(%s,%s,%s,'2026-01-01',1)""", (channel, kind, title))
+        rows = [r for r in _metadata(conn) if r["id"] == rule_id]
+        assert len(rows) == 1
+        assert rows[0]["source_title"] == rows[0]["target_title"] == "New"

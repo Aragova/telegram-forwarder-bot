@@ -187,6 +187,9 @@ last_notifications: dict[str, datetime] = {}
 rule_ui_tasks: dict[str, asyncio.Task] = {}
 rescan_recovery_task: asyncio.Task | None = None
 rescan_recovery_stop: asyncio.Event | None = None
+live_status_notification_stop: asyncio.Event | None = None
+live_status_notification_task: asyncio.Task | None = None
+live_status_snapshot_cache: dict | None = None
 rescan_recovery_job: asyncio.Task | None = None
 user_handlers_ctx: UserHandlersContext | None = None
 admin_handlers_ctx: AdminHandlersContext | None = None
@@ -1750,9 +1753,12 @@ def _rich_live_status_enabled() -> bool:
     return os.getenv("VIMI_RICH_LIVE_STATUS", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
-async def _dashboard_view(running: bool):
+async def _dashboard_view(running: bool, *, automatic: bool = False):
+    global live_status_snapshot_cache
     try:
-        snapshot = await run_db(live_status_repo.read_live_status, db)
+        previous = live_status_snapshot_cache if automatic else None
+        snapshot = await run_db(live_status_repo.read_live_status, db, previous=previous)
+        live_status_snapshot_cache = snapshot
         return live_status_ui.home_view(
             snapshot, running=running,
             forwarding_active=posting_active if runtime_ownership.can_control_forwarding else None,
@@ -1791,7 +1797,7 @@ async def dashboard_worker(user_id: int, message: Message):
             async with callback_locks.get(message.chat.id, message.message_id):
                 if dashboard_tasks.get(user_id) is not current_task:
                     return
-                view = await _dashboard_view(True)
+                view = await _dashboard_view(True, automatic=True)
                 result = await _edit_live_status(message, view)
                 if edit_result_status(result) == "gone":
                     break
@@ -1820,14 +1826,12 @@ async def _deliver_live_status_notification(event):
     if result.reason in {"retry_after", "chat_retry_after_active"}:
         # A confirmed rate-limit rejection (or a local cooldown) did not send.
         return "pending"
-    if result.reason == "forbidden":
-        return "failed"
-    return "uncertain"
+    return live_status_repo.notification_failure_status(result.reason)
 
 
-async def live_status_notification_loop():
-    """Only polling roles run this, even when the owner has no dashboard open."""
-    while runtime_ownership.can_poll:
+async def live_status_notification_loop(stop_event: asyncio.Event):
+    """Observe committed DB states until the polling runtime signals shutdown."""
+    while not stop_event.is_set() and runtime_ownership.can_poll:
         try:
             await run_db(live_status_repo.observe_completions, db)
         except asyncio.CancelledError:
@@ -1836,6 +1840,8 @@ async def live_status_notification_loop():
             logger.exception("LIVE_STATUS_OBSERVATION_FAILED")
         try:
             for _ in range(10):
+                if stop_event.is_set() or not runtime_ownership.can_poll:
+                    return
                 event = await run_db(live_status_repo.claim_notification, db)
                 if not event:
                     break
@@ -1847,7 +1853,23 @@ async def live_status_notification_loop():
             raise
         except Exception:
             logger.exception("LIVE_STATUS_NOTIFICATION_FAILED")
-        await asyncio.sleep(30)
+        # DB changes may originate in a separate process. Keep a timed
+        # reconciliation, but let shutdown wake the loop immediately.
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=30)
+        except TimeoutError:
+            pass
+
+
+def _start_live_status_notification_runtime():
+    global live_status_notification_stop, live_status_notification_task
+    if runtime_ownership.can_poll and (
+            live_status_notification_task is None or live_status_notification_task.done()):
+        live_status_notification_stop = asyncio.Event()
+        live_status_notification_task = start_background_task(
+            live_status_notification_loop(live_status_notification_stop),
+            name="live-status-notifications",
+        )
 
 
 def format_next_run_user_time(next_run_at: str | None) -> str:
@@ -8726,6 +8748,8 @@ async def _shutdown_runtime(
     global telethon_client, reaction_clients, sender_service, bot, runtime_context, scheduler_runtime_task, job_watchdog_task, reaction_worker_task, reaction_worker_stop, repost_campaign_runtime_tasks, channel_title_sync_task, rescan_recovery_task, rescan_recovery_stop
 
     runtime_ownership.begin_shutdown()
+    if live_status_notification_stop is not None:
+        live_status_notification_stop.set()
     # Signal every producer before awaiting any join. A scheduler SQL tick
     # may still commit its already-started transaction; its jobs are durable.
     if scheduler_runtime_task and not scheduler_runtime_task.done():
@@ -8742,6 +8766,7 @@ async def _shutdown_runtime(
 
     async def drain_producers():
         global scheduler_runtime_task, rescan_recovery_task, rescan_recovery_stop
+        global live_status_notification_task, live_status_notification_stop
         # Keep each owner alive until its SQL/Telegram work has settled.
         # Consumer drains and evidence persistence run concurrently, so a
         # blocked producer cannot keep them admitting new work.
@@ -8752,6 +8777,10 @@ async def _shutdown_runtime(
             await asyncio.gather(rescan_recovery_task, return_exceptions=True)
         rescan_recovery_task = None
         rescan_recovery_stop = None
+        if live_status_notification_task is not None:
+            await asyncio.gather(live_status_notification_task, return_exceptions=True)
+        live_status_notification_task = None
+        live_status_notification_stop = None
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def drain_workers():
@@ -8912,7 +8941,7 @@ async def _start_bot_role() -> None:
     await _prepare_polling_runtime()
     start_background_task(heartbeat_loop("bot", db), name="bot-heartbeat")
     start_background_task(watchdog_loop(db), name="health-watchdog")
-    start_background_task(live_status_notification_loop(), name="live-status-notifications")
+    _start_live_status_notification_runtime()
     _start_repost_campaign_runtime_tasks(role="bot")
     _start_channel_title_sync_runtime()
     _start_rescan_recovery_runtime()
@@ -8965,7 +8994,7 @@ async def _start_all_role() -> None:
     start_background_task(heartbeat_loop("scheduler", db), name="scheduler-heartbeat")
     start_background_task(heartbeat_loop("worker", db), name="worker-heartbeat")
     start_background_task(watchdog_loop(db), name="health-watchdog")
-    start_background_task(live_status_notification_loop(), name="live-status-notifications")
+    _start_live_status_notification_runtime()
     _start_repost_campaign_runtime_tasks(role="all")
     _start_channel_title_sync_runtime()
     _start_rescan_recovery_runtime()

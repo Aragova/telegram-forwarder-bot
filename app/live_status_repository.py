@@ -22,10 +22,17 @@ CREATE TABLE IF NOT EXISTS live_status_rule_observations (
     -- Same representation as routing.last_sent_at; normalized in parse_time.
     last_sent_at TEXT NULL,
     faulty_count BIGINT NOT NULL,
-    logical_faulty_count BIGINT NOT NULL DEFAULT 0
+    logical_faulty_count BIGINT NOT NULL DEFAULT 0,
+    fault_signature TEXT NOT NULL DEFAULT '',
+    logical_total BIGINT NOT NULL DEFAULT 0,
+    logical_completed BIGINT NOT NULL DEFAULT 0
 );
 ALTER TABLE live_status_rule_observations
     ADD COLUMN IF NOT EXISTS logical_faulty_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE live_status_rule_observations
+    ADD COLUMN IF NOT EXISTS fault_signature TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS logical_total BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS logical_completed BIGINT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS live_status_completion_events (
     id BIGSERIAL PRIMARY KEY,
     rule_id BIGINT NOT NULL,
@@ -63,7 +70,7 @@ SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
        j.rule_key IS NOT NULL AS active_job, j.stage,
        EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='pending') AS has_pending,
        EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='processing') AS has_processing,
-       (SELECT COUNT(*) FROM deliveries d WHERE d.rule_id=r.id AND d.status='faulty') AS faulty_count,
+       faults.faulty_count, faults.fault_signature,
        EXISTS (
            SELECT 1 FROM delivery_attempts a
            JOIN deliveries d ON d.id=a.delivery_id AND d.rule_id=a.rule_id
@@ -80,12 +87,23 @@ SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
        ) AS advertising_pause
 FROM routing r
 LEFT JOIN active_jobs j ON j.rule_key=r.id::text
-LEFT JOIN channels s ON s.channel_id=r.source_id
-    AND s.thread_id IS NOT DISTINCT FROM r.source_thread_id
-    AND s.channel_type='source' AND COALESCE(s.tenant_id,1)=COALESCE(r.tenant_id,1)
-LEFT JOIN channels t ON t.channel_id=r.target_id
-    AND t.thread_id IS NOT DISTINCT FROM r.target_thread_id
-    AND t.channel_type='target' AND COALESCE(t.tenant_id,1)=COALESCE(r.tenant_id,1)
+LEFT JOIN LATERAL (
+    SELECT title FROM channels c WHERE c.channel_id=r.source_id
+      AND c.thread_id IS NOT DISTINCT FROM r.source_thread_id
+      AND c.channel_type='source' AND COALESCE(c.tenant_id,1)=COALESCE(r.tenant_id,1)
+    ORDER BY c.is_active DESC,c.id DESC LIMIT 1
+) s ON TRUE
+LEFT JOIN LATERAL (
+    SELECT title FROM channels c WHERE c.channel_id=r.target_id
+      AND c.thread_id IS NOT DISTINCT FROM r.target_thread_id
+      AND c.channel_type='target' AND COALESCE(c.tenant_id,1)=COALESCE(r.tenant_id,1)
+    ORDER BY c.is_active DESC,c.id DESC LIMIT 1
+) t ON TRUE
+CROSS JOIN LATERAL (
+    SELECT COUNT(*) AS faulty_count,
+           COALESCE(MD5(STRING_AGG(d.id::text, ',' ORDER BY d.id)), '') AS fault_signature
+    FROM deliveries d WHERE d.rule_id=r.id AND d.status='faulty'
+) faults
 ORDER BY r.id
 """
 
@@ -159,14 +177,37 @@ def _event_rows(conn, limit=3, offset=0):
         return [dict(row) for row in cur.fetchall()]
 
 
-def read_live_status(repo):
-    """Single consistent snapshot, one streamed canonical summary; no N+1."""
+LOGICAL_REFRESH_SECONDS = 120
+_SUMMARY_KEYS = ("mode", "source_id", "source_thread_id", "target_id", "target_thread_id",
+                 "is_active", "rescan_owner_token", "rescan_operation", "last_sent_at",
+                 "has_pending", "has_processing", "active_job", "uncertain", "fault_signature")
+
+
+def _reuse_summaries(previous, rows, now):
+    """Auto-refresh can reuse unchanged summaries briefly, never past the TTL."""
+    if not previous or (now - previous["logical_read_at"]).total_seconds() >= LOGICAL_REFRESH_SECONDS:
+        return {}, now
+    old = {int(row["id"]): row for row in previous["rules"]}
+    cached = {
+        int(row["id"]): old[int(row["id"])]["summary"]
+        for row in rows
+        if int(row["id"]) in old
+        and all(row.get(key) == old[int(row["id"])].get(key) for key in _SUMMARY_KEYS)
+    }
+    return cached, previous["logical_read_at"] if cached else now
+
+
+def read_live_status(repo, *, previous=None):
+    """Fresh metadata/events; reuse unchanged logical summaries only on auto-refresh."""
+    now = datetime.now(timezone.utc)
     with repo.connect() as conn:
         # Transaction-local isolation: the psycopg 3 connection is reused by other callers.
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         rows = _metadata(conn)
-        summaries = _summaries(repo, conn, [row["id"] for row in rows])
+        summaries, logical_read_at = _reuse_summaries(previous, rows, now)
+        summaries.update(_summaries(repo, conn, [row["id"] for row in rows
+                                                 if int(row["id"]) not in summaries]))
         events = _event_rows(conn)
         with conn.cursor() as cur:
             cur.execute("SELECT role, last_seen_at FROM runtime_heartbeat")
@@ -177,7 +218,8 @@ def read_live_status(repo):
         row["state"] = rule_state(row, row["summary"])
         counts[row["state"]] += 1
     return {"rules": rows, "counts": dict(counts), "events": events,
-            "roles": roles, "read_at": datetime.now(timezone.utc)}
+            "roles": roles, "read_at": datetime.now(timezone.utc),
+            "logical_read_at": logical_read_at}
 
 
 def parse_time(value):
@@ -221,7 +263,8 @@ def completion_candidate(row, previous, initialized_at):
         return True
     if previous is None:
         return bool(_new_rule(row, initialized_at) and row["faulty_count"])
-    return int(row["faulty_count"]) > int(previous["faulty_count"])
+    return (int(row["faulty_count"]) > int(previous["faulty_count"])
+            or row.get("fault_signature", "") != previous.get("fault_signature", ""))
 
 
 def completion_kind(row, summary, previous, initialized_at):
@@ -229,14 +272,23 @@ def completion_kind(row, summary, previous, initialized_at):
     state = rule_state(row, summary)
     sent_changed = _sent_changed(row, previous, initialized_at)
     if state == "completed":
-        return "success" if sent_changed else None
+        if not sent_changed:
+            return None
+        if previous is not None:
+            # A single new live post appended to an already drained backlog
+            # is ordinary forwarding, not a new backlog completion.
+            total = previous.get("logical_total", 0)
+            done = previous.get("logical_completed", 0)
+            if total > 0 and summary["total"] == total + 1 and summary["completed"] == done + 1:
+                return None
+        return "success"
     if state != "errors":
         return None
     new_fault = (
         _new_rule(row, initialized_at) if previous is None
         else int(summary["faulty"]) > int(previous["logical_faulty_count"])
     )
-    return "errors" if sent_changed or new_fault else None
+    return "errors" if new_fault else None
 
 
 def _snapshot_payload(row, summary):
@@ -281,17 +333,14 @@ def observe_completions(repo):
             int(row["id"]) for row in rows
             if completion_candidate(row, previous.get(int(row["id"])), initialized_at)
         }
-        # Establish/update a logical-fault baseline only when physical faults
-        # exist and change. This prevents a skipped video-mode photo from
-        # creating an alert about already-completed videos.
-        fault_baselines = {
+        # Establish a canonical baseline once; later scan changed fault
+        # membership (even count-neutral photo-to-video transitions).
+        baselines = {
             int(row["id"]) for row in rows
-            if row["faulty_count"] and (
-                int(row["id"]) not in previous
-                or int(row["faulty_count"]) != int(previous[int(row["id"])]["faulty_count"])
-            )
+            if int(row["id"]) not in previous
+            or row.get("fault_signature", "") != previous[int(row["id"])]["fault_signature"]
         }
-        summaries = _summaries(repo, conn, sorted(candidates | fault_baselines))
+        summaries = _summaries(repo, conn, sorted(candidates | baselines))
         created = 0
         with conn.cursor() as cur:
             for row in rows:
@@ -313,12 +362,10 @@ def observe_completions(repo):
                     created += 1
                 # Never consume evidence while an actual job, unresolved
                 # publication or relevant processing delivery is outstanding.
-                # A scanned video queue that still has logical pending items
-                # may advance its baseline: its next send/fault is new evidence.
-                # Physical pending photos alone must not prevent a terminal
-                # video observation from advancing (otherwise alerts repeat).
+                # Retain the prior drained logical counts until the entire
+                # backlog settles. Excluded photos do not keep video open.
                 open_now = row["active_job"] or row["uncertain"] or (
-                    bool(summary.get("processing")) if summary is not None
+                    bool(summary.get("processing") or summary.get("pending")) if summary is not None
                     else row["has_processing"] or row["has_pending"]
                 )
                 if (row["is_active"] and open_now and not rescanning
@@ -330,16 +377,25 @@ def observe_completions(repo):
                     logical_faults = 0
                 else:
                     logical_faults = int(old["logical_faulty_count"]) if old else 0
-                new = (row["last_sent_at"], int(row["faulty_count"]), logical_faults)
-                if old and new == (old["last_sent_at"], old["faulty_count"], old["logical_faulty_count"]):
+                logical_total = int(summary["total"]) if summary is not None else int(old["logical_total"]) if old else 0
+                logical_completed = int(summary["completed"]) if summary is not None else int(old["logical_completed"]) if old else 0
+                new = (row["last_sent_at"], int(row["faulty_count"]), logical_faults,
+                       row["fault_signature"], logical_total, logical_completed)
+                fields = ("last_sent_at", "faulty_count", "logical_faulty_count",
+                          "fault_signature", "logical_total", "logical_completed")
+                if old and new == tuple(old[field] for field in fields):
                     continue
                 cur.execute("""
                     INSERT INTO live_status_rule_observations(
-                        rule_id,last_sent_at,faulty_count,logical_faulty_count)
-                    VALUES(%s,%s,%s,%s)
+                        rule_id,last_sent_at,faulty_count,logical_faulty_count,
+                        fault_signature,logical_total,logical_completed)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT(rule_id) DO UPDATE SET last_sent_at=EXCLUDED.last_sent_at,
                         faulty_count=EXCLUDED.faulty_count,
-                        logical_faulty_count=EXCLUDED.logical_faulty_count
+                        logical_faulty_count=EXCLUDED.logical_faulty_count,
+                        fault_signature=EXCLUDED.fault_signature,
+                        logical_total=EXCLUDED.logical_total,
+                        logical_completed=EXCLUDED.logical_completed
                 """, (rid, *new))
         return created
 
@@ -415,3 +471,15 @@ def finish_notification(repo, event_id, outcome):
                 SET send_status=%s, notified_at=CASE WHEN %s='sent' THEN NOW() ELSE NULL END
                 WHERE id=%s AND send_status='sending'
             """, (outcome, outcome, event_id))
+
+
+def notification_failure_status(reason):
+    # These are definitive rejections from UIErrorPolicy._classify_bad_request.
+    if reason in {
+        "forbidden", "chat_not_found", "telegram_bad_request_unknown",
+        "callback_query_too_old", "callback_query_invalid", "message_not_modified",
+        "message_to_edit_not_found", "message_cant_be_edited", "message_id_invalid",
+        "message_to_delete_not_found", "message_cant_be_deleted", "no_text_to_edit",
+    }:
+        return "failed"
+    return "uncertain"
