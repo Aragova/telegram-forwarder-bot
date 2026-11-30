@@ -1195,7 +1195,12 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
                 if _HEAVY_STAGE_TYPES.issubset(excluded):
                     await asyncio.sleep(0.6)
                     continue
-                leased = await asyncio.to_thread(stage_lease, lease_owner, excluded)
+                try:
+                    leased = await asyncio.to_thread(stage_lease, lease_owner, excluded)
+                except Exception:
+                    logger.exception("HEAVY_STAGE_AWARE_LEASE_FAILED")
+                    await asyncio.sleep(1.0)
+                    continue
                 if prefer_legacy and leased and leased[0]["job_type"] == "video_delivery":
                     next_legacy_priority_at = time.monotonic() + _LEGACY_PRIORITY_COOLDOWN_SEC
             elif hasattr(repo, "lease_fair_jobs"):

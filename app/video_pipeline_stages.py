@@ -28,6 +28,7 @@ class VideoPipelineStages:
         source_channel: str,
         target_id: str,
         invalid_file_attempts: int | None = None,
+        target_thread_id: int | None = None,
         **_: object,
     ) -> dict:
         owner = self.owner
@@ -54,7 +55,7 @@ class VideoPipelineStages:
         except VideoDownloadCleanupFailed as exc:
             await run_db(owner._finalize_video_failure_sync, delivery_id=delivery_id, rule_id=rule_id,
                          post_id=None, source_channel=source_channel, target_id=target_id,
-                         target_thread_id=_.get("target_thread_id"), source_message_id=message_id, error_text=str(exc))
+                         target_thread_id=target_thread_id, source_message_id=message_id, error_text=str(exc))
             return {"ok": False, "retryable": False, "error_text": str(exc)}
         if not path:
             logger.warning("VIDEO STAGE FAILED | не удалось скачать видео для delivery_id=%s", delivery_id)

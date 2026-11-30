@@ -358,3 +358,26 @@ def test_parked_downstream_does_not_block_download():
     assert load.buffered_video_jobs == 1
     assert load.oldest_runnable_legacy_age_sec == 420
     assert "video_download" not in _excluded_heavy_types([], policy, load.buffered_video_jobs)
+
+
+def test_stage_aware_lease_recovers_from_transient_error():
+    async def scenario():
+        repo = _Repo()
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def lease(owner, excluded):
+            calls.append(owner)
+            if len(calls) == 1:
+                raise RuntimeError("temporary database failure")
+            loop.call_soon_threadsafe(stop.set)
+            return []
+
+        repo.lease_stage_aware_job = lease
+        await asyncio.wait_for(run_heavy_worker(repo, _Sender(), stop_event=stop), timeout=5)
+        assert len(calls) == 2
+        assert calls[0] != calls[1]
+        assert not repo.lease_calls
+
+    asyncio.run(scenario())
