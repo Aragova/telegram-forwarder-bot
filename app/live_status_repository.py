@@ -21,8 +21,11 @@ CREATE TABLE IF NOT EXISTS live_status_rule_observations (
     rule_id BIGINT PRIMARY KEY REFERENCES routing(id) ON DELETE CASCADE,
     -- Same representation as routing.last_sent_at; normalized in parse_time.
     last_sent_at TEXT NULL,
-    faulty_count BIGINT NOT NULL
+    faulty_count BIGINT NOT NULL,
+    logical_faulty_count BIGINT NOT NULL DEFAULT 0
 );
+ALTER TABLE live_status_rule_observations
+    ADD COLUMN IF NOT EXISTS logical_faulty_count BIGINT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS live_status_completion_events (
     id BIGSERIAL PRIMARY KEY,
     rule_id BIGINT NOT NULL,
@@ -129,12 +132,16 @@ def rule_state(row, summary):
         return "uncertain"
     if not row["is_active"]:
         return "paused"
-    if row["has_processing"] or row["active_job"]:
+    if row["active_job"] or summary.get("processing"):
         return "processing"
-    if row["has_pending"]:
+    if summary.get("pending"):
         return "waiting"
-    if row["faulty_count"] or summary.get("faulty"):
-        return "errors" if summary.get("faulty") else "attention"
+    if summary.get("faulty"):
+        return "errors"
+    # Physical rows for text/photos are deliberately excluded by the video
+    # builder. For repost, a disagreement is an integrity warning, not success.
+    if row["mode"] != "video" and (row["has_pending"] or row["has_processing"] or row["faulty_count"]):
+        return "attention"
     if not summary.get("total"):
         return "empty"
     if summary["completed"] == summary["total"]:
@@ -183,21 +190,44 @@ def parse_time(value):
         return None
 
 
-def completion_candidate(row, previous, initialized_at):
-    """Require evidence after the baseline; never flood historical completions."""
-    if (not row["is_active"] or row["rescan_owner_token"] or row["rescan_operation"]
-            or row["active_job"] or row["has_pending"] or row["has_processing"]
-            or row["uncertain"]):
-        return False
+def _sent_changed(row, previous, initialized_at):
     last = parse_time(row["last_sent_at"])
+    old = parse_time(previous["last_sent_at"]) if previous is not None else initialized_at
+    return bool(last and (old is None or last > old))
+
+
+def _new_rule(row, initialized_at):
+    created = parse_time(row["created_date"])
+    return bool(created and created > initialized_at)
+
+
+def completion_candidate(row, previous, initialized_at):
+    """Physical counts only prefilter; the canonical summary decides completion."""
+    if (not row["is_active"] or row["rescan_owner_token"] or row["rescan_operation"]
+            or row["active_job"] or row["uncertain"]):
+        return False
+    if row["mode"] != "video" and (row["has_pending"] or row["has_processing"]):
+        return False
+    if _sent_changed(row, previous, initialized_at):
+        return True
     if previous is None:
-        created = parse_time(row["created_date"])
-        return bool((last and last > initialized_at)
-                    or (created and created > initialized_at and row["faulty_count"]))
-    old = parse_time(previous["last_sent_at"])
-    return bool(last and (old is None or last > old)) or (
-        int(row["faulty_count"]) > int(previous["faulty_count"])
+        return bool(_new_rule(row, initialized_at) and row["faulty_count"])
+    return int(row["faulty_count"]) > int(previous["faulty_count"])
+
+
+def completion_kind(row, summary, previous, initialized_at):
+    """An ignored non-video fault must not generate a completion notification."""
+    state = rule_state(row, summary)
+    sent_changed = _sent_changed(row, previous, initialized_at)
+    if state == "completed":
+        return "success" if sent_changed else None
+    if state != "errors":
+        return None
+    new_fault = (
+        _new_rule(row, initialized_at) if previous is None
+        else int(summary["faulty"]) > int(previous["logical_faulty_count"])
     )
+    return "errors" if sent_changed or new_fault else None
 
 
 def _snapshot_payload(row, summary):
@@ -237,22 +267,34 @@ def observe_completions(repo):
             cur.execute("SELECT * FROM live_status_rule_observations")
             previous = {int(row["rule_id"]): dict(row) for row in cur.fetchall()}
         rows = _metadata(conn)
-        candidates = [
-            row["id"] for row in rows
-            if completion_candidate(row, previous.get(int(row["id"])), settings["initialized_at"])
-        ]
-        summaries = _summaries(repo, conn, candidates)
+        initialized_at = settings["initialized_at"]
+        candidates = {
+            int(row["id"]) for row in rows
+            if completion_candidate(row, previous.get(int(row["id"])), initialized_at)
+        }
+        # Establish/update a logical-fault baseline only when physical faults
+        # exist and change. This prevents a skipped video-mode photo from
+        # creating an alert about already-completed videos.
+        fault_baselines = {
+            int(row["id"]) for row in rows
+            if row["faulty_count"] and (
+                int(row["id"]) not in previous
+                or int(row["faulty_count"]) != int(previous[int(row["id"])]["faulty_count"])
+            )
+        }
+        summaries = _summaries(repo, conn, sorted(candidates | fault_baselines))
         created = 0
         with conn.cursor() as cur:
             for row in rows:
                 rid = int(row["id"])
                 old = previous.get(rid)
-                open_now = row["has_pending"] or row["has_processing"] or row["active_job"] or row["uncertain"]
                 rescanning = bool(row["rescan_owner_token"] or row["rescan_operation"])
-                summary = summaries.get(rid, {})
-                state = rule_state(row, summary)
-                if rid in summaries and state in {"completed", "errors"}:
-                    kind = "success" if state == "completed" else "errors"
+                summary = summaries.get(rid)
+                kind = (
+                    completion_kind(row, summary, old, initialized_at)
+                    if rid in candidates and summary is not None else None
+                )
+                if kind is not None:
                     enabled = settings["success_enabled" if kind == "success" else "errors_enabled"]
                     cur.execute("""
                         INSERT INTO live_status_completion_events(rule_id,kind,payload,send_status)
@@ -260,18 +302,34 @@ def observe_completions(repo):
                     """, (rid, kind, json.dumps(_snapshot_payload(row, summary), ensure_ascii=False),
                           "pending" if enabled else "disabled"))
                     created += 1
-                # Preserve the last drained baseline while a queue is working.
-                # Explicit pause/rescan re-baselines without emitting an event.
+                # Never consume evidence while an actual job, unresolved
+                # publication or relevant processing delivery is outstanding.
+                # A scanned video queue that still has logical pending items
+                # may advance its baseline: its next send/fault is new evidence.
+                # Physical pending photos alone must not prevent a terminal
+                # video observation from advancing (otherwise alerts repeat).
+                open_now = row["active_job"] or row["uncertain"] or (
+                    bool(summary.get("processing")) if summary is not None
+                    else row["has_processing"] or row["has_pending"]
+                )
                 if old and row["is_active"] and open_now and not rescanning:
                     continue
-                new = (row["last_sent_at"], int(row["faulty_count"]))
-                if old and new == (old["last_sent_at"], old["faulty_count"]):
+                if summary is not None:
+                    logical_faults = int(summary["faulty"])
+                elif not row["faulty_count"]:
+                    logical_faults = 0
+                else:
+                    logical_faults = int(old["logical_faulty_count"]) if old else 0
+                new = (row["last_sent_at"], int(row["faulty_count"]), logical_faults)
+                if old and new == (old["last_sent_at"], old["faulty_count"], old["logical_faulty_count"]):
                     continue
                 cur.execute("""
-                    INSERT INTO live_status_rule_observations(rule_id,last_sent_at,faulty_count)
-                    VALUES(%s,%s,%s)
+                    INSERT INTO live_status_rule_observations(
+                        rule_id,last_sent_at,faulty_count,logical_faulty_count)
+                    VALUES(%s,%s,%s,%s)
                     ON CONFLICT(rule_id) DO UPDATE SET last_sent_at=EXCLUDED.last_sent_at,
-                        faulty_count=EXCLUDED.faulty_count
+                        faulty_count=EXCLUDED.faulty_count,
+                        logical_faulty_count=EXCLUDED.logical_faulty_count
                 """, (rid, *new))
         return created
 

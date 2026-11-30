@@ -2884,3 +2884,63 @@ def test_live_status_completion_outbox_uses_committed_logical_state(repo):
         assert claimed["id"] != event_id
         finish_notification(repo, claimed["id"], "pending")
     assert events()[-1]["send_status"] == "uncertain"
+
+
+def test_live_status_video_drains_despite_nonvideo_physical_pending(repo):
+    from datetime import datetime, timezone
+    from app.live_status_repository import observe_completions, read_live_status
+
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12, count=3)
+
+    def state():
+        return next(r for r in read_live_status(repo)["rules"] if r["id"] == rule_id)
+
+    def events():
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT kind,payload FROM live_status_completion_events WHERE rule_id=%s ORDER BY id",
+                    (rule_id,),
+                )
+                return list(cur.fetchall())
+
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='video',last_sent_at=NULL WHERE id=%s", (rule_id,))
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=ANY(%s)", (ids,))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+            cur.execute("""UPDATE posts SET content_json='{"media_kind":"photo"}'
+                WHERE id=(SELECT post_id FROM deliveries WHERE id=%s)""", (ids[-1],))
+    observe_completions(repo)
+    assert events() == []
+    assert state()["summary"]["pending"] == 2
+
+    now = datetime.now(timezone.utc).isoformat()
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s", (now, rule_id))
+            cur.execute("UPDATE deliveries SET status='sent',sent_at=%s WHERE id=%s", (now, ids[0]))
+    observe_completions(repo)
+    assert events() == []  # One real video is still pending.
+    assert state()["state"] == "waiting"
+
+    now = datetime.now(timezone.utc).isoformat()
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s", (now, rule_id))
+            cur.execute("UPDATE deliveries SET status='sent',sent_at=%s WHERE id=%s", (now, ids[1]))
+    observe_completions(repo)
+    drained = state()
+    assert drained["has_pending"] is True  # Excluded photo remains in physical queue.
+    assert drained["state"] == "completed"
+    assert drained["summary"]["completed"] == drained["summary"]["total"] == 2
+    assert len(events()) == 1 and events()[0]["kind"] == "success"
+    observe_completions(repo)
+    assert len(events()) == 1
+
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[-1],))
+    observe_completions(repo)
+    assert state()["state"] == "completed"
+    assert len(events()) == 1

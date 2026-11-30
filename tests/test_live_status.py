@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from html import escape
 
-from app.live_status_repository import completion_candidate, rule_state
+from app.live_status_repository import completion_candidate, completion_kind, rule_state
 from app.live_status_ui import completed_view, home_view, notification_view, settings_view
 
 
@@ -31,7 +31,7 @@ def test_completion_requires_nonempty_confirmed_drained_queue():
     assert rule_state(row(rescan_owner_token="scan"), summary()) == "rescan"
     assert rule_state(row(rescan_operation={"phase": "retry"}), summary()) == "rescan"
     assert rule_state(row(active_job=True), summary()) == "processing"
-    assert rule_state(row(has_pending=True), summary()) == "waiting"
+    assert rule_state(row(has_pending=True), summary(completed=9, pending=1)) == "waiting"
     assert rule_state(row(uncertain=True), summary()) == "uncertain"
     assert rule_state(row(faulty_count=1), summary(completed=9, faulty=1)) == "errors"
 
@@ -39,7 +39,7 @@ def test_completion_requires_nonempty_confirmed_drained_queue():
 def test_old_terminal_queue_is_not_notified_on_deploy():
     started = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
     assert not completion_candidate(row(), None, started)
-    old = {"last_sent_at": row()["last_sent_at"], "faulty_count": 0}
+    old = {"last_sent_at": row()["last_sent_at"], "faulty_count": 0, "logical_faulty_count": 0}
     assert not completion_candidate(row(), old, started)
     assert completion_candidate(row(last_sent_at="2026-11-30T15:01:00+00:00"), old, started)
     assert completion_candidate(row(faulty_count=1), old, started)
@@ -118,3 +118,24 @@ def test_classic_buttons_fall_back_when_style_is_unsupported(monkeypatch):
     v.buttons(("Правило", "rule_card:214", "primary"))
     assert v.keyboard.inline_keyboard[0][0].callback_data == "rule_card:214"
     assert 'style="primary"' in v.rich_html
+
+
+def test_video_completion_ignores_nonvideo_physical_rows_and_faults():
+    started = datetime(2026, 11, 30, 13, tzinfo=timezone.utc)
+    old = {"last_sent_at": "2026-11-30T13:30:00+00:00",
+           "faulty_count": 0, "logical_faulty_count": 0}
+    mixed = row(mode="video", has_pending=True, faulty_count=1)
+    assert completion_candidate(mixed, old, started)
+    assert rule_state(mixed, summary()) == "completed"
+    assert completion_kind(mixed, summary(), old, started) == "success"
+    assert completion_kind(mixed, summary(completed=9, pending=1), old, started) is None
+    assert completion_kind(mixed, summary(completed=9, processing=1), old, started) is None
+    assert rule_state(row(mode="video", has_pending=True), summary(total=0, completed=0)) == "empty"
+    # After recording completion, an irrelevant physical failure is not a
+    # new logical failure and must not trigger the same success again.
+    old["last_sent_at"] = mixed["last_sent_at"]
+    assert completion_candidate(mixed, old, started)
+    assert completion_kind(mixed, summary(), old, started) is None
+    assert completion_kind(mixed, summary(completed=9, faulty=1), old, started) == "errors"
+    old["logical_faulty_count"] = 1
+    assert completion_kind(mixed, summary(completed=9, faulty=1), old, started) is None
