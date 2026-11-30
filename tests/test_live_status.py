@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from html import escape
+from html import escape, unescape
+import re
 
 from app.live_status_repository import completion_candidate, completion_kind, preserve_open_baseline, rule_state
 from app.live_status_ui import completed_view, home_view, notification_view, settings_view
@@ -58,8 +59,10 @@ def test_rich_and_classic_callbacks_match_and_escape_routes():
     assert "rule_card:214" in callbacks
     assert "dashboard_resume" in callbacks
     assert "dashboard_stop" not in callbacks
-    for b in v.footer.inline_keyboard:
-        assert all(x.callback_data in callbacks for x in b)
+    rich_callbacks = [unescape(value) for value in re.findall(r'<tg-button\b[^>]*\bdata="([^"]+)"', v.rich_html)]
+    footer_callbacks = [button.callback_data for line in v.footer.inline_keyboard for button in line]
+    classic_callbacks = [button.callback_data for line in v.keyboard.inline_keyboard for button in line]
+    assert rich_callbacks + footer_callbacks == classic_callbacks
 
 
 def test_completed_and_notification_views_are_russian_and_safe():
@@ -397,5 +400,73 @@ def test_live_status_shutdown_cancels_stalled_send_and_records_uncertainty():
         stop.set()
         await asyncio.wait_for(task, timeout=1)
         assert finished == [(42, "claim-42", "uncertain")]
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_rich_fallback_is_scoped_to_automatic_view():
+    import asyncio
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                and n.name == "_edit_live_status")
+
+    async def scenario():
+        rich = AsyncMock(return_value=False)
+        classic = AsyncMock(side_effect=["retry", "updated", "updated", "updated"])
+        ns = {"_rich_live_status_enabled": lambda: True, "try_edit_rich_catalog": rich,
+              "edit_message_text_safe_result": classic, "edit_result_status": lambda result: result,
+              "bot": object(), "logger": Mock(), "invalidate_rule_rich_edit_cache": Mock(),
+              "ui_policy": None}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "bot.py", "exec"), ns)
+        edit = ns["_edit_live_status"]
+        view = SimpleNamespace(rich_html="<p>rich</p>", text="plain", footer=None, keyboard=None)
+        state = {}
+        await edit(object(), view, rich_state=state)
+        assert not state
+        await edit(object(), view, rich_state=state)
+        assert state["classic"]
+        await edit(object(), view, rich_state=state)
+        assert rich.await_count == 2
+        await edit(object(), view)
+        assert rich.await_count == 3 and classic.await_count == 4
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_callbacks_require_private_admin_chat():
+    import asyncio
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                and n.name == "_is_private_dashboard_callback")
+    handlers = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                and n.name in {"handle_dashboard_refresh", "handle_dashboard_stop",
+                               "handle_dashboard_resume", "handle_dashboard_section", "handle_dashboard_back"}]
+    assert len(handlers) == 5
+    assert all(any(isinstance(child, ast.Name) and child.id == node.name
+                   for child in ast.walk(handler.body[0])) for handler in handlers)
+
+    async def scenario():
+        admin = AsyncMock(return_value=True)
+        answer = AsyncMock()
+        ns = {"is_admin_callback": admin, "answer_callback_safe_once": answer}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "bot.py", "exec"), ns)
+        authorize = ns[node.name]
+        assert not await authorize(SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(type="group"))))
+        assert not await authorize(SimpleNamespace(message=None))
+        private = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+        assert await authorize(private)
+        admin.return_value = False
+        assert not await authorize(private)
+        assert answer.await_count == 2
 
     asyncio.run(scenario())

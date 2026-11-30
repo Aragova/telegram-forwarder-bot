@@ -126,7 +126,7 @@ SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
         ORDER BY j.job_type LIMIT 1) AS stage,
        EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='pending') AS has_pending,
        EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='processing') AS has_processing,
-       faults.faulty_count, faults.fault_signature,
+       faults.faulty_count, faults.fault_signature, opened.open_signature,
        EXISTS (
            SELECT 1 FROM delivery_attempts a
            LEFT JOIN deliveries d ON d.id=a.delivery_id AND d.rule_id=a.rule_id
@@ -164,6 +164,11 @@ CROSS JOIN LATERAL (
            COALESCE(MD5(STRING_AGG(d.id::text, ',' ORDER BY d.id)), '') AS fault_signature
     FROM deliveries d WHERE d.rule_id=r.id AND d.status='faulty'
 ) faults
+CROSS JOIN LATERAL (
+    SELECT COALESCE(MD5(STRING_AGG(d.id::text || ':' || d.status, ',' ORDER BY d.id)), '') AS open_signature
+    FROM deliveries d WHERE r.mode='video' AND d.rule_id=r.id
+      AND d.status IN ('pending','processing')
+) opened
 ORDER BY r.id
 """
 
@@ -290,7 +295,7 @@ def _event_rows(conn, limit=3, offset=0):
 LOGICAL_REFRESH_SECONDS = 120
 _SUMMARY_KEYS = ("mode", "source_id", "source_thread_id", "target_id", "target_thread_id",
                  "is_active", "rescan_owner_token", "rescan_operation", "last_sent_at",
-                 "has_pending", "has_processing", "active_job", "uncertain", "fault_signature")
+                 "has_pending", "has_processing", "active_job", "uncertain", "fault_signature", "open_signature")
 
 
 def _reuse_summaries(previous, rows, now):
@@ -433,7 +438,8 @@ def _ensure_settings(cur):
 def _open_scan_key(row):
     # This is a cache key, never publication evidence or an eligibility fence.
     return [row["mode"], row["last_sent_at"], row["fault_signature"],
-            row["has_pending"], row["has_processing"], row["active_job"], row["uncertain"]]
+            row["has_pending"], row["has_processing"], row["active_job"], row["uncertain"],
+            row.get("open_signature", "")]
 
 
 def _skip_open_scan(row, old, now):
@@ -463,6 +469,17 @@ def _needs_reopen_scan(row, old, now):
 
 
 def observe_completions(repo):
+    """Retry only an explicitly rolled-back serialization conflict."""
+    for attempt in range(3):
+        try:
+            return _observe_completions_once(repo)
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) != "40001" or attempt == 2:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _observe_completions_once(repo):
     """Observe committed terminal states and persist events and baselines atomically.
 
     A transaction advisory lock serializes observers. Known open queues do
@@ -510,6 +527,7 @@ def observe_completions(repo):
         )
         summaries = _summaries(repo, conn, scan_ids, include_fault_keys=True) if scan_ids else {}
         created = 0
+        settings_locked = False
         with conn.cursor() as cur:
             for row in rows:
                 rid = int(row["id"])
@@ -537,6 +555,12 @@ def observe_completions(repo):
                     if rid in candidates and summary is not None else None
                 )
                 if kind is not None:
+                    if not settings_locked:
+                        # Serialize event creation with category changes. A
+                        # changed row under REPEATABLE READ aborts this snapshot.
+                        cur.execute("SELECT * FROM live_status_notification_settings WHERE singleton FOR SHARE")
+                        settings = dict(cur.fetchone())
+                        settings_locked = True
                     enabled = settings["success_enabled" if kind == "success" else "errors_enabled"]
                     cur.execute("""
                         INSERT INTO live_status_completion_events(rule_id,kind,payload,send_status)
@@ -641,6 +665,7 @@ def set_notification(repo, kind, enabled):
 def notification_history(repo, page, size=10):
     with repo.connect() as conn:
         with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             cur.execute("SELECT COUNT(*) AS n FROM live_status_completion_events")
             count = int(cur.fetchone()["n"])
         pages = max(1, (count + size - 1) // size)
@@ -704,7 +729,7 @@ def begin_notification(repo, event_id, claim_token):
                 """, (event_id, claim_token))
                 return False
             cur.execute("""
-                UPDATE live_status_completion_events e SET send_started=TRUE
+                UPDATE live_status_completion_events e SET send_started=TRUE, claimed_at=NOW()
                 FROM live_status_notification_settings s
                 WHERE s.singleton AND e.id=%s AND e.send_status='sending'
                   AND e.claim_token=%s AND NOT e.send_started

@@ -1777,20 +1777,28 @@ async def _dashboard_view(running: bool, *, automatic: bool = False):
         return view
 
 
-async def _edit_live_status(message, view):
-    if _rich_live_status_enabled() and view.rich_html:
+async def _edit_live_status(message, view, *, rich_state=None):
+    attempt_rich = (_rich_live_status_enabled() and view.rich_html
+                    and not (rich_state is not None and rich_state.get("classic")))
+    if attempt_rich:
         if await try_edit_rich_catalog(
             bot=bot, message=message, html=view.rich_html, footer=view.footer,
             logger=logger, invalidate_cache=invalidate_rule_rich_edit_cache, policy=ui_policy,
         ):
             return UIActionResult(ok=True)
-    return await edit_message_text_safe_result(
+    result = await edit_message_text_safe_result(
         message=message, text=view.text, parse_mode="HTML", reply_markup=view.keyboard,
     )
+    if (attempt_rich and rich_state is not None
+            and edit_result_status(result) in {"updated", "not_modified"}):
+        rich_state["classic"] = True
+    return result
 
 
 async def dashboard_worker(user_id: int, message: Message):
     current_task = asyncio.current_task()
+    # Scope fallback to this running view; manual navigation can retry Rich.
+    rich_state = {}
     try:
         while True:
             await asyncio.sleep(30)
@@ -1801,7 +1809,7 @@ async def dashboard_worker(user_id: int, message: Message):
                     if dashboard_tasks.get(user_id) is not current_task:
                         return
                     view = await _dashboard_view(True, automatic=True)
-                    result = await _edit_live_status(message, view)
+                    result = await _edit_live_status(message, view, rich_state=rich_state)
                     if edit_result_status(result) == "gone":
                         break
                     # A temporary Telegram cooldown is not a permanent pause.
@@ -3227,9 +3235,18 @@ async def handle_admin_reply_keyboard_router(message: Message):
         normalized,
     )
 
+async def _is_private_dashboard_callback(callback):
+    if not await is_admin_callback(callback):
+        return False
+    if getattr(getattr(callback.message, "chat", None), "type", None) != "private":
+        await answer_callback_safe_once(callback, "⛔ Живой статус доступен только в личном чате", show_alert=True)
+        return False
+    return True
+
+
 @dp.callback_query(lambda c: c.data == "dashboard_refresh")
 async def handle_dashboard_refresh(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
     await answer_callback_safe_once(callback)
     running = _dashboard_running(callback.from_user.id, callback.message)
@@ -3238,7 +3255,7 @@ async def handle_dashboard_refresh(callback: CallbackQuery):
 
 @dp.callback_query(lambda c: c.data == "dashboard_stop")
 async def handle_dashboard_stop(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
     await answer_callback_safe_once(callback, "⏸ Автообновление остановлено")
     if _dashboard_running(callback.from_user.id, callback.message):
@@ -3248,7 +3265,7 @@ async def handle_dashboard_stop(callback: CallbackQuery):
 
 @dp.callback_query(lambda c: c.data in {"dashboard_resume", "dashboard_home"})
 async def handle_dashboard_resume(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
     await answer_callback_safe_once(callback)
     await _stop_dashboard_view(callback.from_user.id)
@@ -3260,7 +3277,7 @@ async def handle_dashboard_resume(callback: CallbackQuery):
 @dp.callback_query(lambda c: c.data == "dashboard_notifications" or
                    bool(c.data and c.data.startswith(("dashboard_done:", "dashboard_history:", "dashboard_notify:"))))
 async def handle_dashboard_section(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
     await answer_callback_safe_once(callback)
     try:
@@ -3306,7 +3323,7 @@ async def handle_notifications_command(message: Message):
 
 @dp.callback_query(lambda c: c.data == "dashboard_back")
 async def handle_dashboard_back(callback: CallbackQuery):
-    if not await is_admin_callback(callback):
+    if not await _is_private_dashboard_callback(callback):
         return
 
     await answer_callback_safe_once(callback)

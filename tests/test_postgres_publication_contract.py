@@ -3342,20 +3342,29 @@ def test_live_status_recovers_unstarted_claim_and_fences_old_owner(repo):
                             ([unstarted_id, started_id],))
 
 
-def test_live_status_reopened_item_plus_new_post_reports_completion(repo):
+@pytest.mark.parametrize("with_photo", [False, True])
+def test_live_status_reopened_item_plus_new_post_reports_completion(repo, with_photo):
     from datetime import datetime, timezone
     from app.live_status_repository import observe_completions
 
-    key, rule_id, ids, _, source, _ = seed(repo, uuid4().int % 10**12, count=2)
+    key, rule_id, ids, _, source, _ = seed(repo, uuid4().int % 10**12, count=3 if with_photo else 2)
     with repo.connect() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE routing SET mode='video',last_sent_at='2026-01-01T00:00:00+00:00' WHERE id=%s", (rule_id,))
             cur.execute("UPDATE deliveries SET status='sent' WHERE id=ANY(%s)", (ids,))
             cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+            if with_photo:
+                cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[-1],))
+                cur.execute("""UPDATE posts SET content_json='{"media_kind":"photo"}'
+                    WHERE id=(SELECT post_id FROM deliveries WHERE id=%s)""", (ids[-1],))
+    observe_completions(repo)
     observe_completions(repo)
     with repo.connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[-1],))
+            if with_photo:
+                cur.execute("SELECT last_open_scan_at FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
+                assert cur.fetchone()["last_open_scan_at"] is not None
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[1],))
             cur.execute("""INSERT INTO posts(message_id,source_channel,content_json,created_at)
                            VALUES(2001,%s,'{"media_kind":"video"}','2026-11-30') RETURNING id""", (source,))
             post_id = cur.fetchone()["id"]
@@ -3408,3 +3417,57 @@ def test_live_status_deleted_rule_cannot_admit_unstarted_notification(repo):
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM live_status_completion_events WHERE id=%s", (event_id,))
                 cur.execute("DELETE FROM routing WHERE id=%s", (rid,))
+
+
+def test_live_status_disable_serializes_with_observation(repo, monkeypatch):
+    from datetime import datetime, timezone
+    from threading import Event
+    from app import live_status_repository as live
+
+    live.set_notification(repo, "success", True)
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    live.observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s",
+                        (datetime.now(timezone.utc).isoformat(), rule_id))
+
+    scanned, resume = Event(), Event()
+    real = live._summaries
+
+    def hold_scan(repo, conn, requested, **kwargs):
+        result = real(repo, conn, requested, **kwargs)
+        if rule_id in requested and not scanned.is_set():
+            scanned.set()
+            assert resume.wait(10), "observer was not released"
+        return result
+
+    monkeypatch.setattr(live, "_summaries", hold_scan)
+
+    def observe():
+        try:
+            return live.observe_completions(repo)
+        finally:
+            repo.client.close_thread_connection()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(observe)
+            try:
+                assert scanned.wait(10), "observer did not reach scan"
+                live.set_notification(repo, "success", False)
+            finally:
+                resume.set()
+            future.result(timeout=15)
+        live.set_notification(repo, "success", True)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT send_status FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+                assert cur.fetchall() == [{"send_status": "disabled"}]
+    finally:
+        live.set_notification(repo, "success", True)
