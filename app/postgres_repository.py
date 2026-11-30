@@ -8707,14 +8707,22 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         picked_tenant_ids: set[int] = set()
 
         for _ in range(target_limit):
-            pending_map = (self.get_runnable_tenant_job_counts(queue_name, exclude_job_types)
-                           if exclude_job_types is not None else self.get_tenant_job_counts(queue=queue_name))
-            if not pending_map:
-                break
-
+            if exclude_job_types is None:
+                pending_map = self.get_tenant_job_counts(queue=queue_name)
+                if not pending_map:
+                    break
+                retry_map = self.get_tenant_retry_counts(queue=queue_name)
+                oldest_map = self.get_tenant_oldest_pending_ages(queue=queue_name)
+            else:
+                runnable = self.get_runnable_tenant_job_stats(queue_name, exclude_job_types)
+                if not runnable:
+                    break
+                pending_map = {tenant: row["pending"] for tenant, row in runnable.items()}
+                retry_map = {tenant: row["retry"] for tenant, row in runnable.items()}
+                oldest_map = {tenant: row["oldest_age_sec"] for tenant, row in runnable.items()}
+            # Existing active work still counts against a tenant's share of
+            # this queue, regardless of which new stages are admissible.
             processing_map = self.get_tenant_processing_counts(queue=queue_name)
-            retry_map = self.get_tenant_retry_counts(queue=queue_name)
-            oldest_map = self.get_tenant_oldest_pending_ages(queue=queue_name)
             candidates: list[tuple[float, int]] = []
 
             for tenant_id_raw, pending_count in pending_map.items():
@@ -9047,20 +9055,31 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
         return {int(row["tenant_id"]): int(row.get("cnt") or 0) for row in rows}
 
-    def get_runnable_tenant_job_counts(self, queue: str, exclude_job_types: list[str]) -> dict[int, int]:
-        """Count only jobs that the stage-aware tenant lease can select now."""
+    def get_runnable_tenant_job_stats(self, queue: str, exclude_job_types: list[str]) -> dict[int, dict[str, int]]:
+        """Score only jobs that the stage-aware tenant lease can select now."""
         with self.connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"""
-                    SELECT {_JOB_TENANT_SQL} AS tenant_id, COUNT(*) AS cnt
+                    SELECT {_JOB_TENANT_SQL} AS tenant_id, COUNT(*) AS pending,
+                           COUNT(*) FILTER (WHERE j.status = 'retry') AS retry,
+                           EXTRACT(EPOCH FROM (NOW() - MIN(j.created_at)))::BIGINT AS oldest_age_sec
                     FROM jobs j
-                    WHERE j.queue=%s AND j.status IN (\'pending\',\'retry\') AND j.run_at<=NOW()
-                      AND (j.lease_until IS NULL OR j.lease_until<NOW())
-                      AND NOT (j.job_type=ANY(%s::text[]))
+                    WHERE j.queue = %s AND j.status IN ('pending', 'retry') AND j.run_at <= NOW()
+                      AND (j.lease_until IS NULL OR j.lease_until < NOW())
+                      AND NOT (j.job_type = ANY(%s::text[]))
                     GROUP BY {_JOB_TENANT_SQL}
                 """, (str(queue), list(exclude_job_types)))
                 rows = cur.fetchall() or []
-        return {int(row["tenant_id"]): int(row["cnt"]) for row in rows}
+            conn.commit()
+        return {
+            int(row["tenant_id"]): {key: max(0, int(row[key] or 0))
+                                    for key in ("pending", "retry", "oldest_age_sec")}
+            for row in rows
+        }
+
+    def get_runnable_tenant_job_counts(self, queue: str, exclude_job_types: list[str]) -> dict[int, int]:
+        return {tenant: row["pending"]
+                for tenant, row in self.get_runnable_tenant_job_stats(queue, exclude_job_types).items()}
 
     def get_tenant_oldest_pending_ages(self, queue: str | None = None) -> dict[int, int]:
         queue_name = str(queue or "").strip().lower()

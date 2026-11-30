@@ -2812,3 +2812,43 @@ def test_stage_admission_filters_parked_retries_and_excluded_tenants(repo):
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM jobs WHERE id=ANY(%s)", (ids,))
             conn.commit()
+
+
+def test_stage_fairness_scores_only_runnable_eligible_jobs(repo, monkeypatch):
+    first = 1 + uuid4().int % 1000000000
+    second = first + 1
+    ids = []
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                for tenant, kind, status, delay, age in [
+                    (first, "video_process", "pending", -20, 20),
+                    (first, "video_download", "pending", -6000, 6000),
+                    (first, "video_process", "retry", 3600, 7000),
+                    (second, "video_process", "pending", -400, 400),
+                ]:
+                    cur.execute("""
+                        INSERT INTO jobs(job_type,payload_json,queue,status,run_at,created_at)
+                        VALUES (%s,%s::jsonb,'heavy',%s,NOW()+make_interval(secs=>%s),
+                                NOW()-make_interval(secs=>%s)) RETURNING id
+                    """, (kind, json.dumps({"tenant_id": tenant}), status, delay, age))
+                    ids.append(cur.fetchone()["id"])
+            conn.commit()
+        stats = repo.get_runnable_tenant_job_stats("heavy", ["video_download", "video_send", "video_delivery"])
+        assert stats[first]["pending"] == stats[second]["pending"] == 1
+        assert stats[first]["retry"] == stats[second]["retry"] == 0
+        assert 20 <= stats[first]["oldest_age_sec"] < 100
+        assert 400 <= stats[second]["oldest_age_sec"] < 500
+        # Ignore unrelated fixtures in the shared disposable database.
+        original = repo.get_runnable_tenant_job_stats
+        monkeypatch.setattr(repo, "get_runnable_tenant_job_stats",
+                            lambda queue, excluded: {key: value for key, value in original(queue, excluded).items()
+                                                     if key in (first, second)})
+        monkeypatch.setattr(repo, "get_active_subscription", lambda tenant: {"plan_name": "FREE"})
+        leased = repo.lease_stage_aware_job("fair-stage-test", ["video_download", "video_send", "video_delivery"])
+        assert [row["id"] for row in leased] == [ids[3]]
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=ANY(%s)", (ids,))
+            conn.commit()

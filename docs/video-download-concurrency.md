@@ -24,3 +24,5 @@ Requires CI and a production-like load test before deployment. This is not a har
 ### Admission fairness and stalled cleanup
 
 The soft video buffer counts active and due downstream work, not future retry rows. Parked retry artifacts still consume disk; monitor disk usage separately. Stage-aware tenant scoring ignores jobs excluded by stage or not yet due. A runnable legacy delivery waiting five minutes can temporarily drain staged reservations, with a 60-second cooldown between priority admissions. A native iterator close failure is terminal for the affected delivery, not a reason to start another transfer.
+
+Stage-aware fairness computes runnable counts, retry penalties and age from one eligible-job query, while keeping the existing active-work penalty. Observed GetFile/GetCdnFile FloodWait sleeps extend only the owning download's idle deadline; a genuine idle period after the wait remains bounded. A non-rate iterator cleanup failure is terminal across native and ranged transfers, with the original error retained as its cause and external cancellation preserved.

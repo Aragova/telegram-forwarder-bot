@@ -891,11 +891,12 @@ def test_disk_failure_is_not_masked_by_iterator_close(data, tmp_path, monkeypatc
 
     raw.iter_download = failed_close
     monkeypatch.setattr(module._TemporaryDownload, "write", failed_write)
-    with pytest.raises(OSError) as caught:
+    with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
         asyncio.run(module.download_source_video(
             raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
         ))
-    assert caught.value.errno == errno.ENOSPC
+    assert isinstance(caught.value.__cause__, OSError)
+    assert caught.value.__cause__.errno == errno.ENOSPC
     raw.download_media.assert_not_awaited()
     assert not list(tmp_path.iterdir())
 
@@ -910,10 +911,11 @@ def test_successful_range_close_failure_is_not_success(data, tmp_path):
         stream.close = close
         return stream
     raw.iter_download = failed_close
-    with pytest.raises(RuntimeError, match="close failed"):
+    with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
         asyncio.run(module.download_source_video(
             raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
         ))
+    assert str(caught.value.__cause__) == "close failed"
     raw.download_media.assert_not_awaited()
     assert not list(tmp_path.iterdir())
 
@@ -978,9 +980,9 @@ def test_close_only_error_cannot_mask_other_range_primary_failure(data, tmp_path
 
         from unittest.mock import patch
         with patch.object(module, "_run_range", synthetic_range):
-            with pytest.raises(OSError) as caught:
+            with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
                 await module._read_window(raw, message(len(data)), None, [(0, 1), (1, 3)], module.WaitObservation())
-        assert caught.value is primary
+        assert caught.value.__cause__ is primary
 
     asyncio.run(scenario())
 
@@ -1303,3 +1305,66 @@ def test_wrapped_range_sender_cleanup_is_terminal_with_or_without_fallback(data,
         ))
     raw.download_media.assert_not_awaited()
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_internal_flood_sleep_extends_idle_deadline(data, tmp_path, monkeypatch, native):
+    import logging
+
+    async def pause():
+        for _ in range(2):
+            logging.getLogger("telethon.client.users").info(
+                "Sleeping for 1s (0:00:01) on GetFileRequest flood wait"
+            )
+            await asyncio.sleep(0.06)
+
+    class WaitingStream(Stream):
+        async def __anext__(self):
+            await pause()
+            return await super().__anext__()
+
+    class Client(Raw):
+        def iter_download(self, document, *, offset, limit, chunk_size, **kwargs):
+            stream = WaitingStream(self, offset, limit, chunk_size)
+            self.streams.append(stream)
+            return stream
+
+        async def _native_download(self, message, *, file, progress_callback):
+            await pause()
+            return await super()._native_download(message, file=file, progress_callback=progress_callback)
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", not native)
+    monkeypatch.setattr(module, "CHUNK_IDLE_TIMEOUT_SEC", 0.04)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.04)
+    raw = Client(data)
+    path = tmp_path / "video.mp4"
+    assert asyncio.run(module.download_source_video(
+        raw, message(len(data)), file=str(path), progress_callback=None,
+    )) == str(path)
+    assert path.read_bytes() == data
+
+
+def test_flood_deadline_is_scoped_to_owning_task():
+    import logging
+
+    async def scenario():
+        waits = module.WaitObservation()
+        log = logging.getLogger("telethon.client.users")
+        with module._observe_waits(waits):
+            async with module._idle_timeout(1) as deadline:
+                initial = deadline.when()
+
+                async def unrelated_child():
+                    log.info("Sleeping for 50s (0:00:50) on GetFileRequest flood wait")
+
+                await asyncio.create_task(unrelated_child())
+                assert deadline.when() == initial
+                log.info("Sleeping for 2s (0:00:02) on GetFileRequest flood wait")
+                first = deadline.when()
+                assert first > initial + 1
+                await asyncio.sleep(0.01)
+                log.info("Sleeping for 3s (0:00:03) on GetFileRequest flood wait")
+                assert deadline.when() > first + 0.5
+        assert module._active_idle.get() is None
+
+    asyncio.run(scenario())

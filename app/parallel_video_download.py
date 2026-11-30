@@ -10,7 +10,7 @@ import stat
 import tempfile
 import time
 from weakref import WeakMethod
-from contextlib import contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -89,7 +89,32 @@ class WaitObservation:
 
 
 _observation = contextvars.ContextVar("video_download_wait_observation", default=None)
-_WAIT_LOG = re.compile(r"Sleeping(?: early)? for (\d+)s .* on GetFileRequest flood wait")
+_active_idle = contextvars.ContextVar("video_download_idle_deadline", default=None)
+_WAIT_LOG = re.compile(r"Sleeping(?: early)? for (\d+)s .* on Get(?:Cdn)?FileRequest flood wait")
+
+
+@asynccontextmanager
+async def _idle_timeout(seconds):
+    async with asyncio.timeout(seconds) as deadline:
+        token = _active_idle.set((asyncio.current_task(), deadline, seconds))
+        try:
+            yield deadline
+        finally:
+            _active_idle.reset(token)
+
+
+def _extend_idle_for_flood(seconds):
+    active = _active_idle.get()
+    if active is None:
+        return
+    owner, deadline, budget = active
+    try:
+        if asyncio.current_task() is owner and not deadline.expired():
+            end = asyncio.get_running_loop().time() + seconds + budget
+            deadline.reschedule(max(deadline.when(), end))
+    except RuntimeError:
+        # Logging must not alter download behavior outside an active timer.
+        return
 
 
 class _WaitLogFilter(logging.Filter):
@@ -107,6 +132,7 @@ class _WaitLogFilter(logging.Filter):
                 seconds = int(match.group(1))
                 observation.requested_seconds += seconds
                 observation.longest_seconds = max(observation.longest_seconds, seconds)
+                _extend_idle_for_flood(seconds)
         return record.levelno >= self.threshold
 
 
@@ -348,7 +374,7 @@ async def _read_range(client, document, writer: _DownloadWriter, first: int, sto
         # Telethon request or its internal exported-sender cleanup.
         while offset < end and not stopped.is_set():
             try:
-                async with asyncio.timeout(CHUNK_IDLE_TIMEOUT_SEC):
+                async with _idle_timeout(CHUNK_IDLE_TIMEOUT_SEC):
                     chunk = await anext(iterator)
             except TimeoutError as exc:
                 logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon | offset=%s | timeout_sec=%s",
@@ -413,21 +439,25 @@ async def _read_window(client, document, writer, ranges, waits):
                 limit = _longest_rate_limit([*group.result(), *cleanup_errors])
                 if limit is not None:
                     waits.explicit_seconds = max(waits.explicit_seconds, _wait_seconds(limit))
-    # The cooldown was recorded independently above, even on cancellation.
-    # Report cancellation and primary non-recoverable failures before a
-    # rate-limit deferral; a deferral must not hide a local disk failure.
+    # Preserve external cancellation. Independently of other range errors,
+    # an unconfirmed sender return prohibits another transfer. Explicit
+    # rate-limit observations remain recorded by the finally block above.
     for result in results:
         if isinstance(result, asyncio.CancelledError):
             raise result
-    # The production iterator wrapper identifies failed sender return.
-    # This is terminal regardless of another range's primary error.
-    # Rate-limit observations above remain recorded even in this case.
-    for result in (*results, *cleanup_errors):
-        if isinstance(result, VideoDownloadCleanupFailed):
-            logger.error("VIDEO_RANGE_SENDER_CLEANUP_FAILED | errors=%s",
-                         [type(item).__name__ for item in (*results, *cleanup_errors)
-                          if isinstance(item, BaseException)])
-            raise result
+    typed_failure = next((item for item in results if isinstance(item, VideoDownloadCleanupFailed)), None)
+    close_failure = next((item for item in cleanup_errors if not isinstance(item, RATE_ERRORS)), None)
+    if typed_failure is not None or close_failure is not None:
+        primary = next((item for item in results if isinstance(item, BaseException)
+                        and not isinstance(item, VideoDownloadCleanupFailed)), None)
+        logger.error("VIDEO_RANGE_SENDER_CLEANUP_FAILED | errors=%s",
+                     [type(item).__name__ for item in (*results, *cleanup_errors)
+                      if isinstance(item, BaseException)])
+        # Preserve the primary error as the cause for diagnostics, while
+        # giving the worker a single terminal cleanup-failure type.
+        raise VideoDownloadCleanupFailed("Не удалось безопасно закрыть соединение скачивания Telegram") from (
+            primary if primary is not None else typed_failure or close_failure
+        )
     for result in results:
         if isinstance(result, BaseException) and not isinstance(result, (*RATE_ERRORS, *_FALLBACK_ERRORS)):
             raise result
@@ -436,17 +466,6 @@ async def _read_window(client, document, writer, ranges, waits):
         raise limit
     if isinstance(limit, TransportRateLimited):
         raise limit
-    if cleanup_errors:
-        # Close-only failures are considered after all primary failures,
-        # independently of range order. A close failure must never authorize
-        # a second transfer, even when it has a fallback-eligible type.
-        original = next((item for item in results if isinstance(item, _FALLBACK_ERRORS)), None)
-        close_error = cleanup_errors[0]
-        if original is None and not isinstance(close_error, _FALLBACK_ERRORS):
-            raise close_error
-        raise _RangeCleanupFailed("Telegram range cleanup failed; fallback blocked") from (
-            original if original is not None else close_error
-        )
     for result in results:
         if isinstance(result, BaseException):
             raise result
@@ -548,13 +567,14 @@ async def _download_legacy(client, message, output, progress_callback):
     staging = await _file_io(output.prepare_legacy)
     loop = asyncio.get_running_loop()
     high_water = 0
-    deadline = asyncio.timeout(NATIVE_IDLE_TIMEOUT_SEC)
+    deadline = None
 
     def report(current, total):
         nonlocal high_water
         if current > high_water:
             high_water = current
-            deadline.reschedule(loop.time() + NATIVE_IDLE_TIMEOUT_SEC)
+            if deadline is not None and not deadline.expired():
+                deadline.reschedule(loop.time() + NATIVE_IDLE_TIMEOUT_SEC)
         if progress_callback is not None:
             progress_callback(current, total)
 
@@ -563,7 +583,7 @@ async def _download_legacy(client, message, output, progress_callback):
     failure = None
     try:
         try:
-            async with deadline:
+            async with _idle_timeout(NATIVE_IDLE_TIMEOUT_SEC) as deadline:
                 result = await client.download_media(message, file=staging, progress_callback=report)
         except TimeoutError as exc:
             logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon_native | bytes=%s | timeout_sec=%s",
@@ -693,7 +713,10 @@ async def download_source_video(client, message, *, file, progress_callback, pro
         or not callable(getattr(client, "iter_download", None))
     ):
         async def native():
-            return await _download_atomic(client, message, document, Path(file), progress_callback, None, None)
+            # Native-only transfers need the same scoped FloodWait observer
+            # as native fallback inside a profiled ranged transfer.
+            with _observe_waits(WaitObservation()):
+                return await _download_atomic(client, message, document, Path(file), progress_callback, None, None)
         return await run(native)
 
     profile = _profile_for(profiles if profiles is not None else {}, document.dc_id)
