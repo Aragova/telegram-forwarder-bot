@@ -507,3 +507,20 @@ def test_completed_view_can_continue_bounded_loading_without_leaving_section():
     assert "10 из 10" in view.text
     assert all(b.text != "🔄 Обновить список"
                for line in view.footer.inline_keyboard for b in line)
+
+
+
+def test_open_scan_key_roundtrips_timestamp_and_legacy_text():
+    import json
+    from datetime import timedelta
+    from app.live_status_repository import _open_scan_key
+
+    stamp = datetime(2026, 11, 30, 18, 55, 47, 123456, tzinfo=timezone.utc)
+    r = row(last_sent_at=stamp, fault_signature="fault", open_signature="open")
+    key = _open_scan_key(r)
+    assert key == json.loads(json.dumps(key))
+    assert key == _open_scan_key(r | {"last_sent_at": stamp.isoformat()})
+    assert key == _open_scan_key(r | {"last_sent_at": stamp.astimezone(timezone(timedelta(hours=3)))})
+    assert key == _open_scan_key(r | {"last_sent_at": stamp.replace(tzinfo=None)})
+    assert key != _open_scan_key(r | {"last_sent_at": stamp + timedelta(microseconds=1)})
+    assert _open_scan_key(r | {"last_sent_at": None})[1] is None
