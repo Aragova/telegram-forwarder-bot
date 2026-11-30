@@ -190,6 +190,7 @@ rescan_recovery_stop: asyncio.Event | None = None
 live_status_notification_stop: asyncio.Event | None = None
 live_status_notification_task: asyncio.Task | None = None
 live_status_snapshot_cache: dict | None = None
+live_status_snapshot_lock = asyncio.Lock()
 rescan_recovery_job: asyncio.Task | None = None
 user_handlers_ctx: UserHandlersContext | None = None
 admin_handlers_ctx: AdminHandlersContext | None = None
@@ -1755,12 +1756,21 @@ def _rich_live_status_enabled() -> bool:
     return os.getenv("VIMI_RICH_LIVE_STATUS", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
-async def _dashboard_view(running: bool, *, automatic: bool = False):
+async def _read_dashboard_snapshot():
     global live_status_snapshot_cache
-    try:
-        previous = live_status_snapshot_cache if automatic else None
-        snapshot = await run_db(live_status_repo.read_live_status, db, previous=previous)
+    # Opening, refreshing and pagination share one cache and one DB reader.
+    async with live_status_snapshot_lock:
+        snapshot = await run_db(
+            live_status_repo.read_live_status, db, previous=live_status_snapshot_cache,
+            max_rules=live_status_repo.DASHBOARD_SCAN_BATCH,
+        )
         live_status_snapshot_cache = snapshot
+        return snapshot
+
+
+async def _dashboard_view(running: bool, *, automatic: bool = False):
+    try:
+        snapshot = await _read_dashboard_snapshot()
         return live_status_ui.home_view(
             snapshot, running=running,
             forwarding_active=posting_active if runtime_ownership.can_control_forwarding else None,
@@ -1799,9 +1809,10 @@ async def dashboard_worker(user_id: int, message: Message):
     current_task = asyncio.current_task()
     # Scope fallback to this running view; manual navigation can retry Rich.
     rich_state = {}
+    delay = 5
     try:
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(delay)
             try:
                 # Same per-message lock as navigation. Recheck ownership after
                 # waiting so an old refresh cannot overwrite the next screen.
@@ -1809,6 +1820,7 @@ async def dashboard_worker(user_id: int, message: Message):
                     if dashboard_tasks.get(user_id) is not current_task:
                         return
                     view = await _dashboard_view(True, automatic=True)
+                    delay = getattr(view, "refresh_delay", 30)
                     result = await _edit_live_status(message, view, rich_state=rich_state)
                     if edit_result_status(result) == "gone":
                         break
@@ -3283,7 +3295,7 @@ async def handle_dashboard_section(callback: CallbackQuery):
     try:
         parts = callback.data.split(":")
         if parts[0] == "dashboard_done" and len(parts) == 2:
-            snapshot = await run_db(live_status_repo.read_live_status, db)
+            snapshot = await _read_dashboard_snapshot()
             view = live_status_ui.completed_view(snapshot, int(parts[1]))
         elif parts[0] == "dashboard_history" and len(parts) == 2:
             history = await run_db(live_status_repo.notification_history, db, int(parts[1]))

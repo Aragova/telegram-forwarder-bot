@@ -8312,21 +8312,23 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             )
         """
 
-    def count_uncleared_faulty_deliveries(self) -> int:
-        """Count delivery IDs still visible in the admin faulty-delivery list."""
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                predicate = self._uncleared_faulty_predicate()
-                cur.execute(
-                    f"""
-                    SELECT COUNT(*) AS cnt
-                    FROM deliveries d
-                    JOIN posts p ON p.id = d.post_id
-                    JOIN routing r ON r.id = d.rule_id
-                    WHERE {predicate}
-                    """
-                )
-                return int(cur.fetchone()["cnt"])
+    def count_uncleared_faulty_deliveries(self, *, conn=None) -> int:
+        """Count IDs visible in the admin list, optionally in its caller's snapshot."""
+        if conn is None:
+            with self.connect() as owned:
+                return self.count_uncleared_faulty_deliveries(conn=owned)
+        with conn.cursor() as cur:
+            predicate = self._uncleared_faulty_predicate()
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM deliveries d
+                JOIN posts p ON p.id = d.post_id
+                JOIN routing r ON r.id = d.rule_id
+                WHERE {predicate}
+                """
+            )
+            return int(cur.fetchone()["cnt"])
 
     def get_faulty_deliveries(self, limit: int = 20):
         with self.connect() as conn:
