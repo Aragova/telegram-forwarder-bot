@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from itertools import chain, groupby
 import json
+import logging
 from uuid import uuid4
 
 from app.delivery_job_fence import DELIVERY_JOB_TYPES
@@ -103,7 +104,6 @@ def ensure_active_jobs_index(client):
                     if failed and not failed["indisvalid"]:
                         cur.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_live_status_active_jobs_rule")
                 except Exception:
-                    import logging
                     logging.getLogger(__name__).exception("LIVE_STATUS_INVALID_INDEX_CLEANUP_FAILED")
                 raise
 
@@ -166,7 +166,7 @@ CROSS JOIN LATERAL (
 ) faults
 CROSS JOIN LATERAL (
     SELECT COALESCE(MD5(STRING_AGG(d.id::text || ':' || d.status, ',' ORDER BY d.id)), '') AS open_signature
-    FROM deliveries d WHERE r.mode='video' AND d.rule_id=r.id
+    FROM deliveries d WHERE d.rule_id=r.id
       AND d.status IN ('pending','processing')
 ) opened
 ORDER BY r.id
@@ -462,7 +462,7 @@ def _needs_reopen_scan(row, old, now):
         and not row["rescan_owner_token"] and not row["rescan_operation"]
         and not old["reopened"] and old["logical_completed_keys"]
         and (row["has_pending"] or row["has_processing"] or row["faulty_count"])
-        and not (row["mode"] == "video" and old["last_open_scan_at"]
+        and not (old["last_open_scan_at"]
                  and old["last_open_scan_key"] == _open_scan_key(row)
                  and 0 <= (now - old["last_open_scan_at"]).total_seconds() < LOGICAL_REFRESH_SECONDS)
     )
@@ -483,7 +483,7 @@ def _observe_completions_once(repo):
     """Observe committed terminal states and persist events and baselines atomically.
 
     A transaction advisory lock serializes observers. Known open queues do
-    not require logical scans; video-mode open scans have a bounded cache.
+    not require logical scans; negative reopen scans have a bounded cache.
     """
     with repo.connect() as conn:
         with conn.cursor() as cur:
@@ -542,9 +542,9 @@ def _observe_completions_once(repo):
                     if set(summary["open_keys"]).intersection(old["logical_completed_keys"]):
                         cur.execute("UPDATE live_status_rule_observations SET reopened=TRUE WHERE rule_id=%s", (rid,))
                         old["reopened"] = True
-                    elif row["mode"] == "video":
-                        # Excluded photos can keep physical pending flags set
-                        # indefinitely. Bound repeated negative logical scans.
+                    else:
+                        # Unchanged open deliveries cannot reveal a new reopen.
+                        # Bound negative checks in both publication modes.
                         cur.execute("""
                             UPDATE live_status_rule_observations
                             SET last_open_scan_key=%s::jsonb,last_open_scan_at=NOW()
@@ -585,14 +585,17 @@ def _observe_completions_once(repo):
                         and not first_open and preserve_open_baseline(row, old, initialized_at)):
                     if old is not None and summary is not None:
                         # Keep the drained baseline intact; only record the
-                        # observation of a still-open logical video queue.
+                        # observation of a still-open logical queue.
                         cur.execute("""
                             UPDATE live_status_rule_observations
                             SET last_open_scan_key=%s::jsonb,last_open_scan_at=NOW()
                             WHERE rule_id=%s
                         """, (json.dumps(_open_scan_key(row)), rid))
-                    elif old is not None and (row["active_job"] or row["uncertain"]) and old["last_open_scan_key"] is not None:
-                        # Force a new scan once the publication fence clears.
+                    elif (old is not None and (row["active_job"] or row["uncertain"])
+                          and old["last_open_scan_key"] is not None
+                          and old["last_open_scan_key"] != _open_scan_key(row)):
+                        # Invalidate a stale observation when a fence changes.
+                        # An unchanged negative reopen check remains reusable.
                         cur.execute("""
                             UPDATE live_status_rule_observations
                             SET last_open_scan_key=NULL,last_open_scan_at=NULL WHERE rule_id=%s

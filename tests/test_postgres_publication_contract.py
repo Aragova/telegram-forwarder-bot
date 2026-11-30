@@ -3471,3 +3471,57 @@ def test_live_status_disable_serializes_with_observation(repo, monkeypatch):
                 assert cur.fetchall() == [{"send_status": "disabled"}]
     finally:
         live.set_notification(repo, "success", True)
+
+
+def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monkeypatch):
+    from datetime import datetime, timezone
+    from app import live_status_repository as live
+
+    key, rule_id, ids, _, source, _ = seed(repo, uuid4().int % 10**12)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='repost',last_sent_at='2026-01-01T00:00:00+00:00' WHERE id=%s", (rule_id,))
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    live.observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO posts(message_id,source_channel,content_json,created_at)
+                           VALUES(2001,%s,'{"media_kind":"video"}','2026-11-30') RETURNING id""", (source,))
+            post_id = cur.fetchone()["id"]
+            cur.execute("""INSERT INTO deliveries(rule_id,post_id,status,created_at,tenant_id)
+                           VALUES(%s,%s,'pending','2026-11-30',1)""", (rule_id, post_id))
+            cur.execute("""INSERT INTO jobs(job_type,payload_json,status,queue)
+                           VALUES('repost_single',%s::jsonb,'processing','light') RETURNING id""",
+                        (json.dumps({"rule_id": rule_id, "delivery_id": ids[0]}),))
+            job_id = cur.fetchone()["id"]
+    real = live._summaries
+    scans = []
+
+    def track(repo, conn, requested, **kwargs):
+        if rule_id in requested:
+            scans.append(rule_id)
+        return real(repo, conn, requested, **kwargs)
+
+    monkeypatch.setattr(live, "_summaries", track)
+    for _ in range(3):
+        live.observe_completions(repo)
+    assert scans == [rule_id]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[0],))
+    live.observe_completions(repo)
+    assert scans == [rule_id, rule_id]
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT reopened FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchone()["reopened"]
+            cur.execute("UPDATE jobs SET status='done' WHERE id=%s", (job_id,))
+            cur.execute("UPDATE deliveries SET status='sent' WHERE rule_id=%s", (rule_id,))
+            cur.execute("UPDATE routing SET last_sent_at=%s WHERE id=%s",
+                        (datetime.now(timezone.utc).isoformat(), rule_id))
+    live.observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchall() == [{"kind": "success"}]
