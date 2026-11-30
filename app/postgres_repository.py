@@ -8072,6 +8072,76 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 )
             conn.commit()
 
+    def finalize_video_download_cleanup_failure(
+        self, *, delivery_id: int, rule_id: int, source_channel: str,
+        target_id: str, target_thread_id: int | None, source_message_id: int,
+        error_text: str,
+    ) -> bool:
+        """Atomically record a terminal pre-send failure, never downgrade sent work."""
+        extra = {
+            "mode": "video", "source_channel": source_channel, "target_id": target_id,
+            "target_thread_id": target_thread_id, "source_message_id": source_message_id,
+        }
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                self._guard_current_delivery_job(cur, rule_id)
+                # The receipt registration/finalization paths take this same
+                # lock, including callers without a current delivery job.
+                cur.execute("SELECT rescan_owner_token FROM routing WHERE id=%s FOR UPDATE", (int(rule_id),))
+                route = cur.fetchone()
+                if not route or route["rescan_owner_token"] is not None:
+                    return False
+                scope = current_delivery_job()
+                if scope is not None:
+                    # A crash between this transaction and the job CAS must
+                    # recover as settlement-only work, never another download.
+                    cur.execute(
+                        """UPDATE jobs SET payload_json=jsonb_set(
+                               payload_json, '{terminal_video_cleanup_error}', to_jsonb(%s::text), true)
+                           WHERE id=%s AND locked_by=%s AND status='processing'
+                             AND job_type IN ('video_download','video_delivery')
+                             AND payload_json->>'delivery_id'=%s""",
+                        ((error_text or "")[:1000], scope.job_id, scope.worker_id, str(delivery_id)),
+                    )
+                    if cur.rowcount != 1:
+                        raise DeliveryJobRevoked("Terminal video job ownership changed")
+                cur.execute(
+                    """
+                    WITH changed AS (
+                        UPDATE deliveries d
+                        SET status = 'faulty', error_text = %s,
+                            attempt_count = attempt_count + 1
+                        FROM routing r
+                        WHERE d.id = %s AND d.rule_id = %s AND r.id = d.rule_id
+                          AND d.status IN ('pending', 'processing', 'failed')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM telegram_publication_receipts receipt
+                              JOIN delivery_attempts a ON a.idempotency_key = receipt.idempotency_key
+                              WHERE receipt.rule_id = d.rule_id
+                                AND receipt.delivery_ids @> ARRAY[d.id]::bigint[]
+                                AND receipt.published_ids IS NULL AND receipt.expired_at IS NULL
+                                AND a.status = 'accepted'
+                          )
+                        RETURNING d.id, d.rule_id, d.post_id, r.tenant_id,
+                                  r.source_id, r.source_thread_id, r.target_id, r.target_thread_id
+                    )
+                    INSERT INTO audit_log(
+                        created_at, event_type, rule_id, delivery_id, post_id,
+                        source_id, source_thread_id, target_id, target_thread_id,
+                        status, error_text, extra_json, tenant_id
+                    )
+                    SELECT %s, 'video_processing_failed', rule_id, id, post_id,
+                           source_id, source_thread_id, target_id, target_thread_id,
+                           'faulty', %s, %s, tenant_id
+                    FROM changed
+                    """,
+                    ((error_text or "")[:1000], int(delivery_id), int(rule_id),
+                     utc_now_iso(), (error_text or "")[:1000], _json_dumps(extra)),
+                )
+                updated = cur.rowcount > 0
+            conn.commit()
+        return updated
+
     def mark_delivery_faulty_if_attempt_unverified(
         self, delivery_id: int, idempotency_key: str, error_text: str
     ) -> bool:
@@ -8618,7 +8688,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             item["payload_json"] = _safe_json_loads(item.get("payload_json"), {})
             return item
 
-    def lease_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30) -> list[dict]:
+    def lease_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30, *,
+                   exclude_job_types: list[str] | None = None) -> list[dict]:
         queue_name = (queue or "").strip().lower()
         with self.connect() as conn:
             with conn.cursor() as cur:
@@ -8628,6 +8699,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                         SELECT id
                         FROM jobs
                         WHERE queue = %s
+                          AND NOT (job_type = ANY(%s::text[]))
                           AND status IN ('pending', 'retry')
                           AND run_at <= NOW()
                           AND (lease_until IS NULL OR lease_until < NOW())
@@ -8644,7 +8716,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     WHERE j.id = picked.id
                     RETURNING j.*
                     """,
-                    (queue_name, max(1, int(limit)), worker_id, max(1, int(lease_seconds))),
+                    (queue_name, list(exclude_job_types or ()), max(1, int(limit)),
+                     worker_id, max(1, int(lease_seconds))),
                 )
                 rows = cur.fetchall() or []
             conn.commit()
@@ -8657,6 +8730,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         worker_id: str,
         limit: int = 1,
         lease_seconds: int = 30,
+        *,
+        exclude_job_types: list[str] | None = None,
     ) -> list[dict]:
         queue_name = (queue or "").strip().lower()
         with self.connect() as conn:
@@ -8668,6 +8743,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                         FROM jobs j
                         WHERE j.queue = %s
                           AND {_JOB_TENANT_SQL} = %s
+                          AND NOT (j.job_type = ANY(%s::text[]))
                           AND j.status IN ('pending', 'retry')
                           AND j.run_at <= NOW()
                           AND (j.lease_until IS NULL OR j.lease_until < NOW())
@@ -8687,6 +8763,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     (
                         queue_name,
                         int(tenant_id),
+                        list(exclude_job_types or ()),
                         max(1, int(limit)),
                         worker_id,
                         max(1, int(lease_seconds)),
@@ -8696,7 +8773,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
         return [dict(r) for r in rows]
 
-    def lease_fair_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30) -> list[dict]:
+    def lease_fair_jobs(self, queue: str, worker_id: str, limit: int = 1, lease_seconds: int = 30, *,
+                        exclude_job_types: list[str] | None = None) -> list[dict]:
         queue_name = (queue or "").strip().lower()
         target_limit = max(1, int(limit))
         fair_service = TenantFairnessService(self)
@@ -8704,13 +8782,22 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         picked_tenant_ids: set[int] = set()
 
         for _ in range(target_limit):
-            pending_map = self.get_tenant_job_counts(queue=queue_name)
-            if not pending_map:
-                break
-
+            if exclude_job_types is None:
+                pending_map = self.get_tenant_job_counts(queue=queue_name)
+                if not pending_map:
+                    break
+                retry_map = self.get_tenant_retry_counts(queue=queue_name)
+                oldest_map = self.get_tenant_oldest_pending_ages(queue=queue_name)
+            else:
+                runnable = self.get_runnable_tenant_job_stats(queue_name, exclude_job_types)
+                if not runnable:
+                    break
+                pending_map = {tenant: row["pending"] for tenant, row in runnable.items()}
+                retry_map = {tenant: row["retry"] for tenant, row in runnable.items()}
+                oldest_map = {tenant: row["oldest_age_sec"] for tenant, row in runnable.items()}
+            # Existing active work still counts against a tenant's share of
+            # this queue, regardless of which new stages are admissible.
             processing_map = self.get_tenant_processing_counts(queue=queue_name)
-            retry_map = self.get_tenant_retry_counts(queue=queue_name)
-            oldest_map = self.get_tenant_oldest_pending_ages(queue=queue_name)
             candidates: list[tuple[float, int]] = []
 
             for tenant_id_raw, pending_count in pending_map.items():
@@ -8735,21 +8822,37 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 break
 
             candidates.sort(key=lambda item: (-item[0], item[1]))
-            selected_tenant = int(candidates[0][1])
-            batch = self.lease_jobs_for_tenant(
-                selected_tenant,
-                queue_name,
-                worker_id,
-                limit=1,
-                lease_seconds=lease_seconds,
-            )
-            if not batch:
-                # tenant мог быть перехвачен конкурентным worker; пробуем следующий слот
-                continue
-            leased.extend(batch)
-            picked_tenant_ids.add(selected_tenant)
+            # The highest-scoring tenant may only have saturated stages.
+            # Try other tenants instead of hiding eligible downstream work.
+            for _, selected_tenant in candidates:
+                kwargs = {"exclude_job_types": exclude_job_types} if exclude_job_types is not None else {}
+                batch = self.lease_jobs_for_tenant(
+                    selected_tenant, queue_name, worker_id,
+                    limit=1, lease_seconds=lease_seconds, **kwargs,
+                )
+                if batch:
+                    leased.extend(batch)
+                    picked_tenant_ids.add(selected_tenant)
+                    break
+            else:
+                break
 
         return leased
+
+    def lease_stage_aware_job(self, worker_id: str, exclude_job_types: list[str]) -> list[dict]:
+        """Lease one heavy job from currently admissible stages, atomically in SQL."""
+        try:
+            return self.lease_fair_jobs(
+                "heavy", worker_id, limit=1, lease_seconds=30,
+                exclude_job_types=exclude_job_types,
+            )
+        except Exception:
+            logger.exception("HEAVY_STAGE_FAIR_LEASE_FAILED")
+            # Preserve the stage filter on the fallback as well.
+            return self.lease_jobs(
+                "heavy", worker_id, limit=1, lease_seconds=30,
+                exclude_job_types=exclude_job_types,
+            )
 
     def mark_job_processing(self, job_id: int, worker_id: str) -> bool:
         with self.connect() as conn:
@@ -8783,7 +8886,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     """
                     UPDATE jobs
                     SET status = %s, attempts = attempts + %s,
-                        run_at = CASE WHEN %s = 'retry'
+                        run_at = CASE WHEN %s IN ('retry', 'defer')
                                       THEN NOW() + make_interval(secs => %s)
                                       ELSE run_at END,
                         locked_by = NULL, lease_until = NULL,
@@ -8793,7 +8896,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                       AND COALESCE(payload_json->>'rescan_cancelled','false')<>'true'
                     """,
                     ("failed" if action == "fail" else "retry",
-                     int(action != "defer"), "failed" if action == "fail" else "retry",
+                     int(action != "defer"), action,
                      max(1, int(delay_seconds)), (error_text or "")[:1000],
                      int(job_id), str(worker_id)),
                 )
@@ -8845,6 +8948,18 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 1 if action == "retry" else 0, max(1, int(delay_seconds)),
                 (error_text or "")[:1000], int(job_id), str(worker_id),
             )
+        elif action == "defer_video_cleanup":
+            sql = """
+                UPDATE jobs SET status = 'retry', lease_until = NULL, locked_by = NULL,
+                                run_at = NOW() + make_interval(secs => %s),
+                                error_text = %s, updated_at = NOW(),
+                                payload_json = jsonb_set(payload_json, '{terminal_video_cleanup_error}',
+                                                         to_jsonb(%s::text), true)
+                 WHERE id = %s AND status = 'processing' AND locked_by = %s
+                   AND job_type IN ('video_download', 'video_delivery')
+            """
+            error = (error_text or "")[:1000]
+            params = (max(1, int(delay_seconds)), error, error, int(job_id), str(worker_id))
         elif action == "fail":
             sql = """
                 UPDATE jobs SET status = 'failed', attempts = attempts + 1,
@@ -9027,6 +9142,32 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
         return {int(row["tenant_id"]): int(row.get("cnt") or 0) for row in rows}
 
+    def get_runnable_tenant_job_stats(self, queue: str, exclude_job_types: list[str]) -> dict[int, dict[str, int]]:
+        """Score only jobs that the stage-aware tenant lease can select now."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    SELECT {_JOB_TENANT_SQL} AS tenant_id, COUNT(*) AS pending,
+                           COUNT(*) FILTER (WHERE j.status = 'retry') AS retry,
+                           EXTRACT(EPOCH FROM (NOW() - MIN(j.created_at)))::BIGINT AS oldest_age_sec
+                    FROM jobs j
+                    WHERE j.queue = %s AND j.status IN ('pending', 'retry') AND j.run_at <= NOW()
+                      AND (j.lease_until IS NULL OR j.lease_until < NOW())
+                      AND NOT (j.job_type = ANY(%s::text[]))
+                    GROUP BY {_JOB_TENANT_SQL}
+                """, (str(queue), list(exclude_job_types)))
+                rows = cur.fetchall() or []
+            conn.commit()
+        return {
+            int(row["tenant_id"]): {key: max(0, int(row[key] or 0))
+                                    for key in ("pending", "retry", "oldest_age_sec")}
+            for row in rows
+        }
+
+    def get_runnable_tenant_job_counts(self, queue: str, exclude_job_types: list[str]) -> dict[int, int]:
+        return {tenant: row["pending"]
+                for tenant, row in self.get_runnable_tenant_job_stats(queue, exclude_job_types).items()}
+
     def get_tenant_oldest_pending_ages(self, queue: str | None = None) -> dict[int, int]:
         queue_name = str(queue or "").strip().lower()
         use_queue_filter = queue_name in {"light", "heavy"}
@@ -9111,6 +9252,22 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 rows = cur.fetchall() or []
             conn.commit()
         return {int(row["tenant_id"]): int(row.get("cnt") or 0) for row in rows}
+
+    def get_video_stage_admission_snapshot(self) -> dict[str, int]:
+        """Runnable downstream pressure and oldest runnable legacy delivery."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT COUNT(*) FILTER (WHERE job_type IN (\'video_process\',\'video_send\')
+                        AND (status IN (\'leased\',\'processing\') OR (status IN (\'pending\',\'retry\') AND run_at<=NOW()))) AS buffered_video_jobs,
+                        COALESCE(EXTRACT(EPOCH FROM (NOW()-MIN(GREATEST(created_at,run_at)) FILTER (
+                        WHERE job_type=\'video_delivery\' AND status IN (\'pending\',\'retry\') AND run_at<=NOW()
+                        AND (lease_until IS NULL OR lease_until<NOW())))),0)::BIGINT AS oldest_runnable_legacy_age_sec
+                    FROM jobs WHERE queue=\'heavy\' AND status IN (\'pending\',\'retry\',\'leased\',\'processing\')
+                      AND job_type IN (\'video_process\',\'video_send\',\'video_delivery\')
+                """)
+                row = cur.fetchone() or {}
+        return {key: max(0, int(row.get(key) or 0)) for key in ("buffered_video_jobs", "oldest_runnable_legacy_age_sec")}
 
     def get_video_stage_job_counts(self) -> dict[str, dict[str, int]]:
         with self.connect() as conn:

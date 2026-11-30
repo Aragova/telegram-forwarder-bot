@@ -5,6 +5,7 @@ import json
 import logging
 from pathlib import Path
 
+from .parallel_video_download import VideoDownloadCleanupFailed
 from .runtime_utils import run_db
 from .sender_primitives import MAX_INVALID_MP4_RETRY
 from .subprocess_safety import communicate_safely
@@ -27,6 +28,7 @@ class VideoPipelineStages:
         source_channel: str,
         target_id: str,
         invalid_file_attempts: int | None = None,
+        target_thread_id: int | None = None,
         **_: object,
     ) -> dict:
         owner = self.owner
@@ -41,14 +43,26 @@ class VideoPipelineStages:
             logger.warning("VIDEO STAGE FAILED | не удалось получить сообщение для delivery_id=%s", delivery_id)
             return {"ok": False, "fallback_to_legacy": True, "retryable": False}
 
-        path = await owner._download_video_source(
-            message,
-            delivery_id=int(delivery_id),
-            rule_id=int(rule_id),
-            source_channel=str(source_channel),
-            target_id=str(target_id),
-            source_message_id=int(message_id),
-        )
+        try:
+            path = await owner._download_video_source(
+                message,
+                delivery_id=int(delivery_id),
+                rule_id=int(rule_id),
+                source_channel=str(source_channel),
+                target_id=str(target_id),
+                source_message_id=int(message_id),
+            )
+        except VideoDownloadCleanupFailed as exc:
+            try:
+                await run_db(
+                    owner.db.finalize_video_download_cleanup_failure,
+                    delivery_id=delivery_id, rule_id=rule_id, source_channel=source_channel,
+                    target_id=target_id, target_thread_id=target_thread_id,
+                    source_message_id=message_id, error_text=str(exc),
+                )
+            except Exception as persistence_error:
+                raise exc from persistence_error
+            raise
         if not path:
             logger.warning("VIDEO STAGE FAILED | не удалось скачать видео для delivery_id=%s", delivery_id)
             return {
@@ -56,6 +70,7 @@ class VideoPipelineStages:
                 "fallback_to_legacy": False,
                 "retryable": True,
                 "error_text": "Не удалось скачать видео",
+                "download_failed": True,
             }
         probe_ok, probe_error = await owner._validate_mp4_file_for_pipeline(
             Path(path),

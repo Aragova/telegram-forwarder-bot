@@ -3599,3 +3599,180 @@ def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monk
         with conn.cursor() as cur:
             cur.execute("SELECT kind FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
             assert cur.fetchall() == [{"kind": "success"}]
+
+
+def test_stage_admission_filters_parked_retries_and_excluded_tenants(repo):
+    tenant = 1 + uuid4().int % 1000000000
+    payload = json.dumps({"tenant_id": tenant})
+    baseline = repo.get_video_stage_admission_snapshot()["buffered_video_jobs"]
+    ids = []
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                for kind, status, delay in [("video_download", "pending", -60), ("video_process", "pending", -60), ("video_send", "retry", 3600), ("video_send", "processing", -60), ("video_delivery", "retry", 3600)]:
+                    cur.execute("INSERT INTO jobs(job_type,payload_json,queue,status,run_at) VALUES (%s,%s::jsonb,\'heavy\',%s,NOW()+make_interval(secs=>%s)) RETURNING id", (kind,payload,status,delay))
+                    ids.append(cur.fetchone()["id"])
+            conn.commit()
+        assert repo.get_video_stage_admission_snapshot()["buffered_video_jobs"] == baseline + 2
+        assert repo.get_runnable_tenant_job_counts("heavy", ["video_download"])[tenant] == 1
+        assert tenant not in repo.get_runnable_tenant_job_counts("heavy", ["video_download", "video_process"])
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=ANY(%s)", (ids,))
+            conn.commit()
+
+
+def test_stage_fairness_scores_only_runnable_eligible_jobs(repo, monkeypatch):
+    first = 1 + uuid4().int % 1000000000
+    second = first + 1
+    ids = []
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                for tenant, kind, status, delay, age in [
+                    (first, "video_process", "pending", -20, 20),
+                    (first, "video_download", "pending", -6000, 6000),
+                    (first, "video_process", "retry", 3600, 7000),
+                    (second, "video_process", "pending", -400, 400),
+                ]:
+                    cur.execute("""
+                        INSERT INTO jobs(job_type,payload_json,queue,status,run_at,created_at)
+                        VALUES (%s,%s::jsonb,'heavy',%s,NOW()+make_interval(secs=>%s),
+                                NOW()-make_interval(secs=>%s)) RETURNING id
+                    """, (kind, json.dumps({"tenant_id": tenant}), status, delay, age))
+                    ids.append(cur.fetchone()["id"])
+            conn.commit()
+        stats = repo.get_runnable_tenant_job_stats("heavy", ["video_download", "video_send", "video_delivery"])
+        assert stats[first]["pending"] == stats[second]["pending"] == 1
+        assert stats[first]["retry"] == stats[second]["retry"] == 0
+        assert 20 <= stats[first]["oldest_age_sec"] < 100
+        assert 400 <= stats[second]["oldest_age_sec"] < 500
+        # Ignore unrelated fixtures in the shared disposable database.
+        original = repo.get_runnable_tenant_job_stats
+        monkeypatch.setattr(repo, "get_runnable_tenant_job_stats",
+                            lambda queue, excluded: {key: value for key, value in original(queue, excluded).items()
+                                                     if key in (first, second)})
+        monkeypatch.setattr(repo, "get_active_subscription", lambda tenant: {"plan_name": "FREE"})
+        leased = repo.lease_stage_aware_job("fair-stage-test", ["video_download", "video_send", "video_delivery"])
+        assert [row["id"] for row in leased] == [ids[3]]
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=ANY(%s)", (ids,))
+            conn.commit()
+
+
+def test_video_cleanup_failure_preserves_sent_and_logs_actual_post_once(repo):
+    _, rule_id, deliveries, source_ids, source, target = seed(repo, uuid4().int % 10**12, count=2)
+    sent_id, unsent_id = deliveries
+    repo.mark_delivery_sent(sent_id)
+    sent_before = repo.get_delivery(sent_id)
+    unsent_before = repo.get_delivery(unsent_id)
+
+    def fail(delivery_id, message_id):
+        return repo.finalize_video_download_cleanup_failure(
+            delivery_id=delivery_id, rule_id=rule_id, source_channel=source,
+            target_id=target, target_thread_id=None, source_message_id=message_id,
+            error_text="cleanup failed",
+        )
+
+    assert not fail(sent_id, source_ids[0])
+    assert repo.get_delivery(sent_id) == sent_before
+    assert not any(row["event_type"] == "video_processing_failed"
+                   for row in repo.get_audit_for_delivery(sent_id))
+    assert fail(unsent_id, source_ids[1])
+    assert not fail(unsent_id, source_ids[1])
+    delivery = repo.get_delivery(unsent_id)
+    assert delivery["status"] == "faulty"
+    assert delivery["attempt_count"] == unsent_before["attempt_count"] + 1
+    events = [row for row in repo.get_audit_for_delivery(unsent_id)
+              if row["event_type"] == "video_processing_failed"]
+    assert len(events) == 1
+    assert events[0]["post_id"] == unsent_before["post_id"]
+    assert events[0]["status"] == "faulty"
+    assert events[0]["tenant_id"] == 1
+
+
+def test_terminal_video_cleanup_deferral_is_fenced_and_does_not_consume_attempt(repo):
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO jobs(job_type,payload_json,queue,status,locked_by,attempts)
+                   VALUES ('video_download','{"delivery_id":42}'::jsonb,'heavy','processing','owner',2)
+                   RETURNING id"""
+            )
+            job_id = cur.fetchone()["id"]
+    try:
+        assert not repo.finalize_owned_job(job_id, "stale", "defer_video_cleanup", "cleanup failed", 30)
+        assert repo.finalize_owned_job(job_id, "owner", "defer_video_cleanup", "cleanup failed", 30)
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status,attempts,locked_by,payload_json FROM jobs WHERE id=%s", (job_id,))
+                row = cur.fetchone()
+        assert row["status"] == "retry"
+        assert row["attempts"] == 2
+        assert row["locked_by"] is None
+        assert row["payload_json"]["terminal_video_cleanup_error"] == "cleanup failed"
+        assert row["payload_json"]["delivery_id"] == 42
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=%s", (job_id,))
+
+
+def test_video_cleanup_failure_does_not_invalidate_accepted_publication_receipt(repo):
+    seeded = seed(repo, uuid4().int % 10**12)
+    key, rule_id, deliveries, source_ids, source, target = seeded
+    assert register(repo, seeded, [77])
+    delivery_id = deliveries[0]
+    before = repo.get_delivery(delivery_id)
+    assert not repo.finalize_video_download_cleanup_failure(
+        delivery_id=delivery_id, rule_id=rule_id, source_channel=source,
+        target_id=target, target_thread_id=None, source_message_id=source_ids[0],
+        error_text="stale cleanup failed",
+    )
+    assert repo.get_delivery(delivery_id) == before
+    assert not any(row["event_type"] == "video_processing_failed"
+                   for row in repo.get_audit_for_delivery(delivery_id))
+    repo.record_telegram_publication_mappings(123, int(target), [(77, 900)])
+    assert repo.finalize_publication_receipt(key, [900])
+    assert repo.get_delivery(delivery_id)["status"] == "sent"
+
+
+def test_terminal_download_marker_survives_watchdog_recovery(repo):
+    import asyncio
+    from app.delivery_job_fence import enter_delivery_job, leave_delivery_job
+
+    _, rule_id, ids, source_ids, source, target = seed(repo, uuid4().int % 10**12)
+    delivery_id = ids[0]
+    job_id = repo.create_job("video_download", {"rule_id": rule_id, "delivery_id": delivery_id}, "heavy")
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE jobs SET status='processing',locked_by='owner' WHERE id=%s", (job_id,))
+        async def fail():
+            token = enter_delivery_job(repo, "video_download", rule_id, job_id, "owner")
+            try:
+                assert await asyncio.to_thread(
+                    repo.finalize_video_download_cleanup_failure,
+                    delivery_id=delivery_id, rule_id=rule_id, source_channel=source,
+                    target_id=target, target_thread_id=None, source_message_id=source_ids[0],
+                    error_text="terminal download failure",
+                )
+            finally:
+                leave_delivery_job(token)
+        asyncio.run(fail())
+        assert repo.get_delivery(delivery_id)["status"] == "faulty"
+        assert repo.get_job(job_id)["payload_json"]["terminal_video_cleanup_error"] == "terminal download failure"
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE jobs SET updated_at=NOW()-INTERVAL '20 minutes' WHERE id=%s", (job_id,))
+        repo.requeue_stuck_processing_jobs()
+        job = repo.get_job(job_id)
+        assert job["status"] == "retry"
+        assert job["payload_json"]["terminal_video_cleanup_error"] == "terminal download failure"
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=%s", (job_id,))

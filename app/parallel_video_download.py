@@ -9,11 +9,15 @@ import re
 import stat
 import tempfile
 import time
-from contextlib import contextmanager, suppress
+from weakref import WeakMethod
+from contextlib import asynccontextmanager, contextmanager, suppress
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from telethon import errors, types
+from telethon import errors, functions, types, utils
+from telethon.network import MTProtoSender
+from telethon.tl.alltlobjects import LAYER
 from telethon.client import downloads as telethon_downloads
 
 from .config import settings
@@ -25,6 +29,9 @@ MIN_PARALLEL_BYTES = 32 * 1024 * 1024
 WINDOW_PARTS = 64  # 32 MiB; at most four outstanding requests.
 COOLDOWN_SEC = 300
 PROBE_INTERVAL_SEC = 600
+CHUNK_IDLE_TIMEOUT_SEC = 90.0
+NATIVE_IDLE_TIMEOUT_SEC = 90.0
+ITERATOR_CLOSE_WARN_SEC = 30.0
 RATE_ERRORS = (errors.FloodWaitError, TransportRateLimited)
 
 
@@ -85,7 +92,43 @@ class WaitObservation:
 
 
 _observation = contextvars.ContextVar("video_download_wait_observation", default=None)
-_WAIT_LOG = re.compile(r"Sleeping(?: early)? for (\d+)s .* on GetFileRequest flood wait")
+_active_idle = contextvars.ContextVar("video_download_idle_deadline", default=None)
+_WAIT_LOG = re.compile(r"Sleeping(?: early)? for (\d+)s .* on Get(?:Cdn)?FileRequest flood wait")
+
+
+@asynccontextmanager
+async def _idle_timeout(seconds):
+    try:
+        async with asyncio.timeout(seconds) as deadline:
+            token = _active_idle.set((asyncio.current_task(), deadline, seconds))
+            try:
+                yield deadline
+            finally:
+                _active_idle.reset(token)
+    except TimeoutError as exc:
+        # asyncio.timeout converts only its own cancellation, not an external
+        # cancellation or a concurrent shutdown. Classify cleanup failures here
+        # instead of replacing CancelledError inside the protected operation.
+        cancellation = exc.__cause__
+        if isinstance(cancellation, asyncio.CancelledError):
+            failure = getattr(cancellation, "_video_cleanup_failure", None)
+            if failure is not None:
+                raise VideoDownloadCleanupFailed("Native iterator close failed") from failure
+        raise
+
+
+def _extend_idle_for_flood(seconds):
+    active = _active_idle.get()
+    if active is None:
+        return
+    owner, deadline, budget = active
+    try:
+        if asyncio.current_task() is owner and not deadline.expired():
+            end = asyncio.get_running_loop().time() + seconds + budget
+            deadline.reschedule(max(deadline.when(), end))
+    except RuntimeError:
+        # Logging must not alter download behavior outside an active timer.
+        return
 
 
 class _WaitLogFilter(logging.Filter):
@@ -103,6 +146,7 @@ class _WaitLogFilter(logging.Filter):
                 seconds = int(match.group(1))
                 observation.requested_seconds += seconds
                 observation.longest_seconds = max(observation.longest_seconds, seconds)
+                _extend_idle_for_flood(seconds)
         return record.levelno >= self.threshold
 
 
@@ -154,13 +198,34 @@ def _ranges(first: int, stop: int, streams: int):
     ]
 
 
+class VideoDownloadStalled(TimeoutError):
+    """No new Telegram data within the bounded read interval."""
+
+
 class _RangeCleanupFailed(RuntimeError):
     """A failed close must not authorize fallback to another download."""
 
 
+class VideoDownloadCleanupFailed(_RangeCleanupFailed):
+    """Native iterator ownership could not be released safely."""
+
+
 async def _close_preserving_error(stream, failure, cleanup_errors):
     try:
-        await stream.close()
+        # Telethon clears its _sender in close() even if cancellation
+        # interrupts _return_exported_sender. Never cancel that handoff.
+        closing = asyncio.create_task(stream.close())
+
+        def warn_slow_close():
+            if not closing.done():
+                logger.warning("VIDEO_DOWNLOAD_ITERATOR_CLOSE_SLOW | elapsed_sec=%s | action=await_sender_return",
+                               ITERATOR_CLOSE_WARN_SEC)
+
+        timer = asyncio.get_running_loop().call_later(ITERATOR_CLOSE_WARN_SEC, warn_slow_close)
+        try:
+            await _await_owned(closing)
+        finally:
+            timer.cancel()
     except Exception as exc:
         # Telethon 1.x may fail before _sender exists. Do not mask the
         # original initialization error by trying to return a missing sender.
@@ -323,7 +388,12 @@ async def _read_range(client, document, writer: _DownloadWriter, first: int, sto
         # Telethon request or its internal exported-sender cleanup.
         while offset < end and not stopped.is_set():
             try:
-                chunk = await anext(iterator)
+                async with _idle_timeout(CHUNK_IDLE_TIMEOUT_SEC):
+                    chunk = await anext(iterator)
+            except TimeoutError as exc:
+                logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon | offset=%s | timeout_sec=%s",
+                               offset, CHUNK_IDLE_TIMEOUT_SEC)
+                raise VideoDownloadStalled("Таймаут получения фрагмента видео") from exc
             except StopAsyncIteration:
                 break
             if stopped.is_set():
@@ -383,31 +453,33 @@ async def _read_window(client, document, writer, ranges, waits):
                 limit = _longest_rate_limit([*group.result(), *cleanup_errors])
                 if limit is not None:
                     waits.explicit_seconds = max(waits.explicit_seconds, _wait_seconds(limit))
-    # The cooldown was recorded independently above, even on cancellation.
-    # Report cancellation and primary non-recoverable failures before a
-    # rate-limit deferral; a deferral must not hide a local disk failure.
+    # Preserve external cancellation. Independently of other range errors,
+    # an unconfirmed sender return prohibits another transfer. Explicit
+    # rate-limit observations remain recorded by the finally block above.
     for result in results:
         if isinstance(result, asyncio.CancelledError):
             raise result
+    typed_failure = next((item for item in results if isinstance(item, VideoDownloadCleanupFailed)), None)
+    close_failure = next((item for item in cleanup_errors if not isinstance(item, RATE_ERRORS)), None)
+    if typed_failure is not None or close_failure is not None:
+        primary = next((item for item in results if isinstance(item, BaseException)
+                        and not isinstance(item, VideoDownloadCleanupFailed)), None)
+        logger.error("VIDEO_RANGE_SENDER_CLEANUP_FAILED | errors=%s",
+                     [type(item).__name__ for item in (*results, *cleanup_errors)
+                      if isinstance(item, BaseException)])
+        # Preserve the primary error as the cause for diagnostics, while
+        # giving the worker a single terminal cleanup-failure type.
+        raise VideoDownloadCleanupFailed("Не удалось безопасно закрыть соединение скачивания Telegram") from (
+            primary if primary is not None else typed_failure or close_failure
+        )
     for result in results:
-        if isinstance(result, BaseException) and not isinstance(result, (*RATE_ERRORS, *_FALLBACK_ERRORS)):
+        if isinstance(result, BaseException) and not isinstance(result, (*RATE_ERRORS, *_FALLBACK_ERRORS, VideoDownloadStalled)):
             raise result
     limit = _longest_rate_limit([*results, *cleanup_errors])
     if isinstance(limit, errors.FloodWaitError):
         raise limit
     if isinstance(limit, TransportRateLimited):
         raise limit
-    if cleanup_errors:
-        # Close-only failures are considered after all primary failures,
-        # independently of range order. A close failure must never authorize
-        # a second transfer, even when it has a fallback-eligible type.
-        original = next((item for item in results if isinstance(item, _FALLBACK_ERRORS)), None)
-        close_error = cleanup_errors[0]
-        if original is None and not isinstance(close_error, _FALLBACK_ERRORS):
-            raise close_error
-        raise _RangeCleanupFailed("Telegram range cleanup failed; fallback blocked") from (
-            original if original is not None else close_error
-        )
     for result in results:
         if isinstance(result, BaseException):
             raise result
@@ -453,9 +525,191 @@ async def _download_windows(client, document, writer, profile, waits):
         )
 
 
+# Telethon 1.x native _download_file does not close its iterator on
+# cancellation. Capture only iterators belonging to this client and task;
+# leave Telethon's CDN, file-reference and decryption implementation intact.
+_native_iterators = contextvars.ContextVar("native_video_iterators", default=None)
+
+
+class NativeVideoIteratorOwner:
+    """Protect Telethon iterator ownership, including internal EOF close."""
+
+    async def _create_exported_sender(self, dc_id):
+        # Telethon 1.x registers a newly exported sender only after the
+        # authorization handshake returns. Under a video idle deadline we
+        # must own the temporary connection from construction, not from
+        # the later registry insertion. Other operations retain upstream
+        # behavior and the existing _borrow_exported_sender lock.
+        active = _active_idle.get()
+        if active is None or active[0] is not asyncio.current_task():
+            return await super()._create_exported_sender(dc_id)
+
+        dc = await self._get_dc(dc_id)
+        sender = MTProtoSender(None, loggers=self._log)
+        try:
+            connection = self._connection(
+                dc.ip_address, dc.port, dc.id,
+                loggers=self._log, proxy=self._proxy, local_addr=self._local_addr,
+            )
+            await sender.connect(connection)
+            exported = await self(functions.auth.ExportAuthorizationRequest(dc_id))
+            init = copy(self._init_request)
+            init.query = functions.auth.ImportAuthorizationRequest(id=exported.id, bytes=exported.bytes)
+            await sender.send(functions.InvokeWithLayerRequest(LAYER, init))
+        except BaseException as failure:
+            # Even a partially completed connect/authentication can own
+            # sockets. Do not release the borrow lock before they settle.
+            try:
+                await _await_owned(asyncio.create_task(sender.disconnect()))
+            except Exception as cleanup:
+                logger.exception("VIDEO_EXPORTED_SENDER_CLEANUP_FAILED | dc_id=%s", dc_id)
+                if not isinstance(failure, asyncio.CancelledError) or active[1].expired():
+                    raise VideoDownloadCleanupFailed("Не удалось закрыть соединение Telegram при авторизации") from cleanup
+            raise
+        return sender
+
+    async def _get_cdn_client(self, cdn_redirect):
+        # Telethon 1.x creates a separate client before connecting its sender.
+        # An idle timeout during that connect must not orphan the socket.
+        active = _active_idle.get()
+        if active is None or active[0] is not asyncio.current_task():
+            return await super()._get_cdn_client(cdn_redirect)
+
+        session = self._exported_sessions.get(cdn_redirect.dc_id)
+        if not session:
+            dc = await self._get_dc(cdn_redirect.dc_id, cdn=True)
+            session = await utils.maybe_async(self.session.clone())
+            await utils.maybe_async(session.set_dc(dc.id, dc.ip_address, dc.port))
+            self._exported_sessions[cdn_redirect.dc_id] = session
+
+        client = self.__class__(
+            session, self.api_id, self.api_hash, proxy=self._proxy,
+            timeout=self._timeout, loop=self.loop,
+        )
+        sender = client._sender
+        try:
+            session.auth_key = self._sender.auth_key
+            await sender.connect(self._connection(
+                session.server_address, session.port, session.dc_id,
+                loggers=self._log, proxy=self._proxy, local_addr=self._local_addr,
+            ))
+        except BaseException as failure:
+            # Close the temporary sender, not the cached session shared by CDN reads.
+            try:
+                await _await_owned(asyncio.create_task(sender.disconnect()))
+            except Exception as cleanup:
+                logger.exception("VIDEO_CDN_SENDER_CLEANUP_FAILED | dc_id=%s", cdn_redirect.dc_id)
+                if not isinstance(failure, asyncio.CancelledError) or active[1].expired():
+                    raise VideoDownloadCleanupFailed("Не удалось закрыть соединение Telegram CDN") from cleanup
+            raise
+
+        scope = _native_iterators.get()
+        if scope is not None and scope[0] is self and scope[1] is asyncio.current_task():
+            scope[3].append(sender)
+        return client
+
+    def _iter_download(self, *args, **kwargs):
+        stream = super()._iter_download(*args, **kwargs)
+        # Telethon also calls self.close() *inside* anext() at EOF. Guard
+        # that call before applying any idle deadline around the iterator.
+        # A weak bound method avoids a stream -> closure -> stream cycle.
+        original_close = WeakMethod(stream.close)
+
+        async def close_owned():
+            close = original_close()
+            if close is not None:
+                closing = asyncio.create_task(close())
+                try:
+                    await _await_owned(closing)
+                except asyncio.CancelledError as cancellation:
+                    # _await_owned drains the child before propagating
+                    # cancellation. Carry its outcome to the timeout boundary
+                    # while unconditionally propagating cancellation itself.
+                    if closing.done() and not closing.cancelled():
+                        failure = closing.exception()
+                        if failure is not None:
+                            logger.error("VIDEO_NATIVE_CLOSE_FAILED_DURING_CANCEL", exc_info=(
+                                type(failure), failure, failure.__traceback__,
+                            ))
+                            active = _active_idle.get()
+                            if active is not None and active[0] is asyncio.current_task():
+                                cancellation.__dict__["_video_cleanup_failure"] = failure
+                    raise
+                except AttributeError as exc:
+                    if getattr(exc, "name", None) == "_sender":
+                        raise
+                    raise VideoDownloadCleanupFailed("Native iterator close failed") from exc
+                except Exception as exc:
+                    raise VideoDownloadCleanupFailed("Native iterator close failed") from exc
+
+        stream.close = close_owned
+        scope = _native_iterators.get()
+        if scope is not None and scope[0] is self and scope[1] is asyncio.current_task():
+            scope[2].append(stream)
+        return stream
+
+
+async def _close_native_iterators(streams, failure, cdn_senders=()):
+    cleanup_errors = []
+    for stream in reversed(streams):
+        # The native iterator closes itself on EOF; Telethon close is
+        # idempotent. Skip already settled senders, including failed init.
+        if getattr(stream, "_sender", object()) is None:
+            continue
+        await _close_preserving_error(stream, failure, cleanup_errors)
+    for sender in reversed(cdn_senders):
+        try:
+            await _await_owned(asyncio.create_task(sender.disconnect()))
+        except Exception as exc:
+            cleanup_errors.append(exc)
+            logger.warning("VIDEO_CDN_SENDER_CLOSE_FAILED", exc_info=True)
+    if cleanup_errors:
+        if isinstance(failure, asyncio.CancelledError):
+            logger.error("VIDEO_DOWNLOAD_NATIVE_CLEANUP_FAILED_DURING_CANCEL")
+            return
+        if failure is not None:
+            logger.error("VIDEO_DOWNLOAD_NATIVE_CLEANUP_FAILED | primary=%s", type(failure).__name__)
+        raise VideoDownloadCleanupFailed("Telegram native iterator cleanup failed") from cleanup_errors[0]
+
+
 async def _download_legacy(client, message, output, progress_callback):
     staging = await _file_io(output.prepare_legacy)
-    result = await client.download_media(message, file=staging, progress_callback=progress_callback)
+    loop = asyncio.get_running_loop()
+    high_water = 0
+    deadline = None
+
+    def report(current, total):
+        nonlocal high_water
+        if current > high_water:
+            high_water = current
+            if deadline is not None and not deadline.expired():
+                deadline.reschedule(loop.time() + NATIVE_IDLE_TIMEOUT_SEC)
+        if progress_callback is not None:
+            progress_callback(current, total)
+
+    streams = []
+    cdn_senders = []
+    token = _native_iterators.set((client, asyncio.current_task(), streams, cdn_senders))
+    failure = None
+    try:
+        try:
+            async with _idle_timeout(NATIVE_IDLE_TIMEOUT_SEC) as deadline:
+                result = await client.download_media(message, file=staging, progress_callback=report)
+        except TimeoutError as exc:
+            logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon_native | bytes=%s | timeout_sec=%s",
+                           high_water, NATIVE_IDLE_TIMEOUT_SEC)
+            raise VideoDownloadStalled("Нет прогресса скачивания видео через Telethon") from exc
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _native_iterators.reset(token)
+        if streams or cdn_senders:
+            # Even repeated external cancellation must not release the media
+            # slot before all borrowed and temporary CDN senders settle.
+            await _await_owned(asyncio.create_task(
+                _close_native_iterators(streams, failure, cdn_senders),
+            ))
     if result is None:
         return False
     if Path(result) != Path(staging):
@@ -571,7 +825,10 @@ async def download_source_video(client, message, *, file, progress_callback, pro
         or not callable(getattr(client, "iter_download", None))
     ):
         async def native():
-            return await _download_atomic(client, message, document, Path(file), progress_callback, None, None)
+            # Native-only transfers need the same scoped FloodWait observer
+            # as native fallback inside a profiled ranged transfer.
+            with _observe_waits(WaitObservation()):
+                return await _download_atomic(client, message, document, Path(file), progress_callback, None, None)
         return await run(native)
 
     profile = _profile_for(profiles if profiles is not None else {}, document.dc_id)
@@ -597,6 +854,13 @@ async def _download_profiled(client, message, document, file, progress_callback,
             return await _download_atomic(client, message, document, Path(file), progress_callback, profile, waits)
         except RATE_ERRORS as exc:
             waits.explicit_seconds = max(waits.explicit_seconds, _wait_seconds(exc))
+            raise
+        except VideoDownloadStalled:
+            # Retry later at a conservative stream count; never start another
+            # transfer before this owned transaction and its ranges settle.
+            profile.streams = 1
+            profile.next_probe_at = 0.0
+            profile.cooldown_until = max(profile.cooldown_until, time.monotonic() + COOLDOWN_SEC)
             raise
         finally:
             if waits.count or waits.explicit_seconds:

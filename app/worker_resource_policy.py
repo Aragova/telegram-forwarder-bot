@@ -16,9 +16,9 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
 @dataclass(slots=True, frozen=True)
 class WorkerResourcePolicy:
     light_max_concurrency: int = 4
-    heavy_max_concurrency: int = 2
+    heavy_max_concurrency: int = 4
 
-    heavy_download_max_concurrency: int = 1
+    heavy_download_max_concurrency: int = 2
     heavy_process_max_concurrency: int = 1
     heavy_send_max_concurrency: int = 1
 
@@ -35,13 +35,14 @@ class WorkerResourcePolicy:
     throughput_window_sec: int = 300
     retry_jitter_min_sec: int = 0
     retry_jitter_max_sec: int = 0
+    heavy_video_buffer_limit: int = 4
 
     @classmethod
     def from_env(cls) -> "WorkerResourcePolicy":
         return cls(
             light_max_concurrency=_env_int("LIGHT_MAX_CONCURRENCY", 4),
-            heavy_max_concurrency=_env_int("HEAVY_MAX_CONCURRENCY", 2),
-            heavy_download_max_concurrency=_env_int("HEAVY_DOWNLOAD_MAX_CONCURRENCY", 1),
+            heavy_max_concurrency=_env_int("HEAVY_MAX_CONCURRENCY", 4),
+            heavy_download_max_concurrency=_env_int("HEAVY_DOWNLOAD_MAX_CONCURRENCY", 2),
             heavy_process_max_concurrency=_env_int("HEAVY_PROCESS_MAX_CONCURRENCY", 1),
             heavy_send_max_concurrency=_env_int("HEAVY_SEND_MAX_CONCURRENCY", 1),
             lease_batch_size_light=_env_int("LEASE_BATCH_SIZE_LIGHT", 4),
@@ -54,6 +55,7 @@ class WorkerResourcePolicy:
             throughput_window_sec=_env_int("THROUGHPUT_WINDOW_SEC", 300),
             retry_jitter_min_sec=_env_int("HEAVY_RETRY_JITTER_MIN_SEC", 0, min_value=0),
             retry_jitter_max_sec=_env_int("HEAVY_RETRY_JITTER_MAX_SEC", 0, min_value=0),
+            heavy_video_buffer_limit=_env_int("HEAVY_VIDEO_BUFFER_LIMIT", 4),
         )
 
 

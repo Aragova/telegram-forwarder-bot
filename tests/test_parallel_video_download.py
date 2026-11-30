@@ -891,11 +891,12 @@ def test_disk_failure_is_not_masked_by_iterator_close(data, tmp_path, monkeypatc
 
     raw.iter_download = failed_close
     monkeypatch.setattr(module._TemporaryDownload, "write", failed_write)
-    with pytest.raises(OSError) as caught:
+    with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
         asyncio.run(module.download_source_video(
             raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
         ))
-    assert caught.value.errno == errno.ENOSPC
+    assert isinstance(caught.value.__cause__, OSError)
+    assert caught.value.__cause__.errno == errno.ENOSPC
     raw.download_media.assert_not_awaited()
     assert not list(tmp_path.iterdir())
 
@@ -910,10 +911,11 @@ def test_successful_range_close_failure_is_not_success(data, tmp_path):
         stream.close = close
         return stream
     raw.iter_download = failed_close
-    with pytest.raises(RuntimeError, match="close failed"):
+    with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
         asyncio.run(module.download_source_video(
             raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
         ))
+    assert str(caught.value.__cause__) == "close failed"
     raw.download_media.assert_not_awaited()
     assert not list(tmp_path.iterdir())
 
@@ -978,9 +980,9 @@ def test_close_only_error_cannot_mask_other_range_primary_failure(data, tmp_path
 
         from unittest.mock import patch
         with patch.object(module, "_run_range", synthetic_range):
-            with pytest.raises(OSError) as caught:
+            with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
                 await module._read_window(raw, message(len(data)), None, [(0, 1), (1, 3)], module.WaitObservation())
-        assert caught.value is primary
+        assert caught.value.__cause__ is primary
 
     asyncio.run(scenario())
 
@@ -1035,3 +1037,555 @@ def test_many_cancellations_drain_without_recursion():
         assert owner.done() and not owner.cancelled()
 
     asyncio.run(scenario())
+
+
+def test_stalled_range_times_out_releases_dc_and_cleans_file(data, tmp_path, monkeypatch):
+    async def scenario():
+        raw = Raw(data)
+        original = raw.iter_download
+
+        def stalled(*args, **kwargs):
+            stream = original(*args, **kwargs)
+
+            class Stall:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    await asyncio.Event().wait()
+
+                async def close(self):
+                    await stream.close()
+
+            return Stall()
+
+        raw.iter_download = stalled
+        profiles = {}
+        path = tmp_path / "stalled.mp4"
+        with pytest.raises(module.VideoDownloadStalled):
+            await asyncio.wait_for(module.download_source_video(
+                raw, message(len(data)), file=str(path),
+                progress_callback=None, profiles=profiles,
+            ), 2)
+        assert not list(tmp_path.iterdir())
+        assert all(stream.closed for stream in raw.streams)
+        assert profiles[2].users == 0
+        assert not profiles[2].lock.locked()
+        assert profiles[2].streams == 1
+        raw.download_media.assert_not_awaited()
+
+    monkeypatch.setattr(module, "CHUNK_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())
+
+
+def test_native_stall_after_progress_cleans_owned_file(data, tmp_path, monkeypatch):
+    async def scenario():
+        raw = Raw(data)
+
+        async def stalled(message, *, file, progress_callback):
+            Path(file).write_bytes(data[:1])
+            progress_callback(1, len(data))
+            await asyncio.Event().wait()
+
+        raw.download_media.side_effect = stalled
+        with pytest.raises(module.VideoDownloadStalled):
+            await asyncio.wait_for(module.download_source_video(
+                raw, message(len(data)), file=str(tmp_path / "stalled.mp4"),
+                progress_callback=None,
+            ), 2)
+        assert not list(tmp_path.iterdir())
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", False)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())
+
+
+def test_native_timeout_returns_borrowed_sender(data, tmp_path, monkeypatch):
+    from telethon.client.downloads import DownloadMethods
+
+    class BorrowedStream:
+        def __init__(self):
+            self._sender = object()
+            self.return_count = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            if self._sender is not None:
+                self.return_count += 1
+                self._sender = None
+
+    class NativeBase(DownloadMethods):
+        def __init__(self):
+            self.stream = BorrowedStream()
+
+        def _iter_download(self, *args, **kwargs):
+            return self.stream
+
+        async def download_media(self, message, *, file, progress_callback):
+            await self._download_file(
+                None, file=file, file_size=len(data), progress_callback=progress_callback,
+            )
+            return file
+
+    class NativeClient(module.NativeVideoIteratorOwner, NativeBase):
+        pass
+
+    async def scenario():
+        client = NativeClient()
+        with pytest.raises(module.VideoDownloadStalled):
+            await asyncio.wait_for(module.download_source_video(
+                client, message(len(data)), file=str(tmp_path / "stalled.mp4"),
+                progress_callback=None,
+            ), 2)
+        assert client.stream.return_count == 1
+        assert client.stream._sender is None
+        assert not list(tmp_path.iterdir())
+        assert module._native_iterators.get() is None
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", False)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())
+
+
+def test_slow_iterator_close_never_cancels_sender_return(monkeypatch, caplog):
+    from telethon.client.downloads import _DirectDownloadIter
+
+    async def scenario():
+        locked = asyncio.Lock()
+        await locked.acquire()
+        entered = asyncio.Event()
+        sender = object()
+        returned = []
+
+        class FakeClient:
+            async def _return_exported_sender(self, exported):
+                entered.set()
+                async with locked:
+                    returned.append(exported)
+
+        # Exercise Telethon's real close(), which clears _sender in finally
+        # even when returning the borrowed sender has been cancelled.
+        stream = object.__new__(_DirectDownloadIter)
+        stream.client = FakeClient()
+        stream._sender = sender
+        stream._exported = True
+        failures = []
+        task = asyncio.create_task(module._close_preserving_error(stream, None, failures))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.sleep(0.05)
+            assert "VIDEO_DOWNLOAD_ITERATOR_CLOSE_SLOW" in caplog.text
+            assert not task.done()
+            assert stream._sender is sender
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            locked.release()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert returned == [sender]
+        assert stream._sender is None
+        assert not failures
+
+    monkeypatch.setattr(module, "ITERATOR_CLOSE_WARN_SEC", 0.01)
+    asyncio.run(scenario())
+
+
+def test_internal_telethon_eof_close_survives_idle_timeout(monkeypatch):
+    from telethon.client.downloads import _DirectDownloadIter
+
+    async def scenario():
+        locked = asyncio.Lock()
+        await locked.acquire()
+        entered = asyncio.Event()
+        sender = object()
+        returned = []
+
+        class FakeBase:
+            async def _return_exported_sender(self, exported):
+                entered.set()
+                async with locked:
+                    returned.append(exported)
+
+            def _iter_download(self, *args, **kwargs):
+                stream = object.__new__(_DirectDownloadIter)
+                stream.client = self
+                stream._sender = sender
+                stream._exported = True
+                stream.buffer = []
+                stream.request = SimpleNamespace(limit=module.CHUNK_BYTES)
+                stream._request = AsyncMock(return_value=b"short final chunk")
+                return stream
+
+        class Client(module.NativeVideoIteratorOwner, FakeBase):
+            pass
+
+        stream = Client()._iter_download()
+
+        async def read():
+            async with asyncio.timeout(0.02):
+                # Real Telethon EOF path calls stream.close() internally.
+                await stream._load_next_chunk()
+
+        task = asyncio.create_task(read())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert stream._sender is sender
+        finally:
+            locked.release()
+        with pytest.raises(TimeoutError):
+            await task
+        assert returned == [sender]
+        assert stream._sender is None
+        await stream.close()
+        assert returned == [sender]
+
+    asyncio.run(scenario())
+
+
+def test_native_stall_with_failed_close_is_terminal(data, tmp_path, monkeypatch):
+    class BrokenStream:
+        async def close(self):
+            raise RuntimeError("sender return failed")
+
+    class Base:
+        def _iter_download(self, *args, **kwargs):
+            return BrokenStream()
+
+        async def download_media(self, message, *, file, progress_callback):
+            self._iter_download()
+            await asyncio.Event().wait()
+
+    class Client(module.NativeVideoIteratorOwner, Base):
+        pass
+
+    async def scenario():
+        with pytest.raises(module.VideoDownloadCleanupFailed):
+            await asyncio.wait_for(module.download_source_video(
+                Client(), message(len(data)), file=str(tmp_path / "stalled.mp4"), progress_callback=None,
+            ), 2)
+        assert not list(tmp_path.iterdir())
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", False)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_primary", [False, True])
+def test_wrapped_range_sender_cleanup_is_terminal_with_or_without_fallback(data, tmp_path, with_primary):
+    class BrokenStream(Stream):
+        async def close(self):
+            raise RuntimeError("sender return failed")
+
+    class Base(Raw):
+        def _iter_download(self, document, *, offset, limit, chunk_size, **kwargs):
+            stream = BrokenStream(self, offset, limit, chunk_size)
+            self.streams.append(stream)
+            return stream
+
+        def iter_download(self, *args, **kwargs):
+            return self._iter_download(*args, **kwargs)
+
+    class Client(module.NativeVideoIteratorOwner, Base):
+        pass
+
+    primary = errors.FileReferenceExpiredError(request=None) if with_primary else None
+    raw = Client(data, primary)
+    with pytest.raises(module.VideoDownloadCleanupFailed):
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    raw.download_media.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_internal_flood_sleep_extends_idle_deadline(data, tmp_path, monkeypatch, native):
+    import logging
+
+    async def pause():
+        for _ in range(2):
+            logging.getLogger("telethon.client.users").info(
+                "Sleeping for 1s (0:00:01) on GetFileRequest flood wait"
+            )
+            await asyncio.sleep(0.06)
+
+    class WaitingStream(Stream):
+        async def __anext__(self):
+            await pause()
+            return await super().__anext__()
+
+    class Client(Raw):
+        def iter_download(self, document, *, offset, limit, chunk_size, **kwargs):
+            stream = WaitingStream(self, offset, limit, chunk_size)
+            self.streams.append(stream)
+            return stream
+
+        async def _native_download(self, message, *, file, progress_callback):
+            await pause()
+            return await super()._native_download(message, file=file, progress_callback=progress_callback)
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", not native)
+    monkeypatch.setattr(module, "CHUNK_IDLE_TIMEOUT_SEC", 0.04)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.04)
+    raw = Client(data)
+    path = tmp_path / "video.mp4"
+    assert asyncio.run(module.download_source_video(
+        raw, message(len(data)), file=str(path), progress_callback=None,
+    )) == str(path)
+    assert path.read_bytes() == data
+
+
+def test_flood_deadline_is_scoped_to_owning_task():
+    import logging
+
+    async def scenario():
+        waits = module.WaitObservation()
+        log = logging.getLogger("telethon.client.users")
+        with module._observe_waits(waits):
+            async with module._idle_timeout(1) as deadline:
+                initial = deadline.when()
+
+                async def unrelated_child():
+                    log.info("Sleeping for 50s (0:00:50) on GetFileRequest flood wait")
+
+                await asyncio.create_task(unrelated_child())
+                assert deadline.when() == initial
+                log.info("Sleeping for 2s (0:00:02) on GetFileRequest flood wait")
+                first = deadline.when()
+                assert first > initial + 1
+                await asyncio.sleep(0.01)
+                log.info("Sleeping for 3s (0:00:03) on GetFileRequest flood wait")
+                assert deadline.when() > first + 0.5
+        assert module._active_idle.get() is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["connect", "export", "import"])
+def test_idle_timeout_disconnects_unregistered_exported_sender(monkeypatch, phase):
+    import logging
+    from collections import defaultdict
+    from telethon.client.telegrambaseclient import TelegramBaseClient
+
+    async def scenario():
+        entered = asyncio.Event()
+        created = []
+
+        async def handshake(name):
+            if name == phase:
+                entered.set()
+                await asyncio.Event().wait()
+
+        class Sender:
+            def __init__(self, *args, **kwargs):
+                self.connected = False
+                self.disconnected = 0
+                created.append(self)
+
+            async def connect(self, connection):
+                self.connected = True
+                await handshake("connect")
+
+            async def send(self, request):
+                await handshake("import")
+
+            async def disconnect(self):
+                self.disconnected += 1
+                self.connected = False
+
+        class Base:
+            _borrow_exported_sender = TelegramBaseClient._borrow_exported_sender
+
+            def __init__(self):
+                self._borrow_sender_lock = asyncio.Lock()
+                self._borrowed_senders = {}
+                self._log = defaultdict(lambda: logging.getLogger("test"))
+                self._proxy = self._local_addr = None
+                self._init_request = SimpleNamespace(query=None)
+
+            async def _get_dc(self, dc_id):
+                return SimpleNamespace(id=dc_id, ip_address="127.0.0.1", port=443)
+
+            def _connection(self, *args, **kwargs):
+                return object()
+
+            async def __call__(self, request):
+                await handshake("export")
+                return SimpleNamespace(id=1, bytes=b"auth")
+
+        class Client(module.NativeVideoIteratorOwner, Base):
+            pass
+
+        monkeypatch.setattr(module, "MTProtoSender", Sender)
+        client = Client()
+        with pytest.raises(TimeoutError):
+            async with module._idle_timeout(0.05):
+                await client._borrow_exported_sender(2)
+        assert entered.is_set()
+        assert len(created) == 1
+        assert created[0].disconnected == 1
+        assert not created[0].connected
+        assert not client._borrowed_senders
+        assert not client._borrow_sender_lock.locked()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+def test_native_cdn_client_sender_is_owned_until_disconnect(stalled):
+    import logging
+    from collections import defaultdict
+    from telethon.client.downloads import _DirectDownloadIter
+    from telethon.sessions import MemorySession
+
+    async def scenario():
+        created = []
+
+        class Sender:
+            def __init__(self):
+                self.auth_key = None
+                self.connected = False
+                self.disconnected = 0
+
+            async def connect(self, connection):
+                self.connected = True
+                if stalled:
+                    await asyncio.Event().wait()
+
+            async def disconnect(self):
+                self.connected = False
+                self.disconnected += 1
+
+        class Base:
+            def __init__(self, session, api_id, api_hash, **kwargs):
+                self.session = session
+                self.api_id = api_id
+                self.api_hash = api_hash
+                self._sender = Sender()
+                created.append(self)
+                self._exported_sessions = {}
+                self._proxy = self._local_addr = None
+                self._timeout = 10
+                self._log = defaultdict(lambda: logging.getLogger("test"))
+                self.loop = asyncio.get_running_loop()
+
+            async def _get_dc(self, dc_id, *, cdn=False):
+                assert cdn
+                return SimpleNamespace(id=dc_id, ip_address="127.0.0.1", port=443)
+
+            def _connection(self, *args, **kwargs):
+                return object()
+
+        class Client(module.NativeVideoIteratorOwner, Base):
+            pass
+
+        session = MemorySession()
+        session.set_dc(1, "127.0.0.1", 443)
+        client = Client(session, 1, "hash")
+        stream = object.__new__(_DirectDownloadIter)
+        stream.client = client
+        cdn_senders = []
+        redirect = SimpleNamespace(dc_id=3, file_token=b"token")
+        scope = module._native_iterators.set((client, asyncio.current_task(), [stream], cdn_senders))
+        try:
+            async def init():
+                async with module._idle_timeout(0.05):
+                    await stream._init(None, 3, 0, module.CHUNK_BYTES,
+                                       module.CHUNK_BYTES, module.CHUNK_BYTES,
+                                       module.CHUNK_BYTES, None, cdn_redirect=redirect)
+            if stalled:
+                with pytest.raises(TimeoutError):
+                    await init()
+                assert not cdn_senders
+            else:
+                await init()
+                assert cdn_senders == [created[1]._sender]
+                await module._close_native_iterators([stream], None, cdn_senders)
+            assert len(created) == 2
+            assert created[1]._sender.disconnected == 1
+            assert not created[1]._sender.connected
+            assert client._sender.disconnected == 0
+        finally:
+            module._native_iterators.reset(scope)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["idle", "external", "both"])
+def test_native_close_failure_during_cancellation_preserves_terminal_idle_error(mode):
+    from telethon.client.downloads import _DirectDownloadIter
+
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class Base:
+            async def _return_exported_sender(self, exported):
+                entered.set()
+                await release.wait()
+                raise OSError("sender return failed")
+
+            def _iter_download(self):
+                stream = object.__new__(_DirectDownloadIter)
+                stream.client = self
+                stream._sender = object()
+                stream._exported = True
+                return stream
+
+        class Client(module.NativeVideoIteratorOwner, Base):
+            pass
+
+        stream = Client()._iter_download()
+        async def close():
+            async with module._idle_timeout(0.02 if mode != "external" else 60):
+                await stream.close()
+
+        task = asyncio.create_task(close())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            if mode != "external":
+                await asyncio.sleep(0.05)
+            if mode != "idle":
+                task.cancel()
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        if mode == "idle":
+            with pytest.raises(module.VideoDownloadCleanupFailed) as caught:
+                await task
+            assert isinstance(caught.value.__cause__, OSError)
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert stream._sender is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("other_error,expected", [
+    (module.VideoDownloadStalled("idle"), errors.FloodWaitError),
+    (OSError("disk full"), OSError),
+    (module.VideoDownloadCleanupFailed("cleanup"), module.VideoDownloadCleanupFailed),
+    (asyncio.CancelledError(), asyncio.CancelledError),
+])
+def test_range_error_priority_preserves_explicit_flood_wait(monkeypatch, other_error, expected):
+    async def run_range(client, document, writer, first, stop, stopped, cleanup_errors):
+        if first == 0:
+            raise errors.FloodWaitError(request=None, capture=45)
+        raise other_error
+
+    monkeypatch.setattr(module, "_run_range", run_range)
+    waits = module.WaitObservation()
+    with pytest.raises(expected):
+        asyncio.run(module._read_window(None, None, None, [(0, 1), (1, 2)], waits))
+    assert waits.explicit_seconds == 45

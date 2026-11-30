@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from app.scheduler_runtime import scheduler_tick
 from app.worker_load_service import build_worker_load_snapshot
 from app.worker_resource_policy import WorkerResourcePolicy
-from app.worker_runtime import _InFlightState, _can_start_job, _run_one_job, compute_retry_delay_seconds, run_heavy_worker
+from app.worker_runtime import _InFlightState, _can_start_job, _excluded_heavy_types, _run_one_job, compute_retry_delay_seconds, run_heavy_worker
 
 
 class _Rule:
@@ -311,3 +311,133 @@ def test_heavy_saturation_does_not_block_light_path() -> None:
 
     assert tick["created"] >= 1
     assert any(job["job_type"] == "repost_single" for job in repo.jobs.values())
+
+
+def test_parallel_download_reserves_processing_and_send_capacity():
+    policy = WorkerResourcePolicy()
+    assert policy.heavy_download_max_concurrency == 2
+    assert policy.heavy_max_concurrency == 4
+    excluded = _excluded_heavy_types(["video_download", "video_download"], policy)
+    assert "video_download" in excluded
+    assert "video_delivery" in excluded
+    assert "video_process" not in excluded
+    assert "video_send" not in excluded
+
+
+def test_three_download_slots_and_downstream_backpressure():
+    policy = WorkerResourcePolicy(heavy_max_concurrency=5, heavy_download_max_concurrency=3)
+    assert "video_download" not in _excluded_heavy_types(["video_download"] * 2, policy)
+    excluded = _excluded_heavy_types(["video_download"] * 3, policy)
+    assert "video_download" in excluded
+    assert "video_process" not in excluded
+    assert "video_send" not in excluded
+    assert "video_download" in _excluded_heavy_types([], policy, buffered=4)
+    assert "video_send" not in _excluded_heavy_types([], policy, buffered=4)
+
+
+def test_legacy_video_reserves_all_three_stages():
+    excluded = _excluded_heavy_types(["video_delivery"], WorkerResourcePolicy())
+    assert "video_download" not in excluded
+    assert {"video_process", "video_send", "video_delivery"} <= set(excluded)
+
+
+def test_legacy_priority_drains_stages():
+    policy = WorkerResourcePolicy()
+    assert "video_delivery" in _excluded_heavy_types(["video_process"], policy, prefer_legacy=True)
+    assert set(_excluded_heavy_types([], policy, prefer_legacy=True)) == {"video_download", "video_process", "video_send"}
+
+
+def test_parked_downstream_does_not_block_download():
+    repo = _Repo()
+    for i in range(8):
+        jid = repo.create_job("video_send", {"delivery_id": i+1}, "heavy")
+        repo.jobs[jid]["status"] = "retry"
+    repo.get_video_stage_admission_snapshot = lambda: {"buffered_video_jobs": 1, "oldest_runnable_legacy_age_sec": 420}
+    policy = WorkerResourcePolicy()
+    load = build_worker_load_snapshot(repo, policy)
+    assert load.buffered_video_jobs == 1
+    assert load.oldest_runnable_legacy_age_sec == 420
+    assert "video_download" not in _excluded_heavy_types([], policy, load.buffered_video_jobs)
+
+
+def test_stage_aware_lease_recovers_from_transient_error():
+    async def scenario():
+        repo = _Repo()
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def lease(owner, excluded):
+            calls.append(owner)
+            if len(calls) == 1:
+                raise RuntimeError("temporary database failure")
+            loop.call_soon_threadsafe(stop.set)
+            return []
+
+        repo.lease_stage_aware_job = lease
+        await asyncio.wait_for(run_heavy_worker(repo, _Sender(), stop_event=stop), timeout=5)
+        assert len(calls) == 2
+        assert calls[0] != calls[1]
+        assert not repo.lease_calls
+
+    asyncio.run(scenario())
+
+
+
+def test_empty_legacy_priority_lease_restores_staged_admission():
+    async def scenario():
+        repo = _Repo()
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+        # The snapshot can remain stale while another worker owns the legacy row.
+        repo.get_video_stage_admission_snapshot = lambda: {
+            "buffered_video_jobs": 0, "oldest_runnable_legacy_age_sec": 420,
+        }
+
+        def lease(owner, excluded):
+            calls.append(set(excluded))
+            if len(calls) == 2:
+                loop.call_soon_threadsafe(stop.set)
+            return []
+
+        repo.lease_stage_aware_job = lease
+        await asyncio.wait_for(run_heavy_worker(repo, _Sender(), stop_event=stop), timeout=5)
+        assert calls == [{"video_download", "video_process", "video_send"}, set()]
+
+    asyncio.run(scenario())
+
+
+def test_legacy_priority_wait_is_bounded_with_busy_process(monkeypatch):
+    import app.worker_runtime as runtime
+
+    async def scenario():
+        repo = _Repo()
+        stop = asyncio.Event()
+        release = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+        repo.get_video_stage_admission_snapshot = lambda: {
+            "buffered_video_jobs": 0, "oldest_runnable_legacy_age_sec": 420 if calls else 0,
+        }
+
+        def lease(owner, excluded):
+            calls.append(set(excluded))
+            if len(calls) == 1:
+                return [{"id": 1, "job_type": "video_process"}]
+            loop.call_soon_threadsafe(stop.set)
+            loop.call_soon_threadsafe(release.set)
+            return []
+
+        async def hold(*args, **kwargs):
+            await release.wait()
+
+        repo.lease_stage_aware_job = lease
+        monkeypatch.setattr(runtime, "_process_job", hold)
+        monkeypatch.setattr(runtime, "_LEGACY_PRIORITY_DRAIN_SEC", 0)
+        await asyncio.wait_for(run_heavy_worker(repo, _Sender(), stop_event=stop), timeout=5)
+        assert len(calls) == 2
+        assert "video_process" in calls[1] and "video_delivery" in calls[1]
+        assert "video_send" not in calls[1]
+
+    asyncio.run(scenario())

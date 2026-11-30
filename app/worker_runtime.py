@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .parallel_video_download import VideoDownloadCleanupFailed
+
 import asyncio
 import logging
 import os
@@ -35,6 +37,9 @@ logger = logging.getLogger("forwarder")
 
 _LIGHT_JOB_TYPES = {"repost_single", "repost_album", "repost_campaign_send_copy", "repost_campaign_delete_copy"}
 _HEAVY_STAGE_TYPES = {"video_download", "video_process", "video_send", "video_delivery"}
+_LEGACY_PRIORITY_AGE_SEC = 300
+_LEGACY_PRIORITY_COOLDOWN_SEC = 60
+_LEGACY_PRIORITY_DRAIN_SEC = 15
 
 
 @dataclass(slots=True)
@@ -458,11 +463,12 @@ def _can_start_job(queue: str, job_type: str, state: _InFlightState, policy: Wor
         return False, "Heavy worker достиг лимита concurrency"
 
     stage = _heavy_stage_key(job_type)
-    if stage == "download" and state.heavy_download_active >= int(policy.heavy_download_max_concurrency):
+    legacy = job_type == "video_delivery"
+    if (legacy or stage == "download") and state.heavy_download_active >= int(policy.heavy_download_max_concurrency):
         return False, "Heavy download stage достиг лимита concurrency"
-    if stage == "process" and state.heavy_process_active >= int(policy.heavy_process_max_concurrency):
+    if (legacy or stage == "process") and state.heavy_process_active >= int(policy.heavy_process_max_concurrency):
         return False, "Heavy process stage достиг лимита concurrency"
-    if stage == "send" and state.heavy_send_active >= int(policy.heavy_send_max_concurrency):
+    if (legacy or stage == "send") and state.heavy_send_active >= int(policy.heavy_send_max_concurrency):
         return False, "Heavy send stage достиг лимита concurrency"
     return True, None
 
@@ -473,11 +479,12 @@ def _inc_in_flight(queue: str, job_type: str, state: _InFlightState) -> None:
         return
     state.heavy_active += 1
     stage = _heavy_stage_key(job_type)
-    if stage == "download":
+    legacy = job_type == "video_delivery"
+    if legacy or stage == "download":
         state.heavy_download_active += 1
-    elif stage == "process":
+    if legacy or stage == "process":
         state.heavy_process_active += 1
-    elif stage == "send":
+    if legacy or stage == "send":
         state.heavy_send_active += 1
 
 
@@ -487,12 +494,31 @@ def _dec_in_flight(queue: str, job_type: str, state: _InFlightState) -> None:
         return
     state.heavy_active = max(0, state.heavy_active - 1)
     stage = _heavy_stage_key(job_type)
-    if stage == "download":
+    legacy = job_type == "video_delivery"
+    if legacy or stage == "download":
         state.heavy_download_active = max(0, state.heavy_download_active - 1)
-    elif stage == "process":
+    if legacy or stage == "process":
         state.heavy_process_active = max(0, state.heavy_process_active - 1)
-    elif stage == "send":
+    if legacy or stage == "send":
         state.heavy_send_active = max(0, state.heavy_send_active - 1)
+
+
+def _excluded_heavy_types(job_types, policy: WorkerResourcePolicy, buffered: int = 0, *, prefer_legacy: bool = False) -> list[str]:
+    """Reserve capacity from lease through final cleanup, not just processing."""
+    reserved = _InFlightState()
+    for job_type in job_types:
+        _inc_in_flight("heavy", job_type, reserved)
+    excluded = {
+        job_type for job_type in _HEAVY_STAGE_TYPES
+        if not _can_start_job("heavy", job_type, reserved, policy)[0]
+    }
+    # Count incoming downloads before their downstream rows exist. Never
+    # throttle processing or sending because of download backpressure.
+    if buffered + reserved.heavy_download_active >= policy.heavy_video_buffer_limit:
+        excluded.add("video_download")
+    if prefer_legacy:
+        excluded.update(_HEAVY_STAGE_TYPES - {"video_delivery"})
+    return sorted(excluded)
 
 
 async def _finish_unstarted_job(
@@ -509,12 +535,62 @@ async def _finish_unstarted_job(
     return bool(await asyncio.to_thread(method, job_id, error_text, delay))
 
 
+async def _settle_terminal_video_cleanup(
+    repo, *, job_id: int, worker_id: str, job_type: str, payload: dict,
+    tenant_id: int, error_text: str, finalization_started: Event,
+) -> None:
+    """Retry persistence only; a failed sender cleanup never authorizes another download."""
+    error_text = error_text or "Не удалось безопасно завершить скачивание видео"
+    try:
+        # A concurrent publication receipt takes precedence over a stale pre-send error.
+        key = await existing_publication_key_for_job(repo, "video_send", payload, tenant_id)
+        if key is None:
+            await asyncio.to_thread(
+                repo.finalize_video_download_cleanup_failure,
+                delivery_id=int(payload["delivery_id"]), rule_id=int(payload["rule_id"]),
+                source_channel=str(payload["source_channel"]), target_id=str(payload["target_id"]),
+                target_thread_id=payload.get("target_thread_id"),
+                source_message_id=int(payload["message_id"]), error_text=error_text,
+            )
+            if await asyncio.to_thread(
+                _complete_job_if_delivery_already_sent, repo, job_id, payload,
+                stage="after_terminal_video_cleanup", worker_id=worker_id,
+                finalization_started=finalization_started,
+            ):
+                return
+            # Receipt registration may have won the routing lock after the
+            # first lookup. Preserve the job for reconciliation in that case.
+            if await existing_publication_key_for_job(repo, "video_send", payload, tenant_id) is None:
+                await _finish_owned_job(
+                    repo, "fail", job_id, worker_id, error_text,
+                    finalization_started=finalization_started,
+                )
+                return
+    except Exception:
+        logger.exception("VIDEO_CLEANUP_FAILURE_FINALIZATION_FAILED | job_id=%s", job_id)
+
+    # Durable owner-fenced marker and deferred job transition are one DB write.
+    # If even that write fails, retain ownership and retry the marker, never media.
+    while True:
+        try:
+            await _finish_owned_job(
+                repo, "defer_video_cleanup", job_id, worker_id, error_text, 30,
+                finalization_started=finalization_started,
+            )
+            return
+        except Exception:
+            logger.exception("VIDEO_CLEANUP_FAILURE_DEFER_FAILED | job_id=%s", job_id)
+            await asyncio.sleep(5)
+
+
 async def _process_job(repo, sender_service, worker_id: str, queue: str, job: dict, *, policy: WorkerResourcePolicy, state: _InFlightState) -> bool:
     job_id = int(job["id"])
     job_type = str(job["job_type"])
     payload = _safe_payload(job)
     payload.pop("job_id", None)
     payload.pop("tenant_id", None)
+    terminal_cleanup_error = payload.pop("terminal_video_cleanup_error", None)
+    terminal_cleanup_pending = job_type in {"video_download", "video_delivery"} and isinstance(terminal_cleanup_error, str)
     tenant_id = int(await asyncio.to_thread(
         getattr(repo, "get_rule_tenant_id", lambda _x: 1), int(payload.get("rule_id") or 0)
     ) or 1)
@@ -522,7 +598,9 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
     usage_service = UsageService(repo)
     limit_service = LimitService(repo, subscription_service, usage_service)
 
-    publication_key = await existing_publication_key_for_job(repo, job_type, payload, tenant_id)
+    publication_key = await existing_publication_key_for_job(
+        repo, "video_send" if terminal_cleanup_pending else job_type, payload, tenant_id,
+    )
     reconcile_only = publication_key is not None
     # Delivery jobs have already consumed quota at admission, including retries
     # and all stages of a video. Keep the subscription gate, not a second quota gate.
@@ -530,7 +608,7 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         limit_service.can_execute_admitted_job if job_type in DELIVERY_JOB_TYPES
         else limit_service.can_enqueue_job
     )
-    can_enqueue, enqueue_reason = (True, None) if reconcile_only else await asyncio.to_thread(admission_check, tenant_id)
+    can_enqueue, enqueue_reason = (True, None) if (reconcile_only or terminal_cleanup_pending) else await asyncio.to_thread(admission_check, tenant_id)
     if not can_enqueue:
         logger.warning("Worker блокирует выполнение job #%s tenant_id=%s: %s", job_id, tenant_id, enqueue_reason)
         if hasattr(repo, "create_billing_event"):
@@ -555,7 +633,7 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         await _finish_unstarted_job(repo, job_id, worker_id, "fail", enqueue_reason or "Подписка неактивна")
         return True
 
-    if not reconcile_only and str(job_type).startswith("video_"):
+    if not (reconcile_only or terminal_cleanup_pending) and str(job_type).startswith("video_"):
         can_video, video_reason = await asyncio.to_thread(limit_service.can_process_video, tenant_id)
         if not can_video:
             logger.warning("Видео не обработано: лимит тарифа tenant_id=%s reason=%s", tenant_id, video_reason or "unknown")
@@ -588,30 +666,41 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
     can_start, reason = _can_start_job(queue, job_type, state, policy)
     if not can_start:
         logger.warning("%s | queue=%s | job_id=%s | job_type=%s", reason, queue, job_id, job_type)
-        attempts = int(job.get("attempts") or 0) + 1
-        delay = compute_retry_delay_seconds(queue, attempts, job_type, policy)
-        await _finish_unstarted_job(repo, job_id, worker_id, "retry", reason or "Лимит concurrency", delay)
+        await _finish_unstarted_job(repo, job_id, worker_id, "defer", reason or "Лимит concurrency", 5)
         return True
 
-    marked = await asyncio.to_thread(repo.mark_job_processing, job_id, worker_id)
+    # No await between checking and reserving capacity: DB latency must
+    # not let concurrent admissions oversubscribe a stage.
+    _inc_in_flight(queue, job_type, state)
+    try:
+        marked = await asyncio.to_thread(repo.mark_job_processing, job_id, worker_id)
+    except BaseException:
+        _dec_in_flight(queue, job_type, state)
+        raise
     if not marked:
+        _dec_in_flight(queue, job_type, state)
         return False
 
-    _inc_in_flight(queue, job_type, state)
     started_at = time.perf_counter()
 
-    logger.info("JOB PROCESSING | %s обрабатывает задачу #%s (%s)", worker_id, job_id, job_type)
     finalization_started = Event()
-    heartbeat_task = asyncio.create_task(
-        _heartbeat_active_job(
-            repo, job_id, worker_id, job_type, asyncio.current_task(),
-            finalization_started=finalization_started,
-            interval_seconds=2.0 if job_type in DELIVERY_JOB_TYPES else 15.0,
-        )
-    )
+    heartbeat_task = None
+    scope_token = None
     result: dict[str, Any] | None = None
-    scope_token = enter_delivery_job(repo, job_type, int(payload.get("rule_id") or 0), job_id, worker_id)
     try:
+        # Setup is covered by the same owner-fenced error handling and
+        # resource cleanup as execution; no slot/heartbeat can escape.
+        logger.info("JOB PROCESSING | %s обрабатывает задачу #%s (%s)", worker_id, job_id, job_type)
+        heartbeat_task = asyncio.create_task(
+            _heartbeat_active_job(
+                repo, job_id, worker_id, job_type, asyncio.current_task(),
+                finalization_started=finalization_started,
+                interval_seconds=2.0 if job_type in DELIVERY_JOB_TYPES else 15.0,
+            )
+        )
+        scope_token = enter_delivery_job(repo, job_type, int(payload.get("rule_id") or 0), job_id, worker_id)
+        if terminal_cleanup_pending and not reconcile_only:
+            raise VideoDownloadCleanupFailed(terminal_cleanup_error)
         # Late publication mappings may identify an already queued self-loop
         # echo. Suppress exact echoes before entering any Telegram RPC.
         if not reconcile_only and job_type in {"repost_single", "repost_album", "video_download", "video_process", "video_delivery", "video_send"}:
@@ -882,6 +971,16 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         attempts = int(job.get("attempts") or 0) + 1
         max_attempts = int(job.get("max_attempts") or 3)
         if (not retryable) or attempts >= max_attempts:
+            if (not reconcile_only and job_type == "video_download" and retryable
+                    and isinstance(result, dict) and result.get("download_failed")):
+                # The last failed pre-send download must not strand a delivery
+                # in processing. Reuse the receipt-safe terminal settlement.
+                await _settle_terminal_video_cleanup(
+                    repo, job_id=job_id, worker_id=worker_id, job_type=job_type,
+                    payload=payload, tenant_id=tenant_id, error_text=error_text,
+                    finalization_started=finalization_started,
+                )
+                return True
             # Unknown send result after a crashed/expired owner must not
             # leave a delivery forever processing and block the whole rule.
             # At the LAST retry, finish only orphaned entries, after a
@@ -1003,6 +1102,13 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         return True
 
     except Exception as exc:
+        if isinstance(exc, VideoDownloadCleanupFailed) and job_type in {"video_download", "video_delivery"}:
+            await _settle_terminal_video_cleanup(
+                repo, job_id=job_id, worker_id=worker_id, job_type=job_type,
+                payload=payload, tenant_id=tenant_id, error_text=str(exc),
+                finalization_started=finalization_started,
+            )
+            return True
         if not finalization_started.is_set():
             try:
                 latest_key = await existing_publication_key_for_job(repo, job_type, payload, tenant_id)
@@ -1027,7 +1133,8 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         attempts = int(job.get("attempts") or 0) + 1
         max_attempts = int(job.get("max_attempts") or 3)
         terminal_too_large = job_type in _HEAVY_STAGE_TYPES and isinstance(exc, TelegramEntityTooLarge)
-        if terminal_too_large or attempts >= max_attempts:
+        terminal_cleanup = job_type in _HEAVY_STAGE_TYPES and isinstance(exc, VideoDownloadCleanupFailed)
+        if terminal_too_large or terminal_cleanup or attempts >= max_attempts:
             failed = await _finish_owned_job(repo, "fail", job_id, worker_id, str(exc), finalization_started=finalization_started)
             if failed and terminal_too_large:
                 cleanup_video_artifacts(payload, mode="final_failure")
@@ -1043,10 +1150,13 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
             await _runtime_metrics.record_retry(job_type=job_type)
         return True
     finally:
-        leave_delivery_job(scope_token)
-        _dec_in_flight(queue, job_type, state)
-        heartbeat_task.cancel()
-        await asyncio.gather(heartbeat_task, return_exceptions=True)
+        try:
+            leave_delivery_job(scope_token)
+        finally:
+            _dec_in_flight(queue, job_type, state)
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
 
 
 async def _run_one_job(repo, sender_service, worker_id: str, queue: str, *, policy: WorkerResourcePolicy | None = None, state: _InFlightState | None = None) -> bool:
@@ -1076,10 +1186,15 @@ async def _run_one_job(repo, sender_service, worker_id: str, queue: str, *, poli
 async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, policy: WorkerResourcePolicy, stop_event: asyncio.Event | None = None) -> None:
     state = _InFlightState()
     in_flight: set[asyncio.Task] = set()
+    reservations: dict[asyncio.Task, str] = {}
     queue_limit = int(policy.light_max_concurrency if queue == "light" else policy.heavy_max_concurrency)
 
     logger.info("%s worker запущен: %s | max_concurrency=%s", queue.capitalize(), worker_id, queue_limit)
     last_saturation_log = 0.0
+    last_backpressure_log = 0.0
+    last_legacy_priority_log = 0.0
+    next_legacy_priority_at = 0.0
+    legacy_wait_started = None
 
     try:
         while True:
@@ -1136,7 +1251,46 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
             leased: list[dict[str, Any]] = []
             # Unique per batch: an old async attempt can never impersonate a new lease.
             lease_owner = f"{worker_id}:{uuid4().hex}"
-            if hasattr(repo, "lease_fair_jobs"):
+            stage_lease = getattr(repo, "lease_stage_aware_job", None)
+            if queue == "heavy" and callable(stage_lease):
+                active_kinds = [kind for task, kind in reservations.items() if not task.done()]
+                now = time.monotonic()
+                incoming = active_kinds.count("video_download") + active_kinds.count("video_delivery")
+                if load.buffered_video_jobs + incoming >= policy.heavy_video_buffer_limit and now - last_backpressure_log >= 30:
+                    logger.warning("HEAVY_DOWNLOAD_BACKPRESSURE | buffered=%s | incoming=%s", load.buffered_video_jobs, incoming)
+                    last_backpressure_log = now
+                prefer_legacy = (load.oldest_runnable_legacy_age_sec >= _LEGACY_PRIORITY_AGE_SEC
+                                 and now >= next_legacy_priority_at and "video_delivery" not in active_kinds)
+                if prefer_legacy and now - last_legacy_priority_log >= 30:
+                    logger.warning("LEGACY_VIDEO_PRIORITY | age_sec=%s", load.oldest_runnable_legacy_age_sec)
+                    last_legacy_priority_log = now
+                excluded = _excluded_heavy_types(active_kinds, policy, load.buffered_video_jobs, prefer_legacy=prefer_legacy)
+                if prefer_legacy and _HEAVY_STAGE_TYPES.issubset(excluded):
+                    if legacy_wait_started is None:
+                        legacy_wait_started = now
+                    if now - legacy_wait_started >= _LEGACY_PRIORITY_DRAIN_SEC:
+                        next_legacy_priority_at = now + _LEGACY_PRIORITY_COOLDOWN_SEC
+                        prefer_legacy = False
+                        excluded = _excluded_heavy_types(active_kinds, policy, load.buffered_video_jobs)
+                else:
+                    legacy_wait_started = None
+                if not prefer_legacy:
+                    legacy_wait_started = None
+                if _HEAVY_STAGE_TYPES.issubset(excluded):
+                    await asyncio.sleep(0.6)
+                    continue
+                try:
+                    leased = await asyncio.to_thread(stage_lease, lease_owner, excluded)
+                except Exception:
+                    logger.exception("HEAVY_STAGE_AWARE_LEASE_FAILED")
+                    await asyncio.sleep(1.0)
+                    continue
+                # Once a priority lease was attempted, yield a cooldown even
+                # if another worker took the legacy row or fairness vetoed it.
+                # Do not start the cooldown while waiting for slots to drain.
+                if prefer_legacy:
+                    next_legacy_priority_at = time.monotonic() + _LEGACY_PRIORITY_COOLDOWN_SEC
+            elif hasattr(repo, "lease_fair_jobs"):
                 try:
                     leased = await asyncio.to_thread(repo.lease_fair_jobs, queue, lease_owner, lease_limit, 30)
                 except Exception as exc:
@@ -1168,7 +1322,13 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
                 logger.info("JOB LEASED | %s взял задачу #%s (%s)", worker_id, int(job["id"]), str(job["job_type"]))
                 task = asyncio.create_task(_process_job(repo, sender_service, lease_owner, queue, job, policy=policy, state=state))
                 in_flight.add(task)
-                task.add_done_callback(lambda t: in_flight.discard(t))
+                reservations[task] = str(job["job_type"])
+
+                def forget(done):
+                    in_flight.discard(done)
+                    reservations.pop(done, None)
+
+                task.add_done_callback(forget)
 
     except asyncio.CancelledError:
         logger.info("Worker получил сигнал отмены | queue=%s | worker_id=%s", queue, worker_id)

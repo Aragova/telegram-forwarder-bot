@@ -12,6 +12,7 @@ from .transport import TelethonTransportProxy
 
 from .config import settings
 from .local_bot_api_video_download import try_local_bot_api_video
+from .parallel_video_download import VideoDownloadCleanupFailed
 from .runtime_utils import run_db
 from . import sender_primitives as _sender_primitives
 
@@ -278,6 +279,10 @@ class SenderFetchDownloadHelpers:
             ) from exc
         except Exception as exc:
             logger.warning("Не удалось скачать исходное видео: %s", exc)
+            if isinstance(exc, VideoDownloadCleanupFailed):
+                # The owner-fenced terminal finalizer writes the audit and
+                # recovery marker together. Never await optional diagnostics first.
+                raise
 
             if delivery_id is not None and rule_id is not None:
                 try:
@@ -294,6 +299,7 @@ class SenderFetchDownloadHelpers:
                             "target_id": target_id,
                             "source_message_id": source_message_id,
                             "stage": "download",
+                            "terminal_cleanup": False,
                         },
                     )
                 except Exception:

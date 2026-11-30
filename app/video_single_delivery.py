@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .parallel_video_download import VideoDownloadCleanupFailed
+
 import logging
 
 from aiogram.exceptions import TelegramEntityTooLarge, TelegramRetryAfter
@@ -392,6 +394,18 @@ class VideoSingleDelivery:
             if publication_returned:
                 return await post_send_failure(exc)
             logger.exception("Ошибка video delivery rule=%s delivery=%s", rule.id, delivery_id)
+
+            if isinstance(exc, VideoDownloadCleanupFailed):
+                try:
+                    await run_db(
+                        owner.db.finalize_video_download_cleanup_failure,
+                        delivery_id=delivery_id, rule_id=rule.id, source_channel=source_channel,
+                        target_id=target_id, target_thread_id=target_thread_id,
+                        source_message_id=message_id, error_text=str(exc),
+                    )
+                except Exception as persistence_error:
+                    raise exc from persistence_error
+                raise
 
             await run_db(
                 owner._finalize_video_failure_sync,

@@ -410,3 +410,32 @@ def test_download_progress_reset_keeps_gap_between_positive_updates(monkeypatch,
     assert result is not None
     timing = owner.logged_events[-1]["extra"]
     assert timing["max_progress_gap_sec"] == 15.0
+
+
+def test_terminal_cleanup_failure_bypasses_optional_db_diagnostics(monkeypatch, tmp_path, caplog):
+    import pytest
+    from app import sender_fetch_download_helpers as helper_module
+    from app.parallel_video_download import VideoDownloadCleanupFailed
+
+    failure = VideoDownloadCleanupFailed("sender cleanup failed")
+
+    class BrokenDownload:
+        async def download_media(self, message, file, progress_callback):
+            raise failure
+
+    async def fake_run_db(fn, *args, **kwargs):
+        raise asyncio.CancelledError("diagnostic write must never be reached")
+
+    monkeypatch.setattr(helper_module, "run_db", fake_run_db)
+    monkeypatch.setattr(helper_module.settings, "base_dir_raw", str(tmp_path))
+    monkeypatch.setattr(helper_module.settings, "media_cache_dir", "cache")
+    owner = _owner(BrokenDownload())
+    with caplog.at_level(logging.WARNING, logger="forwarder"):
+        with pytest.raises(VideoDownloadCleanupFailed) as caught:
+            asyncio.run(helper_module.SenderFetchDownloadHelpers(owner).download_video_source(
+                SimpleNamespace(id=55), delivery_id=1, rule_id=2,
+                post_id=3, source_channel="src", target_id="dst", source_message_id=55,
+            ))
+    assert caught.value is failure
+    assert "sender cleanup failed" in caplog.text
+    assert not owner.logged_events
