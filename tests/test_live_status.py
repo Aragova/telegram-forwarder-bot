@@ -249,3 +249,44 @@ def test_new_logical_fault_is_reported_even_if_another_recovers():
     assert completion_kind(r, summary(completed=9, faulty=1, fault_keys=["video::1"]), old, started) is None
     old["logical_fault_keys"] = ["video::1", "video::2"]
     assert completion_kind(r, summary(completed=9, faulty=1, fault_keys=["video::2"]), old, started) is None
+
+
+def test_legacy_admin_alert_preserves_attempt_cooldown_for_rejected_and_unknown_sends():
+    import asyncio
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from typing import Any
+    from unittest.mock import AsyncMock, Mock
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "bot.py").read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                and n.name == "notify_admin_once")
+
+    async def scenario(reason, fallback=False):
+        state = {"last_notified_at": None, "is_muted": 0}
+        def mark(key):
+            state["last_notified_at"] = datetime.now(timezone.utc).isoformat()
+
+        async def run_db(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        mark_attempt = Mock(side_effect=mark)
+        send = AsyncMock(return_value=SimpleNamespace(ok=reason is None, reason=reason))
+        legacy = AsyncMock(return_value=None)
+        ns = {"datetime": datetime, "timezone": timezone, "Any": Any,
+              "db": SimpleNamespace(register_problem=lambda **kw: state, mark_problem_notified=mark_attempt),
+              "run_db": run_db, "settings": SimpleNamespace(admin_id=1),
+              "ui_policy": None if fallback else SimpleNamespace(send_message=send),
+              "send_message_safe": legacy, "logger": Mock()}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "bot.py", "exec"), ns)
+        for _ in range(2):
+            await ns["notify_admin_once"]("role_down", "Сервис не отвечает")
+        retry = reason in {"retry_after", "chat_retry_after_active"} and not fallback
+        assert mark_attempt.call_count == (0 if retry else 1)
+        assert (legacy if fallback else send).await_count == (2 if retry else 1)
+
+    for reason in (None, "forbidden", "chat_not_found", "unexpected_error",
+                   "retry_after", "chat_retry_after_active"):
+        asyncio.run(scenario(reason))
+    asyncio.run(scenario(None, fallback=True))

@@ -498,9 +498,11 @@ async def watchdog_loop(
 
             for role, state in roles.items():
                 if state == "down" and last_state.get(role) != "down" and not in_startup_grace:
+                    role_name = {"bot": "Бот", "scheduler": "Планировщик",
+                                 "worker": "Обработчик публикаций"}.get(role, "Сервис")
                     await notify_admin_once(
                         f"role_{role}_down",
-                        f"🚨 { {'bot': 'Бот', 'scheduler': 'Планировщик', 'worker': 'Обработчик публикаций'}.get(role, 'Сервис') } не отвечает. Проверьте состояние системы.",
+                        f"🚨 {role_name} не отвечает. Проверьте состояние системы.",
                         problem_type="runtime_role_down",
                     )
 
@@ -2055,9 +2057,19 @@ async def notify_admin_once(
             pass
 
     try:
-        sent = await send_message_safe(chat_id=settings.admin_id, text=text)
-        if sent is not None:
-            await run_db(db.mark_problem_notified, key)
+        if ui_policy is None:
+            # Legacy fallback has no reliable distinction between rejection
+            # and an unknown outcome. Keep the existing cooldown.
+            await send_message_safe(chat_id=settings.admin_id, text=text)
+        else:
+            result = await ui_policy.send_message(chat_id=settings.admin_id, text=text)
+            if result.reason in {"retry_after", "chat_retry_after_active"}:
+                return
+            if not result.ok:
+                logger.warning("ADMIN_ALERT_UNDELIVERED | key=%s | reason=%s", key, result.reason)
+        # problem_state uses this timestamp as a legacy attempt throttle.
+        # Unlike completion outbox delivery, it is not proof of receipt.
+        await run_db(db.mark_problem_notified, key)
     except Exception as e:
         logger.exception("Ошибка отправки уведомления админу: %s", e)
 
