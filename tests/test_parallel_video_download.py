@@ -1247,3 +1247,31 @@ def test_internal_telethon_eof_close_survives_idle_timeout(monkeypatch):
         assert returned == [sender]
 
     asyncio.run(scenario())
+
+
+def test_native_stall_with_failed_close_is_terminal(data, tmp_path, monkeypatch):
+    class BrokenStream:
+        async def close(self):
+            raise RuntimeError("sender return failed")
+
+    class Base:
+        def _iter_download(self, *args, **kwargs):
+            return BrokenStream()
+
+        async def download_media(self, message, *, file, progress_callback):
+            self._iter_download()
+            await asyncio.Event().wait()
+
+    class Client(module.NativeVideoIteratorOwner, Base):
+        pass
+
+    async def scenario():
+        with pytest.raises(module.VideoDownloadCleanupFailed):
+            await asyncio.wait_for(module.download_source_video(
+                Client(), message(len(data)), file=str(tmp_path / "stalled.mp4"), progress_callback=None,
+            ), 2)
+        assert not list(tmp_path.iterdir())
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", False)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())

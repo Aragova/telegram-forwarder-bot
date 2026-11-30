@@ -166,11 +166,15 @@ class _RangeCleanupFailed(RuntimeError):
     """A failed close must not authorize fallback to another download."""
 
 
+class VideoDownloadCleanupFailed(_RangeCleanupFailed):
+    """Native iterator ownership could not be released safely."""
+
+
 async def _close_preserving_error(stream, failure, cleanup_errors):
     try:
         # Telethon clears its _sender in close() even if cancellation
         # interrupts _return_exported_sender. Never cancel that handoff.
-        closing = asyncio.ensure_future(stream.close())
+        closing = asyncio.create_task(stream.close())
 
         def warn_slow_close():
             if not closing.done():
@@ -498,7 +502,14 @@ class NativeVideoIteratorOwner:
         async def close_owned():
             close = original_close()
             if close is not None:
-                await _await_owned(asyncio.ensure_future(close()))
+                try:
+                    await _await_owned(asyncio.create_task(close()))
+                except AttributeError as exc:
+                    if getattr(exc, "name", None) == "_sender":
+                        raise
+                    raise VideoDownloadCleanupFailed("Native iterator close failed") from exc
+                except Exception as exc:
+                    raise VideoDownloadCleanupFailed("Native iterator close failed") from exc
 
         stream.close = close_owned
         scope = _native_iterators.get()
@@ -515,8 +526,13 @@ async def _close_native_iterators(streams, failure):
         if getattr(stream, "_sender", object()) is None:
             continue
         await _close_preserving_error(stream, failure, cleanup_errors)
-    if cleanup_errors and failure is None:
-        raise _RangeCleanupFailed("Telegram native iterator cleanup failed") from cleanup_errors[0]
+    if cleanup_errors:
+        if isinstance(failure, asyncio.CancelledError):
+            logger.error("VIDEO_DOWNLOAD_NATIVE_CLEANUP_FAILED_DURING_CANCEL")
+            return
+        if failure is not None:
+            logger.error("VIDEO_DOWNLOAD_NATIVE_CLEANUP_FAILED | primary=%s", type(failure).__name__)
+        raise VideoDownloadCleanupFailed("Telegram native iterator cleanup failed") from cleanup_errors[0]
 
 
 async def _download_legacy(client, message, output, progress_callback):

@@ -8707,7 +8707,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         picked_tenant_ids: set[int] = set()
 
         for _ in range(target_limit):
-            pending_map = self.get_tenant_job_counts(queue=queue_name)
+            pending_map = (self.get_runnable_tenant_job_counts(queue_name, exclude_job_types)
+                           if exclude_job_types is not None else self.get_tenant_job_counts(queue=queue_name))
             if not pending_map:
                 break
 
@@ -8741,7 +8742,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             # The highest-scoring tenant may only have saturated stages.
             # Try other tenants instead of hiding eligible downstream work.
             for _, selected_tenant in candidates:
-                kwargs = {"exclude_job_types": exclude_job_types} if exclude_job_types else {}
+                kwargs = {"exclude_job_types": exclude_job_types} if exclude_job_types is not None else {}
                 batch = self.lease_jobs_for_tenant(
                     selected_tenant, queue_name, worker_id,
                     limit=1, lease_seconds=lease_seconds, **kwargs,
@@ -9046,6 +9047,21 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             conn.commit()
         return {int(row["tenant_id"]): int(row.get("cnt") or 0) for row in rows}
 
+    def get_runnable_tenant_job_counts(self, queue: str, exclude_job_types: list[str]) -> dict[int, int]:
+        """Count only jobs that the stage-aware tenant lease can select now."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    SELECT {_JOB_TENANT_SQL} AS tenant_id, COUNT(*) AS cnt
+                    FROM jobs j
+                    WHERE j.queue=%s AND j.status IN (\'pending\',\'retry\') AND j.run_at<=NOW()
+                      AND (j.lease_until IS NULL OR j.lease_until<NOW())
+                      AND NOT (j.job_type=ANY(%s::text[]))
+                    GROUP BY {_JOB_TENANT_SQL}
+                """, (str(queue), list(exclude_job_types)))
+                rows = cur.fetchall() or []
+        return {int(row["tenant_id"]): int(row["cnt"]) for row in rows}
+
     def get_tenant_oldest_pending_ages(self, queue: str | None = None) -> dict[int, int]:
         queue_name = str(queue or "").strip().lower()
         use_queue_filter = queue_name in {"light", "heavy"}
@@ -9130,6 +9146,22 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 rows = cur.fetchall() or []
             conn.commit()
         return {int(row["tenant_id"]): int(row.get("cnt") or 0) for row in rows}
+
+    def get_video_stage_admission_snapshot(self) -> dict[str, int]:
+        """Runnable downstream pressure and oldest runnable legacy delivery."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT COUNT(*) FILTER (WHERE job_type IN (\'video_process\',\'video_send\')
+                        AND (status IN (\'leased\',\'processing\') OR (status IN (\'pending\',\'retry\') AND run_at<=NOW()))) AS buffered_video_jobs,
+                        COALESCE(EXTRACT(EPOCH FROM (NOW()-MIN(GREATEST(created_at,run_at)) FILTER (
+                        WHERE job_type=\'video_delivery\' AND status IN (\'pending\',\'retry\') AND run_at<=NOW()
+                        AND (lease_until IS NULL OR lease_until<NOW())))),0)::BIGINT AS oldest_runnable_legacy_age_sec
+                    FROM jobs WHERE queue=\'heavy\' AND status IN (\'pending\',\'retry\',\'leased\',\'processing\')
+                      AND job_type IN (\'video_process\',\'video_send\',\'video_delivery\')
+                """)
+                row = cur.fetchone() or {}
+        return {key: max(0, int(row.get(key) or 0)) for key in ("buffered_video_jobs", "oldest_runnable_legacy_age_sec")}
 
     def get_video_stage_job_counts(self) -> dict[str, dict[str, int]]:
         with self.connect() as conn:

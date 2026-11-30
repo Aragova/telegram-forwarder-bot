@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .parallel_video_download import VideoDownloadCleanupFailed
+
 import asyncio
 import logging
 import os
@@ -35,6 +37,8 @@ logger = logging.getLogger("forwarder")
 
 _LIGHT_JOB_TYPES = {"repost_single", "repost_album", "repost_campaign_send_copy", "repost_campaign_delete_copy"}
 _HEAVY_STAGE_TYPES = {"video_download", "video_process", "video_send", "video_delivery"}
+_LEGACY_PRIORITY_AGE_SEC = 300
+_LEGACY_PRIORITY_COOLDOWN_SEC = 60
 
 
 @dataclass(slots=True)
@@ -498,7 +502,7 @@ def _dec_in_flight(queue: str, job_type: str, state: _InFlightState) -> None:
         state.heavy_send_active = max(0, state.heavy_send_active - 1)
 
 
-def _excluded_heavy_types(job_types, policy: WorkerResourcePolicy, buffered: int = 0) -> list[str]:
+def _excluded_heavy_types(job_types, policy: WorkerResourcePolicy, buffered: int = 0, *, prefer_legacy: bool = False) -> list[str]:
     """Reserve capacity from lease through final cleanup, not just processing."""
     reserved = _InFlightState()
     for job_type in job_types:
@@ -511,6 +515,8 @@ def _excluded_heavy_types(job_types, policy: WorkerResourcePolicy, buffered: int
     # throttle processing or sending because of download backpressure.
     if buffered + reserved.heavy_download_active >= policy.heavy_video_buffer_limit:
         excluded.add("video_download")
+    if prefer_legacy:
+        excluded.update(_HEAVY_STAGE_TYPES - {"video_delivery"})
     return sorted(excluded)
 
 
@@ -1055,7 +1061,8 @@ async def _process_job(repo, sender_service, worker_id: str, queue: str, job: di
         attempts = int(job.get("attempts") or 0) + 1
         max_attempts = int(job.get("max_attempts") or 3)
         terminal_too_large = job_type in _HEAVY_STAGE_TYPES and isinstance(exc, TelegramEntityTooLarge)
-        if terminal_too_large or attempts >= max_attempts:
+        terminal_cleanup = job_type in _HEAVY_STAGE_TYPES and isinstance(exc, VideoDownloadCleanupFailed)
+        if terminal_too_large or terminal_cleanup or attempts >= max_attempts:
             failed = await _finish_owned_job(repo, "fail", job_id, worker_id, str(exc), finalization_started=finalization_started)
             if failed and terminal_too_large:
                 cleanup_video_artifacts(payload, mode="final_failure")
@@ -1112,6 +1119,9 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
 
     logger.info("%s worker запущен: %s | max_concurrency=%s", queue.capitalize(), worker_id, queue_limit)
     last_saturation_log = 0.0
+    last_backpressure_log = 0.0
+    last_legacy_priority_log = 0.0
+    next_legacy_priority_at = 0.0
 
     try:
         while True:
@@ -1170,11 +1180,24 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
             lease_owner = f"{worker_id}:{uuid4().hex}"
             stage_lease = getattr(repo, "lease_stage_aware_job", None)
             if queue == "heavy" and callable(stage_lease):
-                excluded = _excluded_heavy_types(
-                    (kind for task, kind in reservations.items() if not task.done()),
-                    policy, load.buffered_video_jobs,
-                )
+                active_kinds = [kind for task, kind in reservations.items() if not task.done()]
+                now = time.monotonic()
+                incoming = active_kinds.count("video_download") + active_kinds.count("video_delivery")
+                if load.buffered_video_jobs + incoming >= policy.heavy_video_buffer_limit and now - last_backpressure_log >= 30:
+                    logger.warning("HEAVY_DOWNLOAD_BACKPRESSURE | buffered=%s | incoming=%s", load.buffered_video_jobs, incoming)
+                    last_backpressure_log = now
+                prefer_legacy = (load.oldest_runnable_legacy_age_sec >= _LEGACY_PRIORITY_AGE_SEC
+                                 and now >= next_legacy_priority_at and "video_delivery" not in active_kinds)
+                if prefer_legacy and now - last_legacy_priority_log >= 30:
+                    logger.warning("LEGACY_VIDEO_PRIORITY | age_sec=%s", load.oldest_runnable_legacy_age_sec)
+                    last_legacy_priority_log = now
+                excluded = _excluded_heavy_types(active_kinds, policy, load.buffered_video_jobs, prefer_legacy=prefer_legacy)
+                if _HEAVY_STAGE_TYPES.issubset(excluded):
+                    await asyncio.sleep(0.6)
+                    continue
                 leased = await asyncio.to_thread(stage_lease, lease_owner, excluded)
+                if prefer_legacy and leased and leased[0]["job_type"] == "video_delivery":
+                    next_legacy_priority_at = time.monotonic() + _LEGACY_PRIORITY_COOLDOWN_SEC
             elif hasattr(repo, "lease_fair_jobs"):
                 try:
                     leased = await asyncio.to_thread(repo.lease_fair_jobs, queue, lease_owner, lease_limit, 30)

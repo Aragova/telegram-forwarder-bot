@@ -12,6 +12,7 @@ from .transport import TelethonTransportProxy
 
 from .config import settings
 from .local_bot_api_video_download import try_local_bot_api_video
+from .parallel_video_download import VideoDownloadCleanupFailed
 from .runtime_utils import run_db
 from . import sender_primitives as _sender_primitives
 
@@ -276,6 +277,8 @@ class SenderFetchDownloadHelpers:
                 backend="telethon", op_name="download_media",
                 key=str(source_channel or "video_source"),
             ) from exc
+        except VideoDownloadCleanupFailed:
+            raise
         except Exception as exc:
             logger.warning("Не удалось скачать исходное видео: %s", exc)
 

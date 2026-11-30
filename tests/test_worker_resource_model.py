@@ -339,3 +339,22 @@ def test_legacy_video_reserves_all_three_stages():
     excluded = _excluded_heavy_types(["video_delivery"], WorkerResourcePolicy())
     assert "video_download" not in excluded
     assert {"video_process", "video_send", "video_delivery"} <= set(excluded)
+
+
+def test_legacy_priority_drains_stages():
+    policy = WorkerResourcePolicy()
+    assert "video_delivery" in _excluded_heavy_types(["video_process"], policy, prefer_legacy=True)
+    assert set(_excluded_heavy_types([], policy, prefer_legacy=True)) == {"video_download", "video_process", "video_send"}
+
+
+def test_parked_downstream_does_not_block_download():
+    repo = _Repo()
+    for i in range(8):
+        jid = repo.create_job("video_send", {"delivery_id": i+1}, "heavy")
+        repo.jobs[jid]["status"] = "retry"
+    repo.get_video_stage_admission_snapshot = lambda: {"buffered_video_jobs": 1, "oldest_runnable_legacy_age_sec": 420}
+    policy = WorkerResourcePolicy()
+    load = build_worker_load_snapshot(repo, policy)
+    assert load.buffered_video_jobs == 1
+    assert load.oldest_runnable_legacy_age_sec == 420
+    assert "video_download" not in _excluded_heavy_types([], policy, load.buffered_video_jobs)

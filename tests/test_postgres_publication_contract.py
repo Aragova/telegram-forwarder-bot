@@ -2790,3 +2790,25 @@ def test_local_video_staging_global_absence_probes_use_indexes(repo):
             finally:
                 cur.execute("ROLLBACK TO SAVEPOINT staging_plan")
                 cur.execute("RELEASE SAVEPOINT staging_plan")
+
+
+def test_stage_admission_filters_parked_retries_and_excluded_tenants(repo):
+    tenant = 1 + uuid4().int % 1000000000
+    payload = json.dumps({"tenant_id": tenant})
+    baseline = repo.get_video_stage_admission_snapshot()["buffered_video_jobs"]
+    ids = []
+    try:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                for kind, status, delay in [("video_download", "pending", -60), ("video_process", "pending", -60), ("video_send", "retry", 3600), ("video_send", "processing", -60), ("video_delivery", "retry", 3600)]:
+                    cur.execute("INSERT INTO jobs(job_type,payload_json,queue,status,run_at) VALUES (%s,%s::jsonb,\'heavy\',%s,NOW()+make_interval(secs=>%s)) RETURNING id", (kind,payload,status,delay))
+                    ids.append(cur.fetchone()["id"])
+            conn.commit()
+        assert repo.get_video_stage_admission_snapshot()["buffered_video_jobs"] == baseline + 2
+        assert repo.get_runnable_tenant_job_counts("heavy", ["video_download"])[tenant] == 1
+        assert tenant not in repo.get_runnable_tenant_job_counts("heavy", ["video_download", "video_process"])
+    finally:
+        with repo.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM jobs WHERE id=ANY(%s)", (ids,))
+            conn.commit()

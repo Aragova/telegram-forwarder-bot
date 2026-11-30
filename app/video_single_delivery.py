@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .parallel_video_download import VideoDownloadCleanupFailed
+
 import logging
 
 from aiogram.exceptions import TelegramEntityTooLarge, TelegramRetryAfter
@@ -404,7 +406,7 @@ class VideoSingleDelivery:
                 source_message_id=message_id,
                 error_text=str(exc),
             )
-            if isinstance(exc, TelegramEntityTooLarge):
+            if isinstance(exc, (TelegramEntityTooLarge, VideoDownloadCleanupFailed)):
                 raise
             return False
 

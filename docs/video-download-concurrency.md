@@ -19,3 +19,8 @@ Telethon ranged and native reads have 90-second idle deadlines; iterator close e
 Rollout: verify effective environment, start with 2 download slots, observe mixed file sizes, two consecutive downloads plus processing and sending, disk free/cache growth, swap, CPU, throughput, retries, FloodWait and stalled-transfer warnings. Increase to 3 only if healthy. Revert to 1 download and 3 total heavy operations if needed; do not clear pending jobs or rescan as a rollout step.
 
 Requires CI and a production-like load test before deployment. This is not a hard deadline for cancellation-resistant library or OS operations; never release a slot while its file-writing operation is still active.
+
+
+### Admission fairness and stalled cleanup
+
+The soft video buffer counts active and due downstream work, not future retry rows. Parked retry artifacts still consume disk; monitor disk usage separately. Stage-aware tenant scoring ignores jobs excluded by stage or not yet due. A runnable legacy delivery waiting five minutes can temporarily drain staged reservations, with a 60-second cooldown between priority admissions. A native iterator close failure is terminal for the affected delivery, not a reason to start another transfer.
