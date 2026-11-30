@@ -1275,3 +1275,31 @@ def test_native_stall_with_failed_close_is_terminal(data, tmp_path, monkeypatch)
     monkeypatch.setattr(module.settings, "video_download_parallel", False)
     monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_primary", [False, True])
+def test_wrapped_range_sender_cleanup_is_terminal_with_or_without_fallback(data, tmp_path, with_primary):
+    class BrokenStream(Stream):
+        async def close(self):
+            raise RuntimeError("sender return failed")
+
+    class Base(Raw):
+        def _iter_download(self, document, *, offset, limit, chunk_size, **kwargs):
+            stream = BrokenStream(self, offset, limit, chunk_size)
+            self.streams.append(stream)
+            return stream
+
+        def iter_download(self, *args, **kwargs):
+            return self._iter_download(*args, **kwargs)
+
+    class Client(module.NativeVideoIteratorOwner, Base):
+        pass
+
+    primary = errors.FileReferenceExpiredError(request=None) if with_primary else None
+    raw = Client(data, primary)
+    with pytest.raises(module.VideoDownloadCleanupFailed):
+        asyncio.run(module.download_source_video(
+            raw, message(len(data)), file=str(tmp_path / "video.mp4"), progress_callback=None,
+        ))
+    raw.download_media.assert_not_awaited()
+    assert not list(tmp_path.iterdir())

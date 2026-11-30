@@ -419,6 +419,15 @@ async def _read_window(client, document, writer, ranges, waits):
     for result in results:
         if isinstance(result, asyncio.CancelledError):
             raise result
+    # The production iterator wrapper identifies failed sender return.
+    # This is terminal regardless of another range's primary error.
+    # Rate-limit observations above remain recorded even in this case.
+    for result in (*results, *cleanup_errors):
+        if isinstance(result, VideoDownloadCleanupFailed):
+            logger.error("VIDEO_RANGE_SENDER_CLEANUP_FAILED | errors=%s",
+                         [type(item).__name__ for item in (*results, *cleanup_errors)
+                          if isinstance(item, BaseException)])
+            raise result
     for result in results:
         if isinstance(result, BaseException) and not isinstance(result, (*RATE_ERRORS, *_FALLBACK_ERRORS)):
             raise result
