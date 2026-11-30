@@ -277,9 +277,8 @@ class SenderFetchDownloadHelpers:
                 backend="telethon", op_name="download_media",
                 key=str(source_channel or "video_source"),
             ) from exc
-        except VideoDownloadCleanupFailed:
-            raise
         except Exception as exc:
+            terminal_cleanup = isinstance(exc, VideoDownloadCleanupFailed)
             logger.warning("Не удалось скачать исходное видео: %s", exc)
 
             if delivery_id is not None and rule_id is not None:
@@ -297,9 +296,12 @@ class SenderFetchDownloadHelpers:
                             "target_id": target_id,
                             "source_message_id": source_message_id,
                             "stage": "download",
+                            "terminal_cleanup": terminal_cleanup,
                         },
                     )
                 except Exception:
                     pass
 
+            if terminal_cleanup:
+                raise
             return None

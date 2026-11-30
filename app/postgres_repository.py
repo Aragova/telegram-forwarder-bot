@@ -8811,7 +8811,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                     """
                     UPDATE jobs
                     SET status = %s, attempts = attempts + %s,
-                        run_at = CASE WHEN %s = 'retry'
+                        run_at = CASE WHEN %s IN ('retry', 'defer')
                                       THEN NOW() + make_interval(secs => %s)
                                       ELSE run_at END,
                         locked_by = NULL, lease_until = NULL,
@@ -8821,7 +8821,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                       AND COALESCE(payload_json->>'rescan_cancelled','false')<>'true'
                     """,
                     ("failed" if action == "fail" else "retry",
-                     int(action != "defer"), "failed" if action == "fail" else "retry",
+                     int(action != "defer"), action,
                      max(1, int(delay_seconds)), (error_text or "")[:1000],
                      int(job_id), str(worker_id)),
                 )
