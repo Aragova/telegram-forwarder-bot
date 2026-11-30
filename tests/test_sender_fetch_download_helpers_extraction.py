@@ -412,7 +412,7 @@ def test_download_progress_reset_keeps_gap_between_positive_updates(monkeypatch,
     assert timing["max_progress_gap_sec"] == 15.0
 
 
-def test_terminal_cleanup_failure_is_logged_and_reraised(monkeypatch, tmp_path, caplog):
+def test_terminal_cleanup_failure_bypasses_optional_db_diagnostics(monkeypatch, tmp_path, caplog):
     import pytest
     from app import sender_fetch_download_helpers as helper_module
     from app.parallel_video_download import VideoDownloadCleanupFailed
@@ -424,7 +424,7 @@ def test_terminal_cleanup_failure_is_logged_and_reraised(monkeypatch, tmp_path, 
             raise failure
 
     async def fake_run_db(fn, *args, **kwargs):
-        return fn(*args, **kwargs)
+        raise asyncio.CancelledError("diagnostic write must never be reached")
 
     monkeypatch.setattr(helper_module, "run_db", fake_run_db)
     monkeypatch.setattr(helper_module.settings, "base_dir_raw", str(tmp_path))
@@ -438,9 +438,4 @@ def test_terminal_cleanup_failure_is_logged_and_reraised(monkeypatch, tmp_path, 
             ))
     assert caught.value is failure
     assert "sender cleanup failed" in caplog.text
-    assert len(owner.logged_events) == 1
-    event = owner.logged_events[0]
-    assert event["event_type"] == "video_download_failed"
-    assert event["status"] == "failed"
-    assert event["extra"]["stage"] == "download"
-    assert event["extra"]["terminal_cleanup"] is True
+    assert not owner.logged_events

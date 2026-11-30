@@ -278,8 +278,11 @@ class SenderFetchDownloadHelpers:
                 key=str(source_channel or "video_source"),
             ) from exc
         except Exception as exc:
-            terminal_cleanup = isinstance(exc, VideoDownloadCleanupFailed)
             logger.warning("Не удалось скачать исходное видео: %s", exc)
+            if isinstance(exc, VideoDownloadCleanupFailed):
+                # The owner-fenced terminal finalizer writes the audit and
+                # recovery marker together. Never await optional diagnostics first.
+                raise
 
             if delivery_id is not None and rule_id is not None:
                 try:
@@ -296,12 +299,10 @@ class SenderFetchDownloadHelpers:
                             "target_id": target_id,
                             "source_message_id": source_message_id,
                             "stage": "download",
-                            "terminal_cleanup": terminal_cleanup,
+                            "terminal_cleanup": False,
                         },
                     )
                 except Exception:
                     pass
 
-            if terminal_cleanup:
-                raise
             return None

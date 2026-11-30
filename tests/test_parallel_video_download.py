@@ -1570,3 +1570,22 @@ def test_native_close_failure_during_cancellation_preserves_terminal_idle_error(
         assert stream._sender is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("other_error,expected", [
+    (module.VideoDownloadStalled("idle"), errors.FloodWaitError),
+    (OSError("disk full"), OSError),
+    (module.VideoDownloadCleanupFailed("cleanup"), module.VideoDownloadCleanupFailed),
+    (asyncio.CancelledError(), asyncio.CancelledError),
+])
+def test_range_error_priority_preserves_explicit_flood_wait(monkeypatch, other_error, expected):
+    async def run_range(client, document, writer, first, stop, stopped, cleanup_errors):
+        if first == 0:
+            raise errors.FloodWaitError(request=None, capture=45)
+        raise other_error
+
+    monkeypatch.setattr(module, "_run_range", run_range)
+    waits = module.WaitObservation()
+    with pytest.raises(expected):
+        asyncio.run(module._read_window(None, None, None, [(0, 1), (1, 2)], waits))
+    assert waits.explicit_seconds == 45

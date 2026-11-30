@@ -473,7 +473,7 @@ async def _read_window(client, document, writer, ranges, waits):
             primary if primary is not None else typed_failure or close_failure
         )
     for result in results:
-        if isinstance(result, BaseException) and not isinstance(result, (*RATE_ERRORS, *_FALLBACK_ERRORS)):
+        if isinstance(result, BaseException) and not isinstance(result, (*RATE_ERRORS, *_FALLBACK_ERRORS, VideoDownloadStalled)):
             raise result
     limit = _longest_rate_limit([*results, *cleanup_errors])
     if isinstance(limit, errors.FloodWaitError):
