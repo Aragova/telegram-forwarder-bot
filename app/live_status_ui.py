@@ -228,6 +228,8 @@ def completed_view(snapshot, page):
             v.line(f'С ошибками: {number(s["faulty"])}')
         _rule_button(v, row, "success" if row["state"] == "completed" else "danger")
     _pagination(v, "dashboard_done", page, pages)
+    if snapshot.get("summary_missing") or snapshot.get("refresh_pending"):
+        v.buttons(("🔄 Обновить список", f"dashboard_done:{page}", "primary"), footer=True)
     v.buttons(("⬅️ Живой статус", "dashboard_home", None), footer=True)
     return v
 

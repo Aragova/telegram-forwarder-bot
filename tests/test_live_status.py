@@ -493,3 +493,17 @@ def test_dashboard_callbacks_require_private_admin_chat():
         assert answer.await_count == 2
 
     asyncio.run(scenario())
+
+
+
+def test_completed_view_can_continue_bounded_loading_without_leaving_section():
+    pending = snapshot() | {"summary_missing": 40, "refresh_pending": 40}
+    view = completed_view(pending, 0)
+    assert "Данные уточняются" in view.text
+    assert any(b.text == "🔄 Обновить список" and b.callback_data == "dashboard_done:0"
+               for line in view.footer.inline_keyboard for b in line)
+    complete = snapshot(row(state="completed", summary=summary()))
+    view = completed_view(complete, 0)
+    assert "10 из 10" in view.text
+    assert all(b.text != "🔄 Обновить список"
+               for line in view.footer.inline_keyboard for b in line)
