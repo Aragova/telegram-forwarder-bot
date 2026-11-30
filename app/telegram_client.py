@@ -43,9 +43,13 @@ def log_telethon_crypto_backend() -> None:
 
 async def create_telethon_client(*, publication_repository=None) -> TelegramClient:
     from .send_intent import publication_client_class
+    from .parallel_video_download import NativeVideoIteratorOwner
+
+    class VideoTelegramClient(NativeVideoIteratorOwner, TelegramClient):
+        pass
 
     log_telethon_crypto_backend()
-    client = publication_client_class(TelegramClient)(
+    client = publication_client_class(VideoTelegramClient)(
         settings.session_name,
         settings.api_id,
         settings.api_hash,

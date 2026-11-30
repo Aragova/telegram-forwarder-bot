@@ -1096,3 +1096,55 @@ def test_native_stall_after_progress_cleans_owned_file(data, tmp_path, monkeypat
     monkeypatch.setattr(module.settings, "video_download_parallel", False)
     monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
     asyncio.run(scenario())
+
+
+def test_native_timeout_returns_borrowed_sender(data, tmp_path, monkeypatch):
+    from telethon.client.downloads import DownloadMethods
+
+    class BorrowedStream:
+        def __init__(self):
+            self._sender = object()
+            self.return_count = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            if self._sender is not None:
+                self.return_count += 1
+                self._sender = None
+
+    class NativeBase(DownloadMethods):
+        def __init__(self):
+            self.stream = BorrowedStream()
+
+        def _iter_download(self, *args, **kwargs):
+            return self.stream
+
+        async def download_media(self, message, *, file, progress_callback):
+            await self._download_file(
+                None, file=file, file_size=len(data), progress_callback=progress_callback,
+            )
+            return file
+
+    class NativeClient(module.NativeVideoIteratorOwner, NativeBase):
+        pass
+
+    async def scenario():
+        client = NativeClient()
+        with pytest.raises(module.VideoDownloadStalled):
+            await asyncio.wait_for(module.download_source_video(
+                client, message(len(data)), file=str(tmp_path / "stalled.mp4"),
+                progress_callback=None,
+            ), 2)
+        assert client.stream.return_count == 1
+        assert client.stream._sender is None
+        assert not list(tmp_path.iterdir())
+        assert module._native_iterators.get() is None
+
+    monkeypatch.setattr(module.settings, "video_download_parallel", False)
+    monkeypatch.setattr(module, "NATIVE_IDLE_TIMEOUT_SEC", 0.05)
+    asyncio.run(scenario())

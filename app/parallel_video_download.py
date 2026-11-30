@@ -466,6 +466,35 @@ async def _download_windows(client, document, writer, profile, waits):
         )
 
 
+# Telethon 1.x native _download_file does not close its iterator on
+# cancellation. Capture only iterators belonging to this client and task;
+# leave Telethon's CDN, file-reference and decryption implementation intact.
+_native_iterators = contextvars.ContextVar("native_video_iterators", default=None)
+
+
+class NativeVideoIteratorOwner:
+    """Mixin for the production Telethon client, scoped to native video reads."""
+
+    def _iter_download(self, *args, **kwargs):
+        stream = super()._iter_download(*args, **kwargs)
+        scope = _native_iterators.get()
+        if scope is not None and scope[0] is self and scope[1] is asyncio.current_task():
+            scope[2].append(stream)
+        return stream
+
+
+async def _close_native_iterators(streams, failure):
+    cleanup_errors = []
+    for stream in reversed(streams):
+        # The native iterator closes itself on EOF; Telethon close is
+        # idempotent. Skip already settled senders, including failed init.
+        if getattr(stream, "_sender", object()) is None:
+            continue
+        await _close_preserving_error(stream, failure, cleanup_errors)
+    if cleanup_errors and failure is None:
+        raise _RangeCleanupFailed("Telegram native iterator cleanup failed") from cleanup_errors[0]
+
+
 async def _download_legacy(client, message, output, progress_callback):
     staging = await _file_io(output.prepare_legacy)
     loop = asyncio.get_running_loop()
@@ -480,13 +509,26 @@ async def _download_legacy(client, message, output, progress_callback):
         if progress_callback is not None:
             progress_callback(current, total)
 
+    streams = []
+    token = _native_iterators.set((client, asyncio.current_task(), streams))
+    failure = None
     try:
-        async with deadline:
-            result = await client.download_media(message, file=staging, progress_callback=report)
-    except TimeoutError as exc:
-        logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon_native | bytes=%s | timeout_sec=%s",
-                       high_water, NATIVE_IDLE_TIMEOUT_SEC)
-        raise VideoDownloadStalled("Нет прогресса скачивания видео через Telethon") from exc
+        try:
+            async with deadline:
+                result = await client.download_media(message, file=staging, progress_callback=report)
+        except TimeoutError as exc:
+            logger.warning("VIDEO_DOWNLOAD_STALLED | transport=telethon_native | bytes=%s | timeout_sec=%s",
+                           high_water, NATIVE_IDLE_TIMEOUT_SEC)
+            raise VideoDownloadStalled("Нет прогресса скачивания видео через Telethon") from exc
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _native_iterators.reset(token)
+        if streams:
+            # Even repeated external cancellation must not release the media
+            # slot before the native iterator has returned its borrowed sender.
+            await _await_owned(asyncio.create_task(_close_native_iterators(streams, failure)))
     if result is None:
         return False
     if Path(result) != Path(staging):
