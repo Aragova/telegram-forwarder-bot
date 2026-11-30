@@ -381,3 +381,28 @@ def test_stage_aware_lease_recovers_from_transient_error():
         assert not repo.lease_calls
 
     asyncio.run(scenario())
+
+
+
+def test_empty_legacy_priority_lease_restores_staged_admission():
+    async def scenario():
+        repo = _Repo()
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+        # The snapshot can remain stale while another worker owns the legacy row.
+        repo.get_video_stage_admission_snapshot = lambda: {
+            "buffered_video_jobs": 0, "oldest_runnable_legacy_age_sec": 420,
+        }
+
+        def lease(owner, excluded):
+            calls.append(set(excluded))
+            if len(calls) == 2:
+                loop.call_soon_threadsafe(stop.set)
+            return []
+
+        repo.lease_stage_aware_job = lease
+        await asyncio.wait_for(run_heavy_worker(repo, _Sender(), stop_event=stop), timeout=5)
+        assert calls == [{"video_download", "video_process", "video_send"}, set()]
+
+    asyncio.run(scenario())

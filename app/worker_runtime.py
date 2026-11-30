@@ -1201,7 +1201,10 @@ async def _worker_loop(repo, sender_service, *, queue: str, worker_id: str, poli
                     logger.exception("HEAVY_STAGE_AWARE_LEASE_FAILED")
                     await asyncio.sleep(1.0)
                     continue
-                if prefer_legacy and leased and leased[0]["job_type"] == "video_delivery":
+                # Once a priority lease was attempted, yield a cooldown even
+                # if another worker took the legacy row or fairness vetoed it.
+                # Do not start the cooldown while waiting for slots to drain.
+                if prefer_legacy:
                     next_legacy_priority_at = time.monotonic() + _LEGACY_PRIORITY_COOLDOWN_SEC
             elif hasattr(repo, "lease_fair_jobs"):
                 try:
