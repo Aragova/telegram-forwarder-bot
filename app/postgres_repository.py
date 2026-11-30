@@ -1268,6 +1268,9 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
 
         """
 
+        from app.live_status_repository import SCHEMA as live_status_schema
+
+        init_sql += live_status_schema
         self.client.execute_script(init_sql)
 
         with self.connect() as conn:
@@ -9918,11 +9921,12 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             )
             return None
 
-    def _summarize_rule_logical_items(self, logical_items) -> dict[str, Any]:
+    def _summarize_rule_logical_items(self, logical_items, *, include_fault_keys: bool = False) -> dict[str, Any]:
         """
         Единая сводка по logical items для snapshot/position.
         """
         total = completed = processing = faulty = 0
+        fault_keys = []
         current_position = None
         for item in logical_items or ():
             total += 1
@@ -9935,12 +9939,14 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 processing += 1
             elif int(item.get("pending_count") or 0) <= 0 and int(item.get("faulty_count") or 0) > 0:
                 faulty += 1
+                if include_fault_keys:
+                    fault_keys.append(item["logical_key"])
 
         pending = max(total - completed - processing - faulty, 0)
         if current_position is None and total > 0:
             current_position = total
 
-        return {
+        summary = {
             "total": total,
             "completed": completed,
             "pending": pending,
@@ -9948,6 +9954,9 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
             "faulty": faulty,
             "current_position": current_position,
         }
+        if include_fault_keys:
+            summary["fault_keys"] = sorted(fault_keys)
+        return summary
 
     def get_rule_faulty_count(self, rule_id: int) -> int:
         with self.connect() as conn:
@@ -10012,6 +10021,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
         mode: str | None = None,
         *,
         compact: bool = False,
+        include_identity: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Единый builder логических элементов для правила.
@@ -10088,6 +10098,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                         "faulty_count": int(status == "faulty"),
                         "is_done": status == "sent",
                     }
+                    if include_identity:
+                        item["logical_key"] = f"video::{int(row['post_id'])}"
                     if not compact:
                         item.update({
                             "kind": "video_single",
@@ -10160,6 +10172,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                             "sent_at": row.get("sent_at"),
                             "statuses": [],
                         })
+                    if include_identity:
+                        item["logical_key"] = group_key
                     groups[group_key] = item
 
                 item = groups[group_key]
@@ -11220,7 +11234,7 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
                 cur.execute(
                     """
                     INSERT INTO runtime_heartbeat (role, last_seen_at)
-                    VALUES (%s, NOW())
+                    VALUES (%s, NOW() AT TIME ZONE 'UTC')
                     ON CONFLICT (role) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
                     """,
                     (str(role),),

@@ -7,7 +7,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -191,6 +191,7 @@ def test_runtime_role_owns_polling_and_job_workers(role, owns_polling, owns_work
             "run_scheduler_loop": try_start_workers,
             "run_watchdog_loop": AsyncMock(), "heartbeat_loop": AsyncMock(),
             "watchdog_loop": AsyncMock(), "start_background_task": discard_background,
+            "_start_live_status_notification_runtime": Mock(),
             "_start_repost_campaign_runtime_tasks": lambda **kwargs: None,
             "_start_channel_title_sync_runtime": lambda: None,
             "_start_rescan_recovery_runtime": lambda: None,
@@ -212,6 +213,7 @@ def test_runtime_role_owns_polling_and_job_workers(role, owns_polling, owns_work
             assert ownership.can_start_workers is owns_workers
             assert ownership.can_poll is owns_polling
             assert dispatcher.start_polling.await_count == int(owns_polling)
+            assert ns["_start_live_status_notification_runtime"].call_count == int(owns_polling)
             assert raw_bot.delete_webhook.await_count == int(owns_polling)
             assert raw_bot.set_my_commands.await_count == int(owns_polling)
             assert light.call_count == heavy.call_count == int(owns_workers)

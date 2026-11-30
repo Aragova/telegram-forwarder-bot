@@ -150,3 +150,23 @@ def test_deferred_alert_shutdown_cancels_pending_notification(tmp_path):
         bot.send_message.assert_not_awaited()
 
     asyncio.run(scenario())
+
+
+def test_deferred_alert_retries_if_cooldown_expires_before_send_returns(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def scenario(always_rejected):
+        bot = AsyncMock()
+        rejection = TelegramRetryAfter(method=None, message="retry after", retry_after=0.03)
+        bot.send_message.side_effect = [rejection, rejection if always_rejected else True]
+        policy = UIErrorPolicy(bot, TelegramFloodLockStore(tmp_path / "alerts.json"))
+        # Deterministically model expiration during persistence/logging. Do
+        # not depend on runner latency or weaken the existing cooldown tests.
+        monkeypatch.setattr(policy, "_chat_cooldown_left", lambda _: 0.0)
+        assert policy.notify_after_ack(chat_id=123, text="Нет доступа")
+        await asyncio.wait_for(policy._alert_tasks["123"], timeout=2)
+        assert bot.send_message.await_count == 2
+        assert not policy._pending_alerts
+
+    asyncio.run(scenario(False))
+    asyncio.run(scenario(True))

@@ -622,8 +622,9 @@ class NativeVideoIteratorOwner:
                             ))
                             active = _active_idle.get()
                             owner = asyncio.current_task()
-                            if (active is not None and active[0] is owner
-                                    and active[1].expired() and owner.cancelling() == 1):
+                            if (owner is not None and active is not None
+                                    and active[0] is owner and active[1].expired()
+                                    and owner.cancelling() == 1):
                                 raise VideoDownloadCleanupFailed("Native iterator close failed") from failure
                     raise
                 except AttributeError as exc:

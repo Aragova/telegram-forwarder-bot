@@ -124,12 +124,13 @@ def test_finance_navigation_preempts_scheduled_material_handler():
     reset = Mock(side_effect=lambda uid: states.pop(uid, None))
     clear = Mock()
     send = AsyncMock()
+    stop_dashboard = AsyncMock()
     env = {
         "Message": object, "_is_admin_user": lambda uid: uid == 1,
         "is_reaction_account_reactions_input_state": lambda *_: False,
         "user_states": states, "logger": Mock(), "reset_user_state": reset,
         "clear_folder_input": clear, "send_message_safe": send,
-        "show_billing_home": show_billing_home,
+        "show_billing_home": show_billing_home, "_stop_dashboard_view": stop_dashboard,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "bot.py", "exec"), env)
     matches = eval(compile(ast.Expression(predicate), "bot.py", "eval"), env)
@@ -144,5 +145,7 @@ def test_finance_navigation_preempts_scheduled_material_handler():
         assert send.call_args.kwargs["text"] == BILLING_HOME_TEXT
         assert send.call_args.kwargs["parse_mode"] == "HTML"
     assert send.await_count == 3
+    assert stop_dashboard.await_count == 3
+    stop_dashboard.assert_awaited_with(1)
     assert not matches(SimpleNamespace(text="💳 Финансы", from_user=SimpleNamespace(id=2),
                                        chat=SimpleNamespace(id=2, type="private")))
