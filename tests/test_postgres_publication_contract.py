@@ -3534,7 +3534,8 @@ def test_live_status_disable_serializes_with_observation(repo, monkeypatch):
         live.set_notification(repo, "success", True)
 
 
-def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monkeypatch):
+@pytest.mark.parametrize("postgres_timestamp", [False, True])
+def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monkeypatch, postgres_timestamp):
     from datetime import datetime, timezone
     from app import live_status_repository as live
 
@@ -3544,6 +3545,18 @@ def test_live_status_repost_reopen_scan_is_cached_until_queue_changes(repo, monk
             cur.execute("UPDATE routing SET mode='repost',last_sent_at='2026-01-01T00:00:00+00:00' WHERE id=%s", (rule_id,))
             cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[0],))
             cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    if postgres_timestamp:
+        real_metadata = live._metadata
+
+        def timestamp_metadata(conn):
+            rows = real_metadata(conn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT last_sent_at::timestamptz AS stamp FROM routing WHERE id=%s", (rule_id,))
+                stamp = cur.fetchone()["stamp"]
+            assert isinstance(stamp, datetime)
+            return [r | {"last_sent_at": stamp} if r["id"] == rule_id else r for r in rows]
+
+        monkeypatch.setattr(live, "_metadata", timestamp_metadata)
     live.observe_completions(repo)
     with repo.connect() as conn:
         with conn.cursor() as cur:

@@ -471,9 +471,15 @@ def _ensure_settings(cur):
     """)
 
 
+def _sent_at_key(value):
+    """Canonical JSON/text representation for both legacy TEXT and TIMESTAMPTZ."""
+    parsed = parse_time(value)
+    return parsed.astimezone(timezone.utc).isoformat() if parsed is not None else value
+
+
 def _open_scan_key(row):
     # This is a cache key, never publication evidence or an eligibility fence.
-    return [row["mode"], row["last_sent_at"], row["fault_signature"],
+    return [row["mode"], _sent_at_key(row["last_sent_at"]), row["fault_signature"],
             row["has_pending"], row["has_processing"], row["active_job"], row["uncertain"],
             row.get("open_signature", "")]
 
@@ -659,7 +665,7 @@ def _observe_completions_once(repo):
                     fault_keys = old["logical_fault_keys"] if old else None
                 logical_total = int(summary["total"]) if summary is not None else int(old["logical_total"]) if old else 0
                 logical_completed = int(summary["completed"]) if summary is not None else int(old["logical_completed"]) if old else 0
-                baseline_sent = initialized_at.isoformat() if first_open else row["last_sent_at"]
+                baseline_sent = _sent_at_key(initialized_at if first_open else row["last_sent_at"])
                 completed_keys = (summary["completed_keys"] if summary is not None
                                   else old["logical_completed_keys"] if old else None)
                 new = (baseline_sent, int(row["faulty_count"]), logical_faults,
@@ -668,7 +674,7 @@ def _observe_completions_once(repo):
                 fields = ("last_sent_at", "faulty_count", "logical_faulty_count",
                           "fault_signature", "logical_total", "logical_completed", "mode",
                           "logical_fault_keys", "logical_completed_keys", "reopened")
-                if old and new == tuple(old[field] for field in fields):
+                if old and new == (_sent_at_key(old["last_sent_at"]), *(old[field] for field in fields[1:])):
                     continue
                 cur.execute("""
                     INSERT INTO live_status_rule_observations(

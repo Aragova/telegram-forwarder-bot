@@ -97,6 +97,14 @@ class ReactionDelivery:
                         exc,
                     )
                     break
+                if isinstance(exc, ValueError) and "could not find the input entity for" in exc_text:
+                    # An unresolved peer is independent of the selected emoji.
+                    # Do not retry it with other emojis or use another account's access hash.
+                    logger.warning(
+                        "NORMAL_REACTION_PEER_UNRESOLVED | session=%s | message_id=%s | target_id=%s | error=%s",
+                        session_name, sent_message_id, entity, exc,
+                    )
+                    return False
                 logger.warning(
                     "Обычный реактор %s не смог поставить реакцию %s на сообщение %s в %s: %s",
                     session_name,
