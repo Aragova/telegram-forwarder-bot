@@ -58,25 +58,27 @@ CREATE INDEX IF NOT EXISTS idx_live_status_completion_sending
     ON live_status_completion_events(claimed_at) WHERE send_status='sending';
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_rule
     ON live_status_completion_events(rule_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_live_status_active_jobs_rule
+    ON jobs ((payload_json->>'rule_id'), status, job_type)
+    WHERE status IN ('pending','leased','processing','retry');
 """
 
 # Use the existing rule/status indexes for cheap background observation.
 # In-flight attempts and unresolved publication receipts fence a completion.
 # Terminal faulty deliveries remain errors; this view never authorizes replay.
 _METADATA_SQL = """
-WITH active_jobs AS (
-    SELECT payload_json->>'rule_id' AS rule_key,
-           MIN(job_type) FILTER (WHERE status='processing') AS stage
-    FROM jobs
-    WHERE status IN ('pending','leased','processing','retry')
-      AND job_type=ANY(%s)
-    GROUP BY payload_json->>'rule_id'
-)
 SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
        r.next_run_at, r.last_sent_at, r.created_date,
        r.source_id, r.source_thread_id, r.target_id, r.target_thread_id,
        s.title AS source_title, t.title AS target_title,
-       j.rule_key IS NOT NULL AS active_job, j.stage,
+       EXISTS (
+           SELECT 1 FROM jobs j WHERE j.payload_json->>'rule_id'=r.id::text
+             AND j.status IN ('pending','leased','processing','retry')
+             AND j.job_type=ANY(%s)
+       ) AS active_job,
+       (SELECT j.job_type FROM jobs j WHERE j.payload_json->>'rule_id'=r.id::text
+          AND j.status='processing' AND j.job_type=ANY(%s)
+        ORDER BY j.job_type LIMIT 1) AS stage,
        EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='pending') AS has_pending,
        EXISTS (SELECT 1 FROM deliveries d WHERE d.rule_id=r.id AND d.status='processing') AS has_processing,
        faults.faulty_count, faults.fault_signature,
@@ -100,7 +102,6 @@ SELECT r.id, r.mode, r.is_active, r.rescan_owner_token, r.rescan_operation,
              AND cp.status='active' AND cp.ends_at>NOW()
        ) AS advertising_pause
 FROM routing r
-LEFT JOIN active_jobs j ON j.rule_key=r.id::text
 LEFT JOIN LATERAL (
     SELECT title FROM channels c WHERE c.channel_id=r.source_id
       AND c.thread_id IS NOT DISTINCT FROM r.source_thread_id
@@ -133,7 +134,7 @@ ORDER BY r.id, p.id
 
 def _metadata(conn):
     with conn.cursor() as cur:
-        cur.execute(_METADATA_SQL, (sorted(DELIVERY_JOB_TYPES),))
+        cur.execute(_METADATA_SQL, (sorted(DELIVERY_JOB_TYPES), sorted(DELIVERY_JOB_TYPES)))
         return [dict(row) for row in cur.fetchall()]
 
 
@@ -426,8 +427,13 @@ def observe_completions(repo):
                     bool(summary.get("processing") or summary.get("pending")) if summary is not None
                     else row["has_processing"] or row["has_pending"]
                 )
+                # For a pre-existing rule first observed mid-cycle, retain its
+                # current fault identities but do not consume the recent send.
+                first_open = (old is None and row["is_active"] and open_now
+                              and not rescanning and not _new_rule(row, initialized_at)
+                              and _sent_changed(row, None, initialized_at))
                 if (row["is_active"] and open_now and not rescanning and not mode_changed
-                        and preserve_open_baseline(row, old, initialized_at)):
+                        and not first_open and preserve_open_baseline(row, old, initialized_at)):
                     if old is not None and summary is not None:
                         # Keep the drained baseline intact; only record the
                         # observation of a still-open logical video queue.
@@ -454,7 +460,8 @@ def observe_completions(repo):
                     fault_keys = old["logical_fault_keys"] if old else None
                 logical_total = int(summary["total"]) if summary is not None else int(old["logical_total"]) if old else 0
                 logical_completed = int(summary["completed"]) if summary is not None else int(old["logical_completed"]) if old else 0
-                new = (row["last_sent_at"], int(row["faulty_count"]), logical_faults,
+                baseline_sent = initialized_at.isoformat() if first_open else row["last_sent_at"]
+                new = (baseline_sent, int(row["faulty_count"]), logical_faults,
                        row["fault_signature"], logical_total, logical_completed, row["mode"], fault_keys)
                 fields = ("last_sent_at", "faulty_count", "logical_faulty_count",
                           "fault_signature", "logical_total", "logical_completed", "mode", "logical_fault_keys")

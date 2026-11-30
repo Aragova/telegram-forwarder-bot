@@ -20,7 +20,8 @@ STATE_LABELS = {
 }
 STAGES = {
     "video_download": "📥 Скачивание видео", "video_process": "🎬 Обработка видео",
-    "video_send": "📤 Отправка видео", "repost_single": "📤 Отправка поста",
+    "video_send": "📤 Отправка видео", "video_delivery": "📤 Отправка видео",
+    "repost_single": "📤 Отправка поста",
     "repost_album": "📤 Отправка альбома",
 }
 SEND_LABELS = {

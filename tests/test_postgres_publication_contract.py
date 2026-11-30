@@ -3174,3 +3174,56 @@ def test_runtime_heartbeat_is_utc_in_non_utc_postgres_session(repo):
             with conn.cursor() as cur:
                 cur.execute("SET TIME ZONE DEFAULT")
                 cur.execute("DELETE FROM runtime_heartbeat WHERE role=%s", (role,))
+
+
+def test_live_status_existing_rule_first_seen_open_reports_new_failure(repo):
+    from datetime import datetime, timezone
+    from app.live_status_repository import observe_completions, notification_settings
+
+    notification_settings(repo)
+    key, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12, count=3)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE routing SET mode='video',created_date='2026-01-01',last_sent_at=%s WHERE id=%s",
+                        (datetime.now(timezone.utc).isoformat(), rule_id))
+            cur.execute("UPDATE deliveries SET status='sent' WHERE id=%s", (ids[0],))
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[1],))
+            cur.execute("UPDATE deliveries SET status='pending' WHERE id=%s", (ids[2],))
+            cur.execute("UPDATE delivery_attempts SET status='verified' WHERE idempotency_key=%s", (key,))
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT logical_faulty_count FROM live_status_rule_observations WHERE rule_id=%s", (rule_id,))
+            assert cur.fetchone()["logical_faulty_count"] == 1
+            cur.execute("UPDATE deliveries SET status='faulty' WHERE id=%s", (ids[2],))
+    observe_completions(repo)
+    observe_completions(repo)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind,payload FROM live_status_completion_events WHERE rule_id=%s", (rule_id,))
+            rows = cur.fetchall()
+            assert len(rows) == 1 and rows[0]["kind"] == "errors"
+            assert rows[0]["payload"]["faulty"] == 2
+
+
+def test_live_status_job_lookup_scoped_to_rule_and_indexed(repo):
+    from app.live_status_repository import _metadata
+
+    _, rule_id, ids, _, _, _ = seed(repo, uuid4().int % 10**12)
+    with repo.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO jobs(job_type,payload_json,status)
+                SELECT 'video_delivery',jsonb_build_object('rule_id', -n),'retry'
+                FROM generate_series(1,10000) n
+            """)
+            cur.execute("INSERT INTO jobs(job_type,payload_json,status) VALUES('video_delivery',%s::jsonb,'processing')",
+                        (json.dumps({"rule_id": rule_id, "delivery_id": ids[0]}),))
+            cur.execute("ANALYZE jobs")
+            cur.execute("""EXPLAIN (COSTS OFF) SELECT job_type FROM jobs
+                WHERE payload_json->>'rule_id'=%s AND status='processing'
+                AND job_type='video_delivery' LIMIT 1""", (str(rule_id),))
+            plan = str(cur.fetchall())
+            assert "idx_live_status_active_jobs_rule" in plan
+        item = next(row for row in _metadata(conn) if row["id"] == rule_id)
+        assert item["active_job"] and item["stage"] == "video_delivery"

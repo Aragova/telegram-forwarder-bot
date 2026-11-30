@@ -299,3 +299,10 @@ def test_completion_never_compares_logical_counts_across_modes():
     r = row(mode="video")
     assert not completion_candidate(r, old, started)
     assert completion_kind(r, summary(total=3,completed=3), old, started) is None
+
+
+def test_all_delivery_job_types_have_live_status_stage_labels():
+    from app.delivery_job_fence import DELIVERY_JOB_TYPES
+    from app.live_status_ui import STAGES
+
+    assert DELIVERY_JOB_TYPES <= STAGES.keys()
