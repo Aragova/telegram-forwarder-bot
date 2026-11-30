@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS live_status_notification_settings (
 );
 CREATE TABLE IF NOT EXISTS live_status_rule_observations (
     rule_id BIGINT PRIMARY KEY REFERENCES routing(id) ON DELETE CASCADE,
+    -- Same representation as routing.last_sent_at; normalized in parse_time.
     last_sent_at TEXT NULL,
     faulty_count BIGINT NOT NULL
 );
@@ -35,6 +36,8 @@ CREATE TABLE IF NOT EXISTS live_status_completion_events (
 );
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_pending
     ON live_status_completion_events(id) WHERE send_status='pending';
+CREATE INDEX IF NOT EXISTS idx_live_status_completion_sending
+    ON live_status_completion_events(claimed_at) WHERE send_status='sending';
 CREATE INDEX IF NOT EXISTS idx_live_status_completion_rule
     ON live_status_completion_events(rule_id, id DESC);
 """
@@ -112,6 +115,8 @@ def _summaries(repo, conn, ids):
                 rule_id=int(rule_id), rows=chain((first,), group),
                 mode=first["mode"], compact=True,
             )
+            # The canonical builder returns a list and the summary is eager.
+            # Consume each group before advancing, without copying raw rows.
             result[int(rule_id)] = repo._summarize_rule_logical_items(items)
     return result
 
@@ -150,6 +155,7 @@ def _event_rows(conn, limit=3, offset=0):
 def read_live_status(repo):
     """Single consistent snapshot, one streamed canonical summary; no N+1."""
     with repo.connect() as conn:
+        # Transaction-local isolation: the psycopg 3 connection is reused by other callers.
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         rows = _metadata(conn)

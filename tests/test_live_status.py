@@ -73,3 +73,48 @@ def test_completed_and_notification_views_are_russian_and_safe():
     assert "Не отправлено: <b>1</b>" in view.text
     assert "failed_after_send" not in view.text
     assert "dashboard_notify:success:0" in settings_view(dict(success_enabled=True, errors_enabled=False)).rich_html
+
+
+def test_health_allows_small_clock_skew_but_not_stale_heartbeat():
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+    s = snapshot()
+    s["roles"] = [{"role": role, "last_seen_at": now + timedelta(seconds=2)}
+                  for role in ("bot", "scheduler", "worker")]
+    assert "Все сервисы на связи" in home_view(s, running=False, forwarding_active=True).text
+    s["roles"][0]["last_seen_at"] = now - timedelta(seconds=60)
+    assert "Проверьте состояние сервисов" in home_view(s, running=False, forwarding_active=True).text
+    s["roles"][0]["last_seen_at"] = now + timedelta(minutes=5)
+    assert "Проверьте состояние сервисов" in home_view(s, running=False, forwarding_active=True).text
+
+
+def test_dashboard_callback_lock_is_shared_by_message():
+    import asyncio
+    from app.ui_navigation import callback_locks
+
+    async def scenario():
+        lock = callback_locks.get(1, 2)
+        assert lock is callback_locks.get(1, 2)
+        async with lock:
+            assert callback_locks.get(1, 2).locked()
+            assert not callback_locks.get(1, 3).locked()
+
+    asyncio.run(scenario())
+
+
+def test_classic_buttons_fall_back_when_style_is_unsupported(monkeypatch):
+    from aiogram.types import InlineKeyboardButton
+    from app import user_ui
+    from app.live_status_ui import View
+
+    def legacy_button(**kwargs):
+        if "style" in kwargs:
+            raise TypeError("style unsupported")
+        return InlineKeyboardButton(**kwargs)
+
+    monkeypatch.setattr(user_ui, "InlineKeyboardButton", legacy_button)
+    v = View()
+    v.buttons(("Правило", "rule_card:214", "primary"))
+    assert v.keyboard.inline_keyboard[0][0].callback_data == "rule_card:214"
+    assert 'style="primary"' in v.rich_html

@@ -5,10 +5,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardMarkup
 
 from app.live_status_repository import parse_time
 from app.repository_models import USER_TZ
+from app.user_ui import build_button
 
 STATE_LABELS = {
     "waiting": "🟢 Ожидает публикации", "processing": "⚡ В работе",
@@ -76,7 +77,7 @@ class View:
         row = []
         rich = []
         for label, callback, style in specs:
-            row.append(InlineKeyboardButton(text=label, callback_data=callback, style=style))
+            row.append(build_button(text=label, callback_data=callback, style=style))
             attrs = f' style="{escape(style, quote=True)}"' if style else ""
             rich.append(
                 f'<tg-button type="callback_data"{attrs} data="{escape(callback, quote=True)}">'
@@ -118,7 +119,7 @@ def home_view(snapshot, *, running, forwarding_active):
     v.line("📊 <b>ЖИВОЙ СТАТУС</b>")
     roles = {row["role"]: parse_time(row["last_seen_at"]) for row in snapshot["roles"]}
     now = datetime.now(timezone.utc)
-    healthy = all(roles.get(role) and 0 <= (now-roles[role]).total_seconds() < 15
+    healthy = all(roles.get(role) and -5 <= (now-roles[role]).total_seconds() < 15
                   for role in ("bot", "scheduler", "worker"))
     v.line("🟢 Все сервисы на связи" if healthy else "⚠️ Проверьте состояние сервисов")
     if forwarding_active is False:

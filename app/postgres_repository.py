@@ -1270,7 +1270,8 @@ class PostgresRepository(RuleFoldersRepositoryMixin, RepositoryProtocol):
 
         from app.live_status_repository import SCHEMA as live_status_schema
 
-        self.client.execute_script(init_sql + live_status_schema)
+        self.client.execute_script(init_sql)
+        self.client.execute_script(live_status_schema)
 
         with self.connect() as conn:
             with conn.cursor() as cur:
