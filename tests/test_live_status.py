@@ -1,0 +1,75 @@
+from datetime import datetime, timezone
+from html import escape
+
+from app.live_status_repository import completion_candidate, rule_state
+from app.live_status_ui import completed_view, home_view, notification_view, settings_view
+
+
+def row(**overrides):
+    return dict(id=214, mode="repost", is_active=True, rescan_owner_token=None,
+                rescan_operation=None, next_run_at="2026-11-30T15:15:00+00:00",
+                last_sent_at="2026-11-30T14:00:00+00:00", created_date="2026-01-01",
+                source_id="-1001", target_id="-1002", source_title="<A>&",
+                target_title="B", source_thread_id=12, target_thread_id=None,
+                active_job=False, stage=None, has_pending=False, has_processing=False,
+                faulty_count=0, uncertain=False, advertising_pause=False) | overrides
+
+
+def summary(**overrides):
+    return dict(total=10, completed=10, pending=0, processing=0, faulty=0) | overrides
+
+
+def snapshot(*rows):
+    return dict(rules=list(rows), counts={}, events=[], roles=[],
+                read_at=datetime.now(timezone.utc))
+
+
+def test_completion_requires_nonempty_confirmed_drained_queue():
+    assert rule_state(row(), summary()) == "completed"
+    assert rule_state(row(), summary(total=0, completed=0)) == "empty"
+    assert rule_state(row(is_active=False), summary()) == "paused"
+    assert rule_state(row(rescan_owner_token="scan"), summary()) == "rescan"
+    assert rule_state(row(rescan_operation={"phase": "retry"}), summary()) == "rescan"
+    assert rule_state(row(active_job=True), summary()) == "processing"
+    assert rule_state(row(has_pending=True), summary()) == "waiting"
+    assert rule_state(row(uncertain=True), summary()) == "uncertain"
+    assert rule_state(row(faulty_count=1), summary(completed=9, faulty=1)) == "errors"
+
+
+def test_old_terminal_queue_is_not_notified_on_deploy():
+    started = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
+    assert not completion_candidate(row(), None, started)
+    old = {"last_sent_at": row()["last_sent_at"], "faulty_count": 0}
+    assert not completion_candidate(row(), old, started)
+    assert completion_candidate(row(last_sent_at="2026-11-30T15:01:00+00:00"), old, started)
+    assert completion_candidate(row(faulty_count=1), old, started)
+    assert not completion_candidate(row(faulty_count=1, uncertain=True), old, started)
+    assert not completion_candidate(row(faulty_count=1, active_job=True), old, started)
+    assert not completion_candidate(row(faulty_count=1, rescan_owner_token="scan"), old, started)
+
+
+def test_rich_and_classic_callbacks_match_and_escape_routes():
+    r = row(has_pending=True, state="waiting", summary=summary(completed=7, pending=3))
+    v = home_view(snapshot(r), running=False, forwarding_active=True)
+    assert escape("<A>&") in v.rich_html
+    assert "тема 12" in v.rich_html
+    assert "<tg-button-row" in v.rich_html
+    callbacks = {b.callback_data for line in v.keyboard.inline_keyboard for b in line}
+    assert "rule_card:214" in callbacks
+    assert "dashboard_resume" in callbacks
+    assert "dashboard_stop" not in callbacks
+    for b in v.footer.inline_keyboard:
+        assert all(x.callback_data in callbacks for x in b)
+
+
+def test_completed_and_notification_views_are_russian_and_safe():
+    r = row(state="completed", summary=summary())
+    assert "10 из 10" in completed_view(snapshot(r), 0).text
+    event = dict(id=1, rule_id=214, kind="errors", created_at=datetime.now(timezone.utc),
+                 payload=dict(source="<A>&", target="B", source_thread=12, target_thread=None,
+                              total=10, completed=9, faulty=1))
+    view = notification_view(event)
+    assert escape("<A>&") in view.text
+    assert "Не отправлено: <b>1</b>" in view.text
+    assert "failed_after_send" not in view.text
+    assert "dashboard_notify:success:0" in settings_view(dict(success_enabled=True, errors_enabled=False)).rich_html
