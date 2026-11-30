@@ -9,6 +9,7 @@ import re
 import stat
 import tempfile
 import time
+from weakref import WeakMethod
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -485,10 +486,21 @@ _native_iterators = contextvars.ContextVar("native_video_iterators", default=Non
 
 
 class NativeVideoIteratorOwner:
-    """Mixin for the production Telethon client, scoped to native video reads."""
+    """Protect Telethon iterator ownership, including internal EOF close."""
 
     def _iter_download(self, *args, **kwargs):
         stream = super()._iter_download(*args, **kwargs)
+        # Telethon also calls self.close() *inside* anext() at EOF. Guard
+        # that call before applying any idle deadline around the iterator.
+        # A weak bound method avoids a stream -> closure -> stream cycle.
+        original_close = WeakMethod(stream.close)
+
+        async def close_owned():
+            close = original_close()
+            if close is not None:
+                await _await_owned(asyncio.ensure_future(close()))
+
+        stream.close = close_owned
         scope = _native_iterators.get()
         if scope is not None and scope[0] is self and scope[1] is asyncio.current_task():
             scope[2].append(stream)

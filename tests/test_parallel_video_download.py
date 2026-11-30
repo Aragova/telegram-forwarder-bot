@@ -1193,3 +1193,57 @@ def test_slow_iterator_close_never_cancels_sender_return(monkeypatch, caplog):
 
     monkeypatch.setattr(module, "ITERATOR_CLOSE_WARN_SEC", 0.01)
     asyncio.run(scenario())
+
+
+def test_internal_telethon_eof_close_survives_idle_timeout(monkeypatch):
+    from telethon.client.downloads import _DirectDownloadIter
+
+    async def scenario():
+        locked = asyncio.Lock()
+        await locked.acquire()
+        entered = asyncio.Event()
+        sender = object()
+        returned = []
+
+        class FakeBase:
+            async def _return_exported_sender(self, exported):
+                entered.set()
+                async with locked:
+                    returned.append(exported)
+
+            def _iter_download(self, *args, **kwargs):
+                stream = object.__new__(_DirectDownloadIter)
+                stream.client = self
+                stream._sender = sender
+                stream._exported = True
+                stream.buffer = []
+                stream.request = SimpleNamespace(limit=module.CHUNK_BYTES)
+                stream._request = AsyncMock(return_value=b"short final chunk")
+                return stream
+
+        class Client(module.NativeVideoIteratorOwner, FakeBase):
+            pass
+
+        stream = Client()._iter_download()
+
+        async def read():
+            async with asyncio.timeout(0.02):
+                # Real Telethon EOF path calls stream.close() internally.
+                await stream._load_next_chunk()
+
+        task = asyncio.create_task(read())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert stream._sender is sender
+        finally:
+            locked.release()
+        with pytest.raises(TimeoutError):
+            await task
+        assert returned == [sender]
+        assert stream._sender is None
+        await stream.close()
+        assert returned == [sender]
+
+    asyncio.run(scenario())
