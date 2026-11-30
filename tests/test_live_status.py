@@ -320,7 +320,7 @@ def test_dashboard_worker_recovers_after_transient_refresh_failure():
                 and n.name == "dashboard_worker")
 
     async def scenario():
-        tasks = {1: asyncio.current_task()}
+        tasks = {}
         lock = asyncio.Lock()
         view = AsyncMock(side_effect=[OSError("temporary database failure"), object()])
         edit = AsyncMock(return_value="gone")
@@ -333,7 +333,9 @@ def test_dashboard_worker_recovers_after_transient_refresh_failure():
               "edit_result_status": lambda result: result, "logger": logger}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "bot.py", "exec"), ns)
         message = SimpleNamespace(chat=SimpleNamespace(id=1), message_id=2)
-        await asyncio.wait_for(ns["dashboard_worker"](1, message), timeout=1)
+        task = asyncio.create_task(ns["dashboard_worker"](1, message))
+        tasks[1] = task
+        await asyncio.wait_for(task, timeout=1)
         assert view.await_count == 2 and edit.await_count == 1
         assert logger.exception.call_count == 1
         assert tasks == {}
