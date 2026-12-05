@@ -37,6 +37,8 @@ class Settings:
     data_read_backend: str = os.getenv("DATA_READ_BACKEND", "postgres").strip().lower()
 
     # --- параметры видеоредактора ---
+    # Explicit canary opt-in; legacy remains the default. No DB/UI changes.
+    video_onepass_enabled: bool = os.getenv("VIDEO_ONEPASS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
     video_emoji_validation_chat_id: str = os.getenv("VIDEO_EMOJI_VALIDATION_CHAT_ID", "").strip()
     intro_duration: int = int(os.getenv("INTRO_DURATION", "2") or 2)
     max_video_duration: int = int(os.getenv("MAX_VIDEO_DURATION", "120") or 120)
