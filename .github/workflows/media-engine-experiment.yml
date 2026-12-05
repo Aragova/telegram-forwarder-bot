@@ -1,0 +1,163 @@
+name: Isolated media engine benchmark
+on:
+  push:
+    branches: [experiment/media-engine-benchmark-20261205]
+    paths: ['.github/workflows/media-engine-experiment.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libavformat-dev libavcodec-dev libavutil-dev g++ pkg-config time
+          python -m pip install --only-binary=:all: --no-binary=pyaes --no-deps --require-hashes -r .github/requirements/python-ci.lock
+          ffmpeg -version
+          lscpu
+          free -m
+      - name: Compare actual editor, one-pass CLI and native metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/media-bench"
+          cd "$RUNNER_TEMP/media-bench"
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          export TEMP_DIR="$RUNNER_TEMP/media-bench/temp"
+          export INTROS_DIR="$RUNNER_TEMP/media-bench/intros"
+          cat > probe.cpp <<'CPP'
+          extern "C" {
+          #include <libavformat/avformat.h>
+          }
+          extern "C" int dimensions(const char* path, int* width, int* height) {
+              AVFormatContext* context = nullptr;
+              if (avformat_open_input(&context, path, nullptr, nullptr) < 0) return -1;
+              int result = avformat_find_stream_info(context, nullptr);
+              if (result >= 0) {
+                  int stream = av_find_best_stream(context, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+                  if (stream < 0) result = stream;
+                  else {
+                      *width = context->streams[stream]->codecpar->width;
+                      *height = context->streams[stream]->codecpar->height;
+                      result = 0;
+                  }
+              }
+              avformat_close_input(&context);
+              return result;
+          }
+          CPP
+          g++ -O2 -shared -fPIC probe.cpp -o probe.so $(pkg-config --cflags --libs libavformat libavcodec libavutil)
+          cat > run_case.py <<'PY'
+          import asyncio
+          import sys
+          import subprocess
+          from app.video_processor import VideoProcessor
+          mode, src, intro, out = sys.argv[1:]
+          if mode == "current":
+              async def main():
+                  p = VideoProcessor(bot=object())
+                  p.min_free_space_gb = 0
+                  info = await p.get_video_info(src, use_cache=False)
+                  profile = p._get_processing_profile(info)
+                  cut = out + ".cut.mp4"
+                  assert await p.cut_video_accurate(src, cut, 1, 6, info, profile)
+                  normalized_intro = await p.create_intro_matching_video(intro, profile, 2)
+                  assert normalized_intro
+                  assert await p.concat_videos_safe(normalized_intro, cut, out, profile, False, expected_duration=8)
+              asyncio.run(main())
+          else:
+              filters = ("[0:v]trim=duration=2,setpts=PTS-STARTPTS,scale=1280:720:force_original_aspect_ratio=decrease,"
+                         "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[i];"
+                         "[1:v]trim=start=1:duration=6,setpts=PTS-STARTPTS,scale=1280:720:force_original_aspect_ratio=decrease,"
+                         "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[m];"
+                         "[i][m]concat=n=2:v=1:a=0[v]")
+              subprocess.run(["ffmpeg","-v","error","-y","-i",intro,"-i",src,"-filter_complex",filters,
+                              "-map","[v]","-r","30","-fps_mode","cfr","-c:v","libx264","-preset","veryfast",
+                              "-crf","26","-an","-movflags","+faststart",out],check=True)
+          PY
+          cat > bench.py <<'PY'
+          import ctypes, json, statistics, subprocess, time, os
+          from pathlib import Path
+          def run(args):
+              subprocess.run(args, check=True, timeout=180)
+          def capture(args):
+              return subprocess.check_output(args, text=True, timeout=60)
+          def source(path, size, seconds):
+              run(["ffmpeg","-v","error","-y","-f","lavfi","-i",f"testsrc2=size={size}:rate=30:duration={seconds}",
+                   "-c:v","libx264","-preset","veryfast","-threads","4","-pix_fmt","yuv420p",path])
+          def validate(path):
+              data=json.loads(capture(["ffprobe","-v","error","-show_streams","-show_format","-of","json",path]))
+              v=[x for x in data["streams"] if x["codec_type"]=="video"][0]
+              assert (v["width"],v["height"],v["avg_frame_rate"],v["pix_fmt"])==(1280,720,"30/1","yuv420p"),v
+              assert abs(float(data["format"]["duration"])-8)<0.2,data["format"]
+              assert not any(x["codec_type"]=="audio" for x in data["streams"])
+              run(["ffmpeg","-v","error","-xerror","-i",path,"-f","null","-"])
+          source("intro.mp4","640x360",2)
+          records=[]
+          for size in ["1280x720","1920x1080"]:
+              src=size+".mp4"
+              source(src,size,9)
+              for repeat in range(3):
+                  for mode in (["current","onepass"] if repeat%2==0 else ["onepass","current"]):
+                      out=f"{size}-{mode}-{repeat}.mp4"
+                      before=time.monotonic()
+                      run(["/usr/bin/time","-f","%e %U %S %M","-o",out+".time","python","run_case.py",mode,src,"intro.mp4",out])
+                      elapsed=time.monotonic()-before
+                      wall,user,sys,rss=map(float,Path(out+".time").read_text().split())
+                      validate(out)
+                      record=dict(size=size,mode=mode,repeat=repeat,elapsed_s=round(elapsed,3),cpu_s=round(user+sys,3),max_process_rss_kib=rss,bytes=Path(out).stat().st_size)
+                      print("BENCH",json.dumps(record),flush=True)
+                      records.append(record)
+          lib=ctypes.CDLL(str(Path("probe.so").resolve()))
+          lib.dimensions.argtypes=[ctypes.c_char_p,ctypes.POINTER(ctypes.c_int),ctypes.POINTER(ctypes.c_int)]
+          lib.dimensions.restype=ctypes.c_int
+          probe=[]
+          for repeat in range(10):
+              for mode in (["ffprobe","native"] if repeat%2==0 else ["native","ffprobe"]):
+                  t=time.perf_counter()
+                  if mode=="native":
+                      w,h=ctypes.c_int(),ctypes.c_int()
+                      assert lib.dimensions(b"1920x1080.mp4",ctypes.byref(w),ctypes.byref(h))==0
+                      value=(w.value,h.value)
+                  else:
+                      raw=capture(["ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=width,height","-of","csv=p=0","1920x1080.mp4"])
+                      value=tuple(map(int,raw.strip().split(",")))
+                  assert value==(1920,1080),value
+                  probe.append(dict(mode=mode,ms=(time.perf_counter()-t)*1000))
+          summary=[]
+          for size in ["1280x720","1920x1080"]:
+              for mode in ["current","onepass"]:
+                  rows=[r for r in records if r["size"]==size and r["mode"]==mode]
+                  summary.append(dict(size=size,mode=mode,**{k:round(statistics.median(r[k] for r in rows),3) for k in ["elapsed_s","cpu_s","max_process_rss_kib","bytes"]}))
+          report=dict(records=records,summary=summary,probe=probe,probe_median_ms={m:statistics.median(r["ms"] for r in probe if r["mode"]==m) for m in ["ffprobe","native"]})
+          Path("results.json").write_text(json.dumps(report,indent=2))
+          print("BENCH_SUMMARY",json.dumps(report["summary"]),flush=True)
+          print("PROBE_MEDIAN_MS",json.dumps(report["probe_median_ms"]),flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("### Synthetic silent video benchmark\n\n")
+              f.write("| Resolution | Route | Median seconds | CPU seconds | Max individual process RSS KiB | Bytes |\n|---|---|---:|---:|---:|---:|\n")
+              for r in summary:
+                  f.write(f"| {r['size']} | {r['mode']} | {r['elapsed_s']} | {r['cpu_s']} | {r['max_process_rss_kib']} | {r['bytes']} |\n")
+              f.write("\nNative probe vs ffprobe (median ms): "+json.dumps(report["probe_median_ms"])+"\n")
+              f.write("\nNative prototype measures metadata only, not encoding. RSS is not aggregate concurrent memory; synthetic input is not production.\n")
+          PY
+          python bench.py
+      - name: Existing editor regression tests
+        if: always()
+        run: |
+          pytest -q tests/test_video_fps_contract.py tests/test_video_ffmpeg_cancellation.py
+      - name: Save benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: media-engine-benchmark
+          path: ${{ runner.temp }}/media-bench/results.json
+          if-no-files-found: warn
