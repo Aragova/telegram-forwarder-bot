@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from .telethon_authoritative_resolver import TelethonAuthoritativeMessageResolver, TelethonSendOutcome
 from .config import settings as config
 from .video_clip_duration import calculate_center_clip_window
+from .video_onepass import try_onepass_video_intro
 from aiogram import Bot
 from aiogram.exceptions import TelegramEntityTooLarge, TelegramRetryAfter
 from .bot_api_session import create_bot_api_session
@@ -2028,8 +2029,35 @@ class VideoProcessor:
             trim_applied = False
             clip_window = calculate_center_clip_window(source_duration, requested_clip)
 
+            # Keep the existing editor as the default and fallback. The new
+            # route is only attempted before publication and for supported media.
+            onepass = None
+            if getattr(config, "video_onepass_enabled", False) and add_intro:
+                candidate_intro = intro_name_vertical if profile.get("is_vertical") else intro_name_horizontal
+                if candidate_intro:
+                    onepass = await try_onepass_video_intro(
+                        self, input_path=input_path, clipped_path=clipped_main_path,
+                        output_path=final_output, source_info=video_info,
+                        profile=profile, clip_window=clip_window,
+                        intro_path=os.path.join(self.intros_dir, candidate_intro),
+                        stage_logger=stage_logger,
+                    )
+                    if onepass is None:
+                        logger.info("VIDEO_ONEPASS_FALLBACK | action=legacy_editor")
+
             # CUT
-            if clip_window.should_cut:
+            if onepass is not None:
+                trim_applied = bool(clip_window.should_cut)
+                main_cut_duration = onepass["main_cut_duration"]
+                if trim_applied:
+                    self._stage_completed(stage_logger, "trim", {
+                        "mode": "onepass", "final_duration": onepass["main_duration"],
+                    })
+                self._stage_completed(stage_logger, "normalize", {
+                    "mode": "onepass", "target_width": profile["target_width"],
+                    "target_height": profile["target_height"], "target_fps": profile["target_fps"],
+                })
+            elif clip_window.should_cut:
                 main_cut_duration = float(clip_window.duration)
                 trim_applied = True
                 start_time = float(clip_window.start_time)
@@ -2191,11 +2219,12 @@ class VideoProcessor:
 
                         return False
 
-            clipped_info = await self.get_video_info(clipped_main_path)
-            if not clipped_info:
-                self._stage_failed(stage_logger, "probe", error_text="Не удалось проверить обработанное видео")
-                return False
-            logger.info(f"   📦 Размер: {clipped_info['file_size'] / (1024 * 1024):.1f} MB")
+            if onepass is None:
+                clipped_info = await self.get_video_info(clipped_main_path)
+                if not clipped_info:
+                    self._stage_failed(stage_logger, "probe", error_text="Не удалось проверить обработанное видео")
+                    return False
+                logger.info(f"   📦 Размер: {clipped_info['file_size'] / (1024 * 1024):.1f} MB")
 
             # INTRO
             intro_created = False
@@ -2214,7 +2243,13 @@ class VideoProcessor:
                 selected_intro_item = intro_item_horizontal
                 logger.info("🎬 Обнаружено горизонтальное видео -> выбираю горизонтальную заставку")
 
-            if add_intro and selected_intro_name:
+            if onepass is not None:
+                intro_created = True
+                intro_info = onepass["intro_info"]
+                self._stage_completed(stage_logger, "intro", {
+                    "intro_name": selected_intro_name, "mode": "onepass",
+                })
+            elif add_intro and selected_intro_name:
                 intro_source_path = os.path.join(self.intros_dir, selected_intro_name)
 
                 if os.path.isfile(intro_source_path):
@@ -2280,7 +2315,11 @@ class VideoProcessor:
                 logger.info("ℹ️ Заставка включена, но подходящий файл для текущей ориентации не выбран")
 
             # CONCAT
-            if intro_created and os.path.isfile(intro_processed_path) and intro_info:
+            if onepass is not None:
+                self._stage_completed(stage_logger, "concat", {
+                    "with_intro": True, "mode": "onepass", "output_path": final_output,
+                })
+            elif intro_created and os.path.isfile(intro_processed_path) and intro_info:
                 logger.info("🔗 [5/8] Склейка видео...")
 
                 self._stage_started(
