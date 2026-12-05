@@ -1,0 +1,78 @@
+name: Media Engine Stage 2 - isolated load tests
+on:
+  push:
+    branches: [experiment/media-engine-stage2-20261205]
+    paths: ['.github/workflows/media-engine-stage2.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        case: [h264-hd-2m, h264-fhd-30m-large, hevc-5m, vp9-15m, av1-2m, vertical-audio, parallel]
+    env:
+      CASE: ${{ matrix.case }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install isolated dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libavformat-dev libavcodec-dev libavutil-dev libavfilter-dev g++ pkg-config
+          python -m pip install --only-binary=:all: --no-binary=pyaes --no-deps --require-hashes -r .github/requirements/python-ci.lock
+          ffmpeg -version
+          lscpu
+          free -m
+          df -h "$RUNNER_TEMP"
+      - name: Compile native C++ executable
+        run: |
+          mkdir -p "$RUNNER_TEMP/media-stage2"
+          g++ -std=c++17 -O2 -Wall -Wextra experiments/media_engine_v2/native.cpp -o "$RUNNER_TEMP/media-stage2/native" $(pkg-config --cflags --libs libavformat libavcodec libavutil libavfilter)
+      - name: Apply cgroup v2 resource limit and benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          CG="/sys/fs/cgroup/vimi-media-stage2-$$"
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo mkdir "$CG"
+          printf '%s\n' 3984588800 | sudo tee "$CG/memory.max"
+          printf '%s\n' 0 | sudo tee "$CG/memory.swap.max"
+          printf '%s\n' '400000 100000' | sudo tee "$CG/cpu.max"
+          sudo sh -c 'printf "%s\n" "$1" > "$2/cgroup.procs"' sh "$$" "$CG"
+          export BENCH_CGROUP="$CG"
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          export TEMP_DIR="$RUNNER_TEMP/media-stage2/temp"
+          export INTROS_DIR="$RUNNER_TEMP/media-stage2/intros"
+          cd "$RUNNER_TEMP/media-stage2"
+          python "$GITHUB_WORKSPACE/experiments/media_engine_v2/benchmark.py" "$CASE"
+      - name: Save per-case report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage2-${{ matrix.case }}
+          path: ${{ runner.temp }}/media-stage2/results.json
+          if-no-files-found: warn
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run existing video editor contract and cancellation tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install --only-binary=:all: --no-binary=pyaes --no-deps --require-hashes -r .github/requirements/python-ci.lock
+          pytest -q tests/test_video_fps_contract.py tests/test_video_ffmpeg_cancellation.py
