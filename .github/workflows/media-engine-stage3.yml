@@ -28,11 +28,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg libavformat-dev libavcodec-dev libavutil-dev libavfilter-dev g++ pkg-config
           python -m pip install --only-binary=:all: --no-binary=pyaes --no-deps --require-hashes -r .github/requirements/python-ci.lock
-          python -m pip install --only-binary=:all: --no-deps av==14.4.0
-          python -c 'import av; print("PyAV",av.__version__,av.library_versions)'
           ffmpeg -version
           lscpu
           free -m
+      - name: Install optional PyAV benchmark dependency
+        if: matrix.case == 'hd' || matrix.case == 'parallel'
+        continue-on-error: true
+        run: |
+          python -m pip install --only-binary=:all: --no-deps av==14.2.0
+          python -c 'import av; print("PyAV",av.__version__,av.library_versions)'
       - name: Compile C++ prototype
         run: |
           set -euo pipefail
