@@ -1,0 +1,86 @@
+name: Media Engine Stage 3 - parity and performance
+on:
+  push:
+    branches: [experiment/media-engine-stage3-20261205]
+    paths: ['.github/workflows/media-engine-stage3.yml', 'experiments/media_engine_v3/**']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        case: [hd, vertical-audio, fhd-audio, parallel, stress, sanitizers]
+    env:
+      CASE: ${{ matrix.case }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install isolated dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libavformat-dev libavcodec-dev libavutil-dev libavfilter-dev g++ pkg-config
+          python -m pip install --only-binary=:all: --no-binary=pyaes --no-deps --require-hashes -r .github/requirements/python-ci.lock
+          python -m pip install --only-binary=:all: --no-deps av==14.4.0
+          python -c 'import av; print("PyAV",av.__version__,av.library_versions)'
+          ffmpeg -version
+          lscpu
+          free -m
+      - name: Compile C++ prototype
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/media-stage3"
+          flags=(-O2)
+          if [ "$CASE" = sanitizers ]; then
+            flags=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie)
+          fi
+          g++ -std=c++17 -Wall -Wextra -Werror "${flags[@]}" experiments/media_engine_v3/native.cpp -o "$RUNNER_TEMP/media-stage3/native" $(pkg-config --cflags --libs libavformat libavcodec libavutil libavfilter)
+      - name: Run resource-constrained experiment
+        shell: bash
+        run: |
+          set -euo pipefail
+          CG="/sys/fs/cgroup/vimi-media-stage3-$$"
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo mkdir "$CG"
+          printf '%s\n' 3984588800 | sudo tee "$CG/memory.max"
+          printf '%s\n' 0 | sudo tee "$CG/memory.swap.max"
+          printf '%s\n' '400000 100000' | sudo tee "$CG/cpu.max"
+          sudo sh -c 'printf "%s\n" "$1" > "$2/cgroup.procs"' sh "$$" "$CG"
+          export BENCH_CGROUP="$CG"
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          export TEMP_DIR="$RUNNER_TEMP/media-stage3/temp"
+          export INTROS_DIR="$RUNNER_TEMP/media-stage3/intros"
+          export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1"
+          export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
+          cd "$RUNNER_TEMP/media-stage3"
+          python "$GITHUB_WORKSPACE/experiments/media_engine_v3/benchmark.py" "$CASE"
+      - name: Save per-case report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3-${{ matrix.case }}
+          path: ${{ runner.temp }}/media-stage3/results.json
+          if-no-files-found: warn
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Existing video editor regression and cancellation tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install --only-binary=:all: --no-binary=pyaes --no-deps --require-hashes -r .github/requirements/python-ci.lock
+          pytest -q tests/test_video_fps_contract.py tests/test_video_ffmpeg_cancellation.py
