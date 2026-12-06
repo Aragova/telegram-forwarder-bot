@@ -788,3 +788,36 @@ def test_intro_recovery_cannot_publish_plain_video_on_budget_exhaustion(
             assert artifact["duration"] == pytest.approx(3, abs=0.15)
 
     asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("target_channels,expected_legacy", [(2, False), (6, True)])
+def test_multichannel_source_respects_configured_output_layout(
+    tmp_path, processor, monkeypatch, target_channels, expected_legacy,
+):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
+    fixture_video(source, duration=3, audio=True, channels=6)
+    fixture_video(intro, duration=2)
+    monkeypatch.setattr(processor, "target_channels", target_channels)
+    calls = []
+    real_concat = processor.concat_videos_safe
+
+    async def track(*args, **kwargs):
+        calls.append(True)
+        return await real_concat(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "concat_videos_safe", track)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=True,
+            intro_name_horizontal=intro.name, clip_duration_seconds=10,
+        )
+        assert artifact and artifact["has_intro"]
+        assert calls == ([True] if expected_legacy else [])
+        assert artifact["duration"] == pytest.approx(5, abs=0.15)
+        result = await processor.get_video_info(artifact["processed_video_path"], use_cache=False)
+        assert result["audio_channels"] == target_channels
+        assert source.is_file() and intro.is_file()
+
+    asyncio.run(run())
