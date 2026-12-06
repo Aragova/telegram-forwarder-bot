@@ -68,10 +68,20 @@ async def try_onepass_video_intro(
 
     fast_cut_state is owned by the caller. A completed packet-copy attempt
     (including failure) is reused by legacy, never executed a second time.
+    A direct encode uses the same legacy encoder and has a single attempt;
+    the caller must stop rather than rerun it if that attempt fails.
     """
     succeeded = False
     preserve_cut = False
+    direct_encode_attempted = False
     active_stages = []
+
+    def reject_render(reason):
+        if direct_encode_attempted:
+            logger.warning("VIDEO_ONEPASS_FAILED | reason=%s | action=stop_direct_encode", reason)
+            return None
+        return _fallback(reason)
+
     try:
         if not _simple_streams(source_info):
             return _fallback("ambiguous_source_streams_or_duration")
@@ -96,7 +106,9 @@ async def try_onepass_video_intro(
                     return _fallback("ambiguous_intro_streams_or_duration")
                 if intro.get("rotate_filter"):
                     return _fallback("intro_rotation_not_qualified")
-                intro_duration = float(intro["video_duration"] if _positive(intro.get("video_duration")) else intro["duration"])
+                if not _positive(intro.get("video_duration")):
+                    return _fallback("intro_video_duration_unknown")
+                intro_duration = float(intro["video_duration"])
             if not _positive(intro_duration):
                 return _fallback("invalid_intro_duration")
             # Match the prepared CFR intro's frame boundary, not the input
@@ -118,6 +130,10 @@ async def try_onepass_video_intro(
         if clip_window.should_cut:
             requested_duration = float(clip_window.duration)
             start = float(clip_window.start_time)
+            # Record failure before awaiting: an ordinary exception must not
+            # cause legacy to retry the same packet-copy operation.
+            if fast_cut_state is not None:
+                fast_cut_state["outcome"] = (False, start, 0)
             outcome = await processor.cut_video_fast(
                 input_path, clipped_path, start, requested_duration,
                 stage_logger=stage_logger,
@@ -161,7 +177,11 @@ async def try_onepass_video_intro(
         audio = bool(source_info["has_audio"])
         if not intro_path:
             # Already one encoder pass in legacy. Reuse its exact command and
-            # audio policy, but write directly to the final artifact.
+            # audio policy, but write directly to the final artifact. Once
+            # started, legacy must not retry the same expensive encoder.
+            direct_encode_attempted = True
+            if fast_cut_state is not None:
+                fast_cut_state["direct_encode_attempted"] = True
             if seek is not None:
                 ok = await processor.cut_video_accurate(
                     input_path, output_path, seek, requested_duration,
@@ -225,7 +245,7 @@ async def try_onepass_video_intro(
                 total_duration_estimate=expected, stage_logger=stage_logger,
             )
         if not ok:
-            return _fallback("render_failed")
+            return reject_render("render_failed")
 
         result = await processor.get_video_info(output_path, use_cache=False)
         if (
@@ -240,7 +260,7 @@ async def try_onepass_video_intro(
             or abs(float(result["duration"]) - expected) > max(0.15, 2 / fps)
         ):
             logger.warning("VIDEO_ONEPASS_VALIDATION_FAILED | expected_duration=%s", expected)
-            return _fallback("output_contract")
+            return reject_render("output_contract")
         succeeded = True
         logger.info("VIDEO_ONEPASS_OK | duration=%s | size=%s | intro=%s", result["duration"], result["file_size"], bool(intro_path))
         return {
@@ -249,13 +269,19 @@ async def try_onepass_video_intro(
             "main_duration": main_duration,
         }
     except Exception:
-        logger.warning("VIDEO_ONEPASS_FAILED | action=legacy_fallback", exc_info=True)
+        logger.warning(
+            "VIDEO_ONEPASS_FAILED | action=%s",
+            "stop_direct_encode" if direct_encode_attempted else "legacy_fallback",
+            exc_info=True,
+        )
         return None
     finally:
         if not succeeded:
             for stage in active_stages:
                 processor._stage_failed(
-                    stage_logger, stage, error_text="Переход на резервный видеоредактор",
+                    stage_logger, stage,
+                    error_text=("Однопроходная обработка не завершена" if direct_encode_attempted
+                                else "Переход на резервный видеоредактор"),
                     extra={"mode": "onepass"},
                 )
             paths = [output_path] if preserve_cut else [clipped_path, output_path]
