@@ -753,6 +753,7 @@ class VideoProcessor:
                 'stream_count': len(info.get('streams', [])),
                 # Preserve raw probe timestamps: missing or nonzero origins
                 # must not be silently treated as aligned by the one-pass route.
+                'video_duration': video_stream.get('duration'),
                 'video_start_time': video_stream.get('start_time'),
                 'audio_start_time': audio_stream.get('start_time') if audio_stream else None,
             }
@@ -2033,21 +2034,23 @@ class VideoProcessor:
             trim_applied = False
             clip_window = calculate_center_clip_window(source_duration, requested_clip)
 
-            # Keep the existing editor as the default and fallback. The new
-            # route is only attempted before publication and for supported media.
+            # The opt-in planner accepts an optional intro and reuses the
+            # original profile and fast-cut outcome on fallback.
             onepass = None
-            if config.video_onepass_enabled and add_intro:
+            fast_cut_state = {}
+            if config.video_onepass_enabled:
                 candidate_intro = intro_name_vertical if profile.get("is_vertical") else intro_name_horizontal
-                if candidate_intro:
-                    onepass = await try_onepass_video_intro(
-                        self, input_path=input_path, clipped_path=clipped_main_path,
-                        output_path=final_output, source_info=video_info,
-                        profile=profile, clip_window=clip_window,
-                        intro_path=os.path.join(self.intros_dir, candidate_intro),
-                        stage_logger=stage_logger,
-                    )
-                    if onepass is None:
-                        logger.info("VIDEO_ONEPASS_FALLBACK | action=legacy_editor")
+                candidate_path = os.path.join(self.intros_dir, candidate_intro) if add_intro and candidate_intro else None
+                if add_intro and not candidate_path:
+                    logger.info("VIDEO_ONEPASS_PLAN | reason=no_intro_for_orientation")
+                onepass = await try_onepass_video_intro(
+                    self, input_path=input_path, clipped_path=clipped_main_path,
+                    output_path=final_output, source_info=video_info,
+                    profile=profile, clip_window=clip_window,
+                    intro_path=candidate_path,
+                    intro_duration_hint=config.intro_duration,
+                    stage_logger=stage_logger, fast_cut_state=fast_cut_state,
+                )
 
             # CUT
             if onepass is not None:
@@ -2076,7 +2079,11 @@ class VideoProcessor:
                         "mode": "fast_then_accurate_fallback",
                     },
                 )
-                success, exact_start, exact_duration = await self.cut_video_fast(input_path, clipped_main_path, start_time, main_cut_duration, stage_logger=stage_logger)
+                if "outcome" in fast_cut_state:
+                    success, exact_start, exact_duration = fast_cut_state["outcome"]
+                    logger.info("VIDEO_FAST_CUT_REUSED | success=%s", success)
+                else:
+                    success, exact_start, exact_duration = await self.cut_video_fast(input_path, clipped_main_path, start_time, main_cut_duration, stage_logger=stage_logger)
 
                 if success:
                     logger.info("VIDEO_CLIP_CUT_OK | start=%s | duration=%s", exact_start, exact_duration)
@@ -2248,11 +2255,12 @@ class VideoProcessor:
                 logger.info("🎬 Обнаружено горизонтальное видео -> выбираю горизонтальную заставку")
 
             if onepass is not None:
-                intro_created = True
                 intro_info = onepass["intro_info"]
-                self._stage_completed(stage_logger, "intro", {
-                    "intro_name": selected_intro_name, "mode": "onepass",
-                })
+                intro_created = intro_info is not None
+                if intro_created:
+                    self._stage_completed(stage_logger, "intro", {
+                        "intro_name": selected_intro_name, "mode": "onepass",
+                    })
             elif add_intro and selected_intro_name:
                 intro_source_path = os.path.join(self.intros_dir, selected_intro_name)
 
@@ -2321,7 +2329,9 @@ class VideoProcessor:
             # CONCAT
             if onepass is not None:
                 self._stage_completed(stage_logger, "concat", {
-                    "with_intro": True, "mode": "onepass", "output_path": final_output,
+                    "with_intro": intro_created,
+                    "mode": "onepass" if intro_created else "direct_without_concat",
+                    "output_path": final_output,
                 })
             elif intro_created and os.path.isfile(intro_processed_path) and intro_info:
                 logger.info("🔗 [5/8] Склейка видео...")
