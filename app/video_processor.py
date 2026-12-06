@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from .telethon_authoritative_resolver import TelethonAuthoritativeMessageResolver, TelethonSendOutcome
 from .config import settings as config
 from .video_clip_duration import calculate_center_clip_window
-from .video_onepass import try_onepass_video_intro
+from .video_onepass import remaining_render_seconds, render_deadline, try_onepass_video_intro
 from aiogram import Bot
 from aiogram.exceptions import TelegramEntityTooLarge, TelegramRetryAfter
 from .bot_api_session import create_bot_api_session
@@ -675,7 +675,9 @@ class VideoProcessor:
                 stderr=asyncio.subprocess.PIPE
             )
 
-            stdout, stderr = await communicate_safely(process)
+            stdout, stderr = await communicate_safely(
+                process, timeout_seconds=remaining_render_seconds(180),
+            )
             stderr_text = stderr.decode("utf-8", errors="ignore").strip()
 
             if process.returncode != 0:
@@ -787,6 +789,10 @@ class VideoProcessor:
         total_duration_estimate=None,
         stage_logger=None,
     ):
+        timeout = remaining_render_seconds(timeout)
+        if timeout is not None and timeout <= 0:
+            logger.warning("VIDEO_RENDER_BUDGET_EXHAUSTED | operation=%s", operation_name)
+            return False
         start_time = time.time()
         cmd = cmd.copy()
         cmd.extend(["-progress", "pipe:1", "-nostats"])
@@ -1912,6 +1918,7 @@ class VideoProcessor:
         files_to_delete = [input_path, clipped_main_path, final_output, normalized_main_path, thumbnail_path]
         sent_msg = None
         keep_outputs = False
+        deadline_token = render_deadline.set(None)
 
         try:
             bot = context.bot if hasattr(context, 'bot') else self.bot
@@ -2401,6 +2408,11 @@ class VideoProcessor:
                     },
                 )
 
+            # Only media rendering/recovery shares the canary budget. Never
+            # carry it into publication or the next invocation.
+            render_deadline.reset(deadline_token)
+            deadline_token = None
+
             # THUMBNAIL
             logger.info("🖼️ [6/8] Создание превью...")
             self._stage_started(
@@ -2579,6 +2591,8 @@ class VideoProcessor:
                 raise
             return False
         finally:
+            if deadline_token is not None:
+                render_deadline.reset(deadline_token)
             if not keep_outputs:
                 self._remove_failed_video_artifacts(
                     files_to_delete, preserve_path=input_path if input_file_path else None,
