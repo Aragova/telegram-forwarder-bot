@@ -26,7 +26,7 @@ def fixture_video(path, *, size="320x180", duration=3, audio=False, rate=30, aud
                 "-c:a", "aac", "-ac", str(channels)]
     else:
         cmd += ["-an"]
-    cmd += ["-vf", f"setsar={sar}", "-c:v", codec, "-threads", "1", "-g", "30",
+    cmd += ["-vf", f"setsar={sar}:max=10000", "-c:v", codec, "-threads", "1", "-g", "30",
             "-pix_fmt", pix_fmt, str(path)]
     subprocess.run(cmd, check=True, timeout=60, capture_output=True)
 
@@ -389,6 +389,35 @@ def test_no_intro_accurate_audio_cut_writes_final_directly(tmp_path, processor, 
         assert artifact["duration"] == pytest.approx(10, abs=0.15)
         assert calls == ["fast", "accurate"]
         assert not list(tmp_path.glob("clipped_video_*"))
+        assert source.is_file()
+
+    asyncio.run(run())
+
+
+def test_vertical_23fps_non_square_sar_no_intro(tmp_path, processor, monkeypatch):
+    source = tmp_path / "source.mp4"
+    fixture_video(source, size="180x320", rate=23, sar="405/404",
+                  audio=True, sample_rate=44100, duration=2)
+    real_run = processor.run_ffmpeg_with_progress
+    renders = []
+
+    async def track(cmd, operation, *args, **kwargs):
+        renders.append((operation, cmd[-1]))
+        return await real_run(cmd, operation, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track)
+
+    async def run():
+        before = await processor.get_video_info(str(source), use_cache=False)
+        assert before["sar"] == "405:404"
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), clip_duration_seconds=120,
+        )
+        assert artifact and not artifact["has_intro"]
+        assert renders == [("Нормализация", artifact["processed_video_path"])]
+        final = await processor.get_video_info(artifact["processed_video_path"], use_cache=False)
+        assert (final["width"], final["height"], final["fps"], final["sar"]) == (720, 1280, 23, "1:1")
+        assert int(final["audio_sample_rate"]) == 44100
         assert source.is_file()
 
     asyncio.run(run())
