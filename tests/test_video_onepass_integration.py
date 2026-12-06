@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from app.video_clip_duration import calculate_center_clip_window
-from app.video_onepass import _simple_cfr, try_onepass_video_intro
+from app.video_onepass import _aligned_audio, try_onepass_video_intro
 from app.video_processor import VideoProcessor, config
 
 pytestmark = pytest.mark.skipif(
@@ -16,18 +16,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def fixture_video(path, *, size="320x180", duration=3, audio=False, rate=30, audio_offset=0):
+def fixture_video(path, *, size="320x180", duration=3, audio=False, rate=30, audio_offset=0, sample_rate=48000, channels=2, sar="1/1", codec="libx264", pix_fmt="yuv420p"):
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
            "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={rate}:duration={duration}"]
     if audio:
         if audio_offset:
             cmd += ["-itsoffset", str(audio_offset)]
-        cmd += ["-f", "lavfi", "-i", f"sine=frequency=997:sample_rate=48000:duration={duration-audio_offset}",
-                "-c:a", "aac", "-ac", "2"]
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency=997:sample_rate={sample_rate}:duration={duration-audio_offset}",
+                "-c:a", "aac", "-ac", str(channels)]
     else:
         cmd += ["-an"]
-    cmd += ["-c:v", "libx264", "-threads", "1", "-g", str(rate),
-            "-pix_fmt", "yuv420p", str(path)]
+    cmd += ["-vf", f"setsar={sar}", "-c:v", codec, "-threads", "1", "-g", "30",
+            "-pix_fmt", pix_fmt, str(path)]
     subprocess.run(cmd, check=True, timeout=60, capture_output=True)
 
 
@@ -118,11 +118,11 @@ def test_onepass_preserves_editor_contract(tmp_path, processor, monkeypatch, cut
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("reason", ["disabled", "unsupported_fps", "render_failed", "no_intro"])
+@pytest.mark.parametrize("reason", ["disabled", "different_intro_fps", "render_failed", "no_intro"])
 def test_onepass_legacy_fallback(tmp_path, processor, monkeypatch, reason):
     source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
     fixture_video(source)
-    fixture_video(intro, size="160x90", duration=2, rate=15 if reason == "unsupported_fps" else 30)
+    fixture_video(intro, size="160x90", duration=2, rate=15 if reason == "different_intro_fps" else 30)
     calls = []
     real = processor.run_ffmpeg_with_progress
 
@@ -147,7 +147,7 @@ def test_onepass_legacy_fallback(tmp_path, processor, monkeypatch, reason):
         assert artifact
         assert artifact["has_intro"] is (reason != "no_intro")
         assert artifact["duration"] == pytest.approx(3 if reason == "no_intro" else 5, abs=0.2)
-        assert len(calls) == (1 if reason == "render_failed" else 0)
+        assert len(calls) == (1 if reason in {"render_failed", "different_intro_fps"} else 0)
         assert source.is_file() and intro.is_file()
         assert Path(artifact["processed_video_path"]).stat().st_size > 7
 
@@ -192,8 +192,8 @@ def test_onepass_rejects_unqualified_stream_origins(video_start, audio_start):
         "audio_channels": 2, "duration": 3,
         "video_start_time": video_start, "audio_start_time": audio_start,
     }
-    assert not _simple_cfr(info, 30)
-    assert _simple_cfr(dict(info, video_start_time="0", audio_start_time="0"), 30)
+    assert not _aligned_audio(info)
+    assert _aligned_audio(dict(info, video_start_time="0", audio_start_time="0"))
 
 
 def test_shifted_audio_uses_legacy_route(tmp_path, processor, monkeypatch):
@@ -218,7 +218,7 @@ def test_shifted_audio_uses_legacy_route(tmp_path, processor, monkeypatch):
     async def run():
         info = await processor.get_video_info(str(source), use_cache=False)
         assert float(info["audio_start_time"]) > 0.9
-        assert not _simple_cfr(info, 30)
+        assert not _aligned_audio(info)
         artifact = await processor.build_processed_video(
             input_file_path=str(source), add_intro=True,
             intro_name_horizontal=intro.name, clip_duration_seconds=10,
@@ -252,7 +252,7 @@ def test_audio_cut_rejects_unqualified_timestamps(tmp_path, processor, monkeypat
 
     async def run():
         info = await processor.get_video_info(str(source), use_cache=False)
-        assert _simple_cfr(info, 30)
+        assert _aligned_audio(info)
         result = await try_onepass_video_intro(
             processor, input_path=str(source), clipped_path=str(cut),
             output_path=str(output), source_info=info,
@@ -263,5 +263,132 @@ def test_audio_cut_rejects_unqualified_timestamps(tmp_path, processor, monkeypat
         assert result is None
         assert not cut.exists() and not output.exists()
         assert source.is_file() and intro.is_file() and shifted.is_file()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("with_intro", [False, True])
+@pytest.mark.parametrize("rate,sar,sample_rate,channels,codec,pix_fmt", [
+    (23, "405/404", 44100, 1, "libx264", "yuv420p"),
+    (25, "4/3", 48000, 2, "libx264", "yuv444p"),
+    (60, "1/1", 44100, 2, "libx264", "yuv420p"),
+    ("30000/1001", "4/3", 44100, 2, "mpeg4", "yuv420p"),
+])
+def test_heterogeneous_inputs(tmp_path, processor, monkeypatch, with_intro, rate, sar, sample_rate, channels, codec, pix_fmt):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
+    fixture_video(source, rate=rate, sar=sar, audio=True, sample_rate=sample_rate,
+                  channels=channels, codec=codec, pix_fmt=pix_fmt)
+    fixture_video(intro, size="160x90", duration=2, rate=15, audio=True)
+    renders = []
+    real_run = processor.run_ffmpeg_with_progress
+
+    async def track(cmd, operation, *args, **kwargs):
+        renders.append(operation)
+        return await real_run(cmd, operation, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track)
+
+    async def run():
+        info = await processor.get_video_info(str(source), use_cache=False)
+        profile = processor._get_processing_profile(info)
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=with_intro,
+            intro_name_horizontal=intro.name, clip_duration_seconds=10,
+        )
+        assert artifact and artifact["has_intro"] is with_intro
+        assert artifact["duration"] == pytest.approx(5 if with_intro else 3, abs=0.15)
+        assert renders == ["Однопроходная обработка видео" if with_intro else "Нормализация"]
+        final = await processor.get_video_info(artifact["processed_video_path"], use_cache=False)
+        assert final["sar"] == "1:1" and final["pix_fmt"] == "yuv420p"
+        assert processor._matches_target_fps(final, profile["target_fps"])
+        assert int(final["audio_sample_rate"]) == sample_rate
+        assert final["audio_channels"] == channels
+        assert final["has_audio"]
+        assert source.is_file() and intro.is_file()
+
+    asyncio.run(run())
+
+
+def test_image_intro_in_one_pass(tmp_path, processor, monkeypatch):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.png"
+    fixture_video(source, rate=25, audio=True, sample_rate=44100)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=160x90",
+         "-frames:v", "1", "-threads", "1", str(intro)],
+        check=True, timeout=30, capture_output=True,
+    )
+    monkeypatch.setattr(config, "intro_duration", 2)
+    async def forbidden(*args, **kwargs):
+        pytest.fail("image intro unexpectedly entered legacy encoder")
+    monkeypatch.setattr(processor, "create_intro_matching_video", forbidden)
+    monkeypatch.setattr(processor, "concat_videos_safe", forbidden)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=True,
+            intro_name_horizontal=intro.name, clip_duration_seconds=10,
+        )
+        assert artifact and artifact["has_intro"]
+        assert artifact["duration"] == pytest.approx(5, abs=0.15)
+        assert source.is_file() and intro.is_file()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fast_succeeds", [True, False])
+def test_fast_cut_is_not_repeated_on_fallback(tmp_path, processor, monkeypatch, fast_succeeds):
+    source, intro, shifted = tmp_path / "source.mp4", tmp_path / "intro.mp4", tmp_path / "shifted.mp4"
+    fixture_video(source, duration=12, audio=True)
+    fixture_video(intro, duration=2)
+    fixture_video(shifted, duration=10, audio=True, audio_offset=1)
+    calls = []
+
+    async def fake_fast(_src, dest, *_args, **_kwargs):
+        calls.append(True)
+        if fast_succeeds:
+            shutil.copyfile(shifted, dest)
+        return fast_succeeds, 1, 10 if fast_succeeds else 0
+
+    monkeypatch.setattr(processor, "cut_video_fast", fake_fast)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=True,
+            intro_name_horizontal=intro.name, clip_duration_seconds=10,
+        )
+        assert artifact and artifact["has_intro"] and artifact["trim_applied"]
+        assert calls == [True]
+        assert source.is_file() and intro.is_file() and shifted.is_file()
+
+    asyncio.run(run())
+
+
+def test_no_intro_accurate_audio_cut_writes_final_directly(tmp_path, processor, monkeypatch):
+    source = tmp_path / "source.mp4"
+    fixture_video(source, duration=12, audio=True, rate=25, sar="4/3", sample_rate=44100)
+    calls = []
+
+    async def failed_fast(*args, **kwargs):
+        calls.append("fast")
+        return False, 0, 0
+
+    real_accurate = processor.cut_video_accurate
+
+    async def track_accurate(*args, **kwargs):
+        calls.append("accurate")
+        return await real_accurate(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "cut_video_fast", failed_fast)
+    monkeypatch.setattr(processor, "cut_video_accurate", track_accurate)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=False, clip_duration_seconds=10,
+        )
+        assert artifact and artifact["trim_applied"] and not artifact["has_intro"]
+        assert artifact["duration"] == pytest.approx(10, abs=0.15)
+        assert calls == ["fast", "accurate"]
+        assert not list(tmp_path.glob("clipped_video_*"))
+        assert source.is_file()
 
     asyncio.run(run())
