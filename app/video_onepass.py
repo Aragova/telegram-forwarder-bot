@@ -42,11 +42,6 @@ def _aligned_audio(info):
     )
 
 
-def _simple_cfr(info, fps):
-    """Compatibility alias for tests of the original timestamp guard."""
-    return _simple_streams(info) and _aligned_audio(info)
-
-
 def _needs_normalize(processor, info, profile):
     # Exactly the existing editor's passthrough policy.
     return (
@@ -101,12 +96,12 @@ async def try_onepass_video_intro(
                     return _fallback("ambiguous_intro_streams_or_duration")
                 if intro.get("rotate_filter"):
                     return _fallback("intro_rotation_not_qualified")
-                intro_duration = float(intro.get("video_duration") or intro["duration"])
+                intro_duration = float(intro["video_duration"] if _positive(intro.get("video_duration")) else intro["duration"])
             if not _positive(intro_duration):
                 return _fallback("invalid_intro_duration")
             # Match the prepared CFR intro's frame boundary, not the input
             # container's possibly longer audio track.
-            intro_frames = max(1, math.ceil(intro_duration * fps - 1e-6))
+            intro_frames = max(1, math.ceil(intro_duration * fps - 1e-6) if image_intro else round(intro_duration * fps))
             intro_duration = intro_frames / fps
             if intro_duration > 60:
                 return _fallback("intro_duration_limit")
@@ -207,7 +202,7 @@ async def try_onepass_video_intro(
                 )
             cmd = ["ffmpeg", "-nostdin", "-xerror", "-y", "-threads", "2"]
             if image_intro:
-                cmd += ["-loop", "1"]
+                cmd += ["-loop", "1", "-framerate", str(fps), "-t", str(intro_duration)]
             cmd += ["-i", intro_path]
             if seek is not None:
                 cmd += ["-ss", str(seek)]
