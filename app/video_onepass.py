@@ -8,6 +8,15 @@ import os
 logger = logging.getLogger(__name__)
 
 
+def _zero_stream_origin(value):
+    """Fail closed for absent, invalid or shifted stream timestamps."""
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(timestamp) and abs(timestamp) <= 0.001
+
+
 def _simple_cfr(info, fps):
     """Only enable for the initial, deliberately narrow compatibility envelope."""
     return (
@@ -20,10 +29,12 @@ def _simple_cfr(info, fps):
         and info.get("fps") == fps
         and info.get("fps_avg") == fps
         and info.get("stream_count") == (2 if info.get("has_audio") else 1)
+        and _zero_stream_origin(info.get("video_start_time"))
         and (
             not info.get("has_audio")
             or (
-                str(info.get("audio_sample_rate")) == "48000"
+                _zero_stream_origin(info.get("audio_start_time"))
+                and str(info.get("audio_sample_rate")) == "48000"
                 and info.get("audio_channels") == 2
             )
         )
@@ -78,6 +89,11 @@ async def try_onepass_video_intro(
                     return None
                 main_duration = float(actual_duration)
             else:
+                # Seeking each decoded stream can introduce a new relative
+                # offset even for an initially aligned source. Keep the legacy
+                # accurate-cut path for audio until this case is qualified.
+                if source_info["has_audio"]:
+                    return None
                 seek = start
                 main_duration = requested_duration
 
@@ -108,7 +124,7 @@ async def try_onepass_video_intro(
                 f";[1:a:0]{audio_trim}asetpts=PTS-STARTPTS,"
                 f"aresample={processor.target_sample_rate},"
                 "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"adelay={delay_ms}:all=1[a]"
+                f"adelay={delay_ms}|{delay_ms}[a]"
             )
         cmd = ["ffmpeg", "-nostdin", "-xerror", "-y", "-threads", "2", "-i", intro_path]
         if seek is not None:
@@ -127,7 +143,8 @@ async def try_onepass_video_intro(
         expected = main_duration + intro_duration
         logger.info("VIDEO_ONEPASS_START | expected_duration=%s | trimmed=%s", expected, clip_window.should_cut)
         ok = await processor.run_ffmpeg_with_progress(
-            cmd, "Однопроходная обработка видео", timeout=None,
+            cmd, "Однопроходная обработка видео",
+            timeout=min(600, max(120, math.ceil(expected * 6))),
             total_duration_estimate=expected, stage_logger=stage_logger,
         )
         if not ok:
