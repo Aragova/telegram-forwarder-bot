@@ -2,12 +2,13 @@
 import asyncio
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from app.video_clip_duration import calculate_center_clip_window
-from app.video_onepass import _aligned_audio, try_onepass_video_intro
+from app.video_onepass import _aligned_audio, remaining_render_seconds, render_deadline, try_onepass_video_intro
 from app.video_processor import VideoProcessor, config
 
 pytestmark = pytest.mark.skipif(
@@ -423,16 +424,14 @@ def test_vertical_23fps_non_square_sar_no_intro(tmp_path, processor, monkeypatch
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("invalid_duration", [None, "N/A", "0", "nan"])
-def test_unknown_intro_stream_duration_falls_back_before_render(
+@pytest.mark.parametrize("invalid_duration", [None, "N/A", "0", "nan", "5"])
+def test_intro_boundary_uses_decoded_frames_not_metadata(
     tmp_path, processor, monkeypatch, invalid_duration
 ):
     source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
     fixture_video(source, audio=True)
     fixture_video(intro, duration=2, audio=True)
     real_probe = processor.get_video_info
-    real_concat = processor.concat_videos_safe
-    calls = []
 
     async def probe(path, *args, **kwargs):
         info = await real_probe(path, *args, **kwargs)
@@ -440,19 +439,11 @@ def test_unknown_intro_stream_duration_falls_back_before_render(
             return dict(info, video_duration=invalid_duration, duration=5.0)
         return info
 
-    async def track_concat(*args, **kwargs):
-        calls.append("legacy_concat")
-        return await real_concat(*args, **kwargs)
-
-    real_run = processor.run_ffmpeg_with_progress
-
-    async def track_run(cmd, operation, *args, **kwargs):
-        assert operation != "Однопроходная обработка видео"
-        return await real_run(cmd, operation, *args, **kwargs)
+    async def forbidden(*args, **kwargs):
+        pytest.fail("valid decoded intro unexpectedly entered legacy encoder")
 
     monkeypatch.setattr(processor, "get_video_info", probe)
-    monkeypatch.setattr(processor, "concat_videos_safe", track_concat)
-    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track_run)
+    monkeypatch.setattr(processor, "concat_videos_safe", forbidden)
 
     async def run():
         artifact = await processor.build_processed_video(
@@ -461,7 +452,16 @@ def test_unknown_intro_stream_duration_falls_back_before_render(
         )
         assert artifact and artifact["has_intro"]
         assert artifact["duration"] == pytest.approx(5, abs=0.15)
-        assert calls == ["legacy_concat"]
+        assert artifact["processing_diagnostics"]["intro_duration_seconds"] == pytest.approx(2, abs=0.04)
+        import array
+        pcm = subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-i", artifact["processed_video_path"],
+             "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"], timeout=60,
+        )
+        samples = array.array("h")
+        samples.frombytes(pcm)
+        assert max(abs(x) for x in samples[:int(1.9 * 48000)]) < 200
+        assert max(abs(x) for x in samples[int(2.1 * 48000):int(2.3 * 48000)]) > 1000
         assert source.is_file() and intro.is_file()
 
     asyncio.run(run())
@@ -557,5 +557,129 @@ def test_fast_cut_cancellation_does_not_fallback(tmp_path, processor, monkeypatc
             )
         assert calls == ["fast"]
         assert set(tmp_path.iterdir()) == {source, intro}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fast_cut", [False, True])
+def test_no_intro_short_audio_matches_legacy(tmp_path, processor, monkeypatch, fast_cut):
+    """The center clip can legitimately contain no audio, even with an audio stream in the source."""
+    source = tmp_path / "source.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=14",
+         "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=44100:duration=0.5",
+         "-vf", "setsar=4/3", "-c:v", "libx264", "-threads", "1",
+         "-g", "25", "-c:a", "aac", str(source)],
+        check=True, timeout=60, capture_output=True,
+    )
+    calls = []
+
+    async def cut(_src, dest, start, duration, **kwargs):
+        calls.append("fast")
+        if not fast_cut:
+            return False, start, 0
+        # The clipped artifact contains only video, as can happen when
+        # the source audio ends before the selected keyframe window.
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", _src,
+             "-t", str(duration), "-an", "-c:v", "copy", dest],
+            check=True, timeout=60, capture_output=True,
+        )
+        info = await processor.get_video_info(dest, use_cache=False)
+        return True, start, info["duration"]
+
+    monkeypatch.setattr(processor, "cut_video_fast", cut)
+    real_run = processor.run_ffmpeg_with_progress
+
+    async def track(cmd, operation, *args, **kwargs):
+        calls.append(operation)
+        return await real_run(cmd, operation, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track)
+
+    async def run():
+        results = []
+        for enabled in (False, True):
+            monkeypatch.setattr(config, "video_onepass_enabled", enabled)
+            calls.clear()
+            artifact = await processor.build_processed_video(
+                input_file_path=str(source), add_intro=False, clip_duration_seconds=10,
+            )
+            assert artifact and artifact["trim_applied"] and not artifact["has_intro"]
+            info = await processor.get_video_info(artifact["processed_video_path"], use_cache=False)
+            assert not info["has_audio"]
+            assert calls == ["fast", "Нормализация" if fast_cut else "Точная обрезка"]
+            results.append((info["duration"], info["width"], info["height"], info["fps"], info["has_audio"]))
+        assert results[0] == results[1]
+        assert source.is_file()
+
+    asyncio.run(run())
+
+
+def test_no_intro_no_transform_copies_once(tmp_path, processor, monkeypatch):
+    source = tmp_path / "source.mp4"
+    fixture_video(source)
+    copied = []
+    real_copy = shutil.copy2
+
+    def track(src, dest, *args, **kwargs):
+        copied.append((str(src), str(dest)))
+        return real_copy(src, dest, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", track)
+
+    async def run():
+        artifact = await processor.build_processed_video(input_file_path=str(source))
+        assert artifact
+        assert copied == [(str(source), artifact["processed_video_path"])]
+        assert Path(artifact["processed_video_path"]).read_bytes() == source.read_bytes()
+
+    asyncio.run(run())
+
+
+def test_render_budget_applies_to_fallback_and_is_reset(tmp_path, processor, monkeypatch):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
+    fixture_video(source)
+    fixture_video(intro, duration=2)
+    real_run = processor.run_ffmpeg_with_progress
+    observed = []
+
+    async def track(cmd, operation, *args, **kwargs):
+        if operation == "Однопроходная обработка видео":
+            assert render_deadline.get() is not None
+            # Simulate the failed attempt using almost all the shared budget.
+            render_deadline.set(time.monotonic() + 40)
+            return False
+        observed.append((operation, remaining_render_seconds(kwargs.get("timeout"))))
+        return await real_run(cmd, operation, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=True,
+            intro_name_horizontal=intro.name,
+        )
+        assert artifact and artifact["has_intro"]
+        assert {operation for operation, _ in observed} >= {"Создание заставки", "Склейка"}
+        assert all(0 < timeout <= 40 for _, timeout in observed)
+        assert render_deadline.get() is None
+
+    asyncio.run(run())
+
+
+def test_exhausted_budget_prevents_subprocess_launch(processor, monkeypatch):
+    async def forbidden(*args, **kwargs):
+        pytest.fail("exhausted deadline started subprocess")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+
+    async def run():
+        token = render_deadline.set(time.monotonic() - 1)
+        try:
+            assert not await processor.run_ffmpeg_with_progress(["ffmpeg"], "Склейка", timeout=None)
+        finally:
+            render_deadline.reset(token)
 
     asyncio.run(run())
