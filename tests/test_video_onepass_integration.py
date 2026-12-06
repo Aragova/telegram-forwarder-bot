@@ -698,3 +698,41 @@ def test_exhausted_budget_prevents_subprocess_launch(processor, monkeypatch):
 ])
 def test_intro_frame_count_parser(progress, expected):
     assert _parse_intro_frame_count(progress, 1801) == expected
+
+
+def test_rejected_fast_cut_metadata_is_not_used_after_accurate_cut(
+    tmp_path, processor, monkeypatch
+):
+    source, rejected = tmp_path / "source.mp4", tmp_path / "rejected.mp4"
+    fixture_video(source, duration=14, rate=25, sar="4/3")
+    fixture_video(rejected, duration=2, rate=15, size="160x90")
+    calls = []
+
+    async def reject(_src, dest, start, duration, **kwargs):
+        calls.append("fast")
+        shutil.copyfile(rejected, dest)
+        info = await processor.get_video_info(dest, use_cache=False)
+        assert info["fps"] == 15
+        return False, start, 0
+
+    real_accurate = processor.cut_video_accurate
+
+    async def accurate(*args, **kwargs):
+        calls.append("accurate")
+        return await real_accurate(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "cut_video_fast", reject)
+    monkeypatch.setattr(processor, "cut_video_accurate", accurate)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), clip_duration_seconds=10,
+        )
+        assert artifact and artifact["trim_applied"]
+        assert calls == ["fast", "accurate"]
+        assert artifact["duration"] == pytest.approx(10, abs=0.15)
+        assert (artifact["width"], artifact["height"]) == (320, 180)
+        assert artifact["processing_diagnostics"]["processed_metadata"]["fps"] == 25
+        assert source.is_file() and rejected.is_file()
+
+    asyncio.run(run())
