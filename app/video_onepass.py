@@ -110,18 +110,17 @@ async def try_onepass_video_intro(
             )
         # Reset each input's timestamps, normalize and concatenate once. Audio
         # from the intro is intentionally absent, matching the old editor.
-        main_trim = f"trim=duration={main_duration:.9f}," if seek is not None else ""
+        main_trim = f",trim=duration={main_duration:.9f}" if seek is not None else ""
         graph = (
             f"[0:v:0]setpts=PTS-STARTPTS,{vf(intro)}[i];"
-            f"[1:v:0]{main_trim}setpts=PTS-STARTPTS,{vf(main_info)}[m];"
+            f"[1:v:0]setpts=PTS-STARTPTS{main_trim},{vf(main_info)}[m];"
             "[i][m]concat=n=2:v=1:a=0[v]"
         )
         audio = bool(source_info["has_audio"])
         if audio:
-            audio_trim = f"atrim=duration={main_duration:.9f}," if seek is not None else ""
             delay_ms = round(intro_duration * 1000)
             graph += (
-                f";[1:a:0]{audio_trim}asetpts=PTS-STARTPTS,"
+                ";[1:a:0]asetpts=PTS-STARTPTS,"
                 f"aresample={processor.target_sample_rate},"
                 "aformat=sample_fmts=fltp:channel_layouts=stereo,"
                 f"adelay={delay_ms}|{delay_ms}[a]"
