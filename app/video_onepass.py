@@ -142,6 +142,23 @@ async def try_onepass_video_intro(
         ]
         expected = main_duration + intro_duration
         logger.info("VIDEO_ONEPASS_START | expected_duration=%s | trimmed=%s", expected, clip_window.should_cut)
+        # These stages share a single render, so their timing intervals
+        # intentionally overlap. Emit starts before FFmpeg, not after it.
+        if clip_window.should_cut:
+            processor._stage_started(stage_logger, "trim", {
+                "mode": "onepass", "start_time": float(clip_window.start_time),
+                "duration": requested_duration,
+            })
+        processor._stage_started(stage_logger, "normalize", {
+            "mode": "onepass", "target_width": w, "target_height": h,
+            "target_fps": fps,
+        })
+        processor._stage_started(stage_logger, "intro", {
+            "mode": "onepass", "intro_name": os.path.basename(intro_path),
+        })
+        processor._stage_started(stage_logger, "concat", {
+            "mode": "onepass", "with_intro": True,
+        })
         ok = await processor.run_ffmpeg_with_progress(
             cmd, "Однопроходная обработка видео",
             timeout=min(600, max(120, math.ceil(expected * 6))),
