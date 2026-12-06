@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 from app.video_clip_duration import calculate_center_clip_window
-from app.video_onepass import _aligned_audio, remaining_render_seconds, render_deadline, try_onepass_video_intro
+from app.video_onepass import (
+    _aligned_audio, _parse_intro_frame_count, remaining_render_seconds,
+    render_deadline, try_onepass_video_intro,
+)
 from app.video_processor import VideoProcessor, config
 
 pytestmark = pytest.mark.skipif(
@@ -683,3 +686,15 @@ def test_exhausted_budget_prevents_subprocess_launch(processor, monkeypatch):
             render_deadline.reset(token)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("progress,expected", [
+    (b"frame=1\nprogress=continue\nframe=60\nprogress=end\n", 60),
+    (b"frame=N/A\nframe=60\nprogress=end\n", 60),
+    (b"frame=60\nframe=N/A\nprogress=end\n", None),
+    (b"frame=0\n", None),
+    (b"frame=1801\n", None),
+    (b"garbage\xff\n", None),
+])
+def test_intro_frame_count_parser(progress, expected):
+    assert _parse_intro_frame_count(progress, 1801) == expected
