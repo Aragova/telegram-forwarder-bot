@@ -2051,6 +2051,13 @@ class VideoProcessor:
                     intro_duration_hint=config.intro_duration,
                     stage_logger=stage_logger, fast_cut_state=fast_cut_state,
                 )
+                if onepass is None and fast_cut_state.get("direct_encode_attempted"):
+                    logger.error("VIDEO_DIRECT_ENCODE_FAILED | action=stop_without_retry")
+                    self._stage_failed(
+                        stage_logger, "pipeline",
+                        error_text="Обработка видео не завершена; повторное кодирование исключено",
+                    )
+                    return False
 
             # CUT
             if onepass is not None:
