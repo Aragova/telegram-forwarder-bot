@@ -2034,15 +2034,18 @@ class VideoProcessor:
             trim_applied = False
             clip_window = calculate_center_clip_window(source_duration, requested_clip)
 
-            # The opt-in planner accepts an optional intro and reuses the
-            # original profile and fast-cut outcome on fallback.
+            # One owner for no-intro encoding. Only multi-stage concat has
+            # a separate optimized render; ordinary normalization/cutting
+            # use the existing encoder and its existing acceptance contract.
             onepass = None
             fast_cut_state = {}
-            if config.video_onepass_enabled:
-                candidate_intro = intro_name_vertical if profile.get("is_vertical") else intro_name_horizontal
-                candidate_path = os.path.join(self.intros_dir, candidate_intro) if add_intro and candidate_intro else None
-                if add_intro and not candidate_path:
-                    logger.info("VIDEO_ONEPASS_PLAN | reason=no_intro_for_orientation")
+            candidate_intro = intro_name_vertical if profile.get("is_vertical") else intro_name_horizontal
+            candidate_path = os.path.join(self.intros_dir, candidate_intro) if add_intro and candidate_intro else None
+            direct_without_intro = config.video_onepass_enabled and not candidate_path
+            if direct_without_intro:
+                clipped_main_path = final_output
+                logger.info("VIDEO_EDITOR_ROUTE | mode=direct_without_intro")
+            elif config.video_onepass_enabled and candidate_path:
                 onepass = await try_onepass_video_intro(
                     self, input_path=input_path, clipped_path=clipped_main_path,
                     output_path=final_output, source_info=video_info,
@@ -2051,13 +2054,6 @@ class VideoProcessor:
                     intro_duration_hint=config.intro_duration,
                     stage_logger=stage_logger, fast_cut_state=fast_cut_state,
                 )
-                if onepass is None and fast_cut_state.get("direct_encode_attempted"):
-                    logger.error("VIDEO_DIRECT_ENCODE_FAILED | action=stop_without_retry")
-                    self._stage_failed(
-                        stage_logger, "pipeline",
-                        error_text="Обработка видео не завершена; повторное кодирование исключено",
-                    )
-                    return False
 
             # CUT
             if onepass is not None:
@@ -2176,11 +2172,17 @@ class VideoProcessor:
                         return False
             else:
                 logger.info("VIDEO_CLIP_SKIP_SOURCE_SHORTER | source_duration=%s | requested_clip=%s | action=use_full_source", source_duration, requested_clip)
-                shutil.copy2(input_path, clipped_main_path)
-                clipped_info = await self.get_video_info(clipped_main_path, use_cache=False)
-                if not clipped_info:
-                    self._stage_failed(stage_logger, "probe", error_text="Не удалось проверить копию исходного видео")
-                    return False
+                if direct_without_intro:
+                    # Source is borrowed/read-only. Do not copy it before an encode.
+                    normalization_input = input_path
+                    clipped_info = video_info
+                else:
+                    shutil.copy2(input_path, clipped_main_path)
+                    normalization_input = clipped_main_path
+                    clipped_info = await self.get_video_info(clipped_main_path, use_cache=False)
+                    if not clipped_info:
+                        self._stage_failed(stage_logger, "probe", error_text="Не удалось проверить копию исходного видео")
+                        return False
                 needs_normalize = (
                     clipped_info['width'] != profile['target_width'] or
                     clipped_info['height'] != profile['target_height'] or
@@ -2200,17 +2202,19 @@ class VideoProcessor:
                         },
                     )
 
+                    normalization_output = clipped_main_path if direct_without_intro else normalized_main_path
                     if await self.normalize_video(
-                        clipped_main_path,
-                        normalized_main_path,
+                        normalization_input,
+                        normalization_output,
                         profile,
                         video_info['has_audio'],
                         video_info['duration'],
                         video_info.get('rotate_filter'),
                         stage_logger=stage_logger,
                     ):
-                        os.replace(normalized_main_path, clipped_main_path)
-                        self.video_info_cache.pop(clipped_main_path, None)
+                        if not direct_without_intro:
+                            os.replace(normalized_main_path, clipped_main_path)
+                            self.video_info_cache.pop(clipped_main_path, None)
 
                         self._stage_completed(
                             stage_logger,
@@ -2236,6 +2240,8 @@ class VideoProcessor:
                         )
 
                         return False
+                elif direct_without_intro:
+                    shutil.copy2(input_path, clipped_main_path)
 
             if onepass is None:
                 clipped_info = await self.get_video_info(clipped_main_path)
@@ -2382,14 +2388,15 @@ class VideoProcessor:
                 )
             else:
                 logger.info("🔗 [5/8] Склейка не требуется")
-                shutil.copy2(clipped_main_path, final_output)
+                if not direct_without_intro:
+                    shutil.copy2(clipped_main_path, final_output)
 
                 self._stage_completed(
                     stage_logger,
                     "concat",
                     {
                         "with_intro": False,
-                        "mode": "copy_without_concat",
+                        "mode": "direct_without_concat" if direct_without_intro else "copy_without_concat",
                         "output_path": final_output,
                     },
                 )
