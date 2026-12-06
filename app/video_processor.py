@@ -751,6 +751,10 @@ class VideoProcessor:
                 'video_profile': video_stream.get('profile'),
                 'video_level': video_stream.get('level'),
                 'stream_count': len(info.get('streams', [])),
+                # Preserve raw probe timestamps: missing or nonzero origins
+                # must not be silently treated as aligned by the one-pass route.
+                'video_start_time': video_stream.get('start_time'),
+                'audio_start_time': audio_stream.get('start_time') if audio_stream else None,
             }
 
             self.video_info_cache[video_path] = (result, time.time())
@@ -2032,7 +2036,7 @@ class VideoProcessor:
             # Keep the existing editor as the default and fallback. The new
             # route is only attempted before publication and for supported media.
             onepass = None
-            if getattr(config, "video_onepass_enabled", False) and add_intro:
+            if config.video_onepass_enabled and add_intro:
                 candidate_intro = intro_name_vertical if profile.get("is_vertical") else intro_name_horizontal
                 if candidate_intro:
                     onepass = await try_onepass_video_intro(
