@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from .telethon_authoritative_resolver import TelethonAuthoritativeMessageResolver, TelethonSendOutcome
 from .config import settings as config
 from .video_clip_duration import calculate_center_clip_window
-from .video_onepass import try_onepass_video_intro
+from .video_onepass import remaining_render_seconds, render_deadline, try_onepass_video_intro
 from aiogram import Bot
 from aiogram.exceptions import TelegramEntityTooLarge, TelegramRetryAfter
 from .bot_api_session import create_bot_api_session
@@ -32,6 +32,8 @@ from telethon.errors import DocumentInvalidError, FloodWaitError
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+FFMPEG_WATCHDOG_POLL_SECONDS = 30
+FFMPEG_WATCHDOG_STALL_SECONDS = 300
 
 
 class VideoPreSendError(RuntimeError):
@@ -669,13 +671,20 @@ class VideoProcessor:
                 video_path
             ]
 
+            probe_timeout = remaining_render_seconds(180)
+            if probe_timeout <= 0:
+                logger.warning("VIDEO_RENDER_BUDGET_EXHAUSTED | operation=ffprobe")
+                return None
             process = await asyncio.create_subprocess_exec(
                 *probe_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
 
-            stdout, stderr = await communicate_safely(process)
+            if render_deadline.get() is None:
+                stdout, stderr = await communicate_safely(process)
+            else:
+                stdout, stderr = await communicate_safely(process, timeout_seconds=probe_timeout)
             stderr_text = stderr.decode("utf-8", errors="ignore").strip()
 
             if process.returncode != 0:
@@ -753,6 +762,7 @@ class VideoProcessor:
                 'stream_count': len(info.get('streams', [])),
                 # Preserve raw probe timestamps: missing or nonzero origins
                 # must not be silently treated as aligned by the one-pass route.
+                'video_duration': video_stream.get('duration'),
                 'video_start_time': video_stream.get('start_time'),
                 'audio_start_time': audio_stream.get('start_time') if audio_stream else None,
             }
@@ -786,6 +796,12 @@ class VideoProcessor:
         total_duration_estimate=None,
         stage_logger=None,
     ):
+        # A wall-clock budget must not disable the existing stall watchdog.
+        use_watchdog = timeout is None
+        timeout = remaining_render_seconds(timeout)
+        if timeout is not None and timeout <= 0:
+            logger.warning("VIDEO_RENDER_BUDGET_EXHAUSTED | operation=%s", operation_name)
+            return False
         start_time = time.time()
         cmd = cmd.copy()
         cmd.extend(["-progress", "pipe:1", "-nostats"])
@@ -800,7 +816,7 @@ class VideoProcessor:
         )
 
         last_out_time_ms = 0
-        last_progress_update = time.time()
+        last_progress_update = time.monotonic()
         current_fps = "N/A"
         current_speed = "N/A"
         current_size = "N/A"
@@ -821,7 +837,7 @@ class VideoProcessor:
                         try:
                             new_time = int(value)
                             if new_time != last_out_time_ms:
-                                last_progress_update = time.time()
+                                last_progress_update = time.monotonic()
                             last_out_time_ms = new_time
                         except:
                             pass
@@ -881,15 +897,15 @@ class VideoProcessor:
         async def watchdog():
             nonlocal watchdog_triggered
             while not watchdog_triggered:
-                await asyncio.sleep(30)
-                if timeout is None and process.returncode is None:
-                    if time.time() - last_progress_update > 300:
+                await asyncio.sleep(FFMPEG_WATCHDOG_POLL_SECONDS)
+                if process.returncode is None:
+                    if time.monotonic() - last_progress_update > FFMPEG_WATCHDOG_STALL_SECONDS:
                         logger.error(f"   ⚠️ WATCHDOG: Нет прогресса >5 минут! Завершаю процесс.")
                         watchdog_triggered = True
                         await self._terminate_ffmpeg_process(process)
 
         watchdog_task = None
-        if timeout is None:
+        if use_watchdog:
             watchdog_task = asyncio.create_task(watchdog())
 
         interrupted = False
@@ -933,7 +949,7 @@ class VideoProcessor:
             logger.debug(f"   📝 Сохранено {len(stderr_buffer)} строк stderr")
         elapsed_total = time.time() - start_time
 
-        if return_code == 0:
+        if return_code == 0 and not watchdog_triggered:
             logger.info(f"   ✅ {operation_name} завершено за {elapsed_total:.1f} сек")
             return True
         else:
@@ -1911,6 +1927,7 @@ class VideoProcessor:
         files_to_delete = [input_path, clipped_main_path, final_output, normalized_main_path, thumbnail_path]
         sent_msg = None
         keep_outputs = False
+        deadline_token = render_deadline.set(None)
 
         try:
             bot = context.bot if hasattr(context, 'bot') else self.bot
@@ -2033,21 +2050,26 @@ class VideoProcessor:
             trim_applied = False
             clip_window = calculate_center_clip_window(source_duration, requested_clip)
 
-            # Keep the existing editor as the default and fallback. The new
-            # route is only attempted before publication and for supported media.
+            # One owner for no-intro encoding. Only multi-stage concat has
+            # a separate optimized render; ordinary normalization/cutting
+            # use the existing encoder and its existing acceptance contract.
             onepass = None
-            if config.video_onepass_enabled and add_intro:
-                candidate_intro = intro_name_vertical if profile.get("is_vertical") else intro_name_horizontal
-                if candidate_intro:
-                    onepass = await try_onepass_video_intro(
-                        self, input_path=input_path, clipped_path=clipped_main_path,
-                        output_path=final_output, source_info=video_info,
-                        profile=profile, clip_window=clip_window,
-                        intro_path=os.path.join(self.intros_dir, candidate_intro),
-                        stage_logger=stage_logger,
-                    )
-                    if onepass is None:
-                        logger.info("VIDEO_ONEPASS_FALLBACK | action=legacy_editor")
+            fast_cut_state = {}
+            candidate_intro = intro_name_vertical if profile.get("is_vertical") else intro_name_horizontal
+            candidate_path = os.path.join(self.intros_dir, candidate_intro) if add_intro and candidate_intro else None
+            direct_without_intro = config.video_onepass_enabled and not candidate_path
+            if direct_without_intro:
+                clipped_main_path = final_output
+                logger.info("VIDEO_EDITOR_ROUTE | mode=direct_without_intro")
+            elif config.video_onepass_enabled and candidate_path:
+                onepass = await try_onepass_video_intro(
+                    self, input_path=input_path, clipped_path=clipped_main_path,
+                    output_path=final_output, source_info=video_info,
+                    profile=profile, clip_window=clip_window,
+                    intro_path=candidate_path,
+                    intro_duration_hint=config.intro_duration,
+                    stage_logger=stage_logger, fast_cut_state=fast_cut_state,
+                )
 
             # CUT
             if onepass is not None:
@@ -2076,7 +2098,11 @@ class VideoProcessor:
                         "mode": "fast_then_accurate_fallback",
                     },
                 )
-                success, exact_start, exact_duration = await self.cut_video_fast(input_path, clipped_main_path, start_time, main_cut_duration, stage_logger=stage_logger)
+                if "outcome" in fast_cut_state:
+                    success, exact_start, exact_duration = fast_cut_state["outcome"]
+                    logger.info("VIDEO_FAST_CUT_REUSED | success=%s", success)
+                else:
+                    success, exact_start, exact_duration = await self.cut_video_fast(input_path, clipped_main_path, start_time, main_cut_duration, stage_logger=stage_logger)
 
                 if success:
                     logger.info("VIDEO_CLIP_CUT_OK | start=%s | duration=%s", exact_start, exact_duration)
@@ -2160,13 +2186,22 @@ class VideoProcessor:
 
                         logger.error("VIDEO_CLIP_CUT_FAILED | start=%s | duration=%s", start_time, main_cut_duration)
                         return False
+                    # A rejected fast cut may have populated this path's
+                    # cache before the accurate encoder overwrote it.
+                    self.video_info_cache.pop(clipped_main_path, None)
             else:
                 logger.info("VIDEO_CLIP_SKIP_SOURCE_SHORTER | source_duration=%s | requested_clip=%s | action=use_full_source", source_duration, requested_clip)
-                shutil.copy2(input_path, clipped_main_path)
-                clipped_info = await self.get_video_info(clipped_main_path, use_cache=False)
-                if not clipped_info:
-                    self._stage_failed(stage_logger, "probe", error_text="Не удалось проверить копию исходного видео")
-                    return False
+                if direct_without_intro:
+                    # Source is borrowed/read-only. Do not copy it before an encode.
+                    normalization_input = input_path
+                    clipped_info = video_info
+                else:
+                    shutil.copy2(input_path, clipped_main_path)
+                    normalization_input = clipped_main_path
+                    clipped_info = await self.get_video_info(clipped_main_path, use_cache=False)
+                    if not clipped_info:
+                        self._stage_failed(stage_logger, "probe", error_text="Не удалось проверить копию исходного видео")
+                        return False
                 needs_normalize = (
                     clipped_info['width'] != profile['target_width'] or
                     clipped_info['height'] != profile['target_height'] or
@@ -2186,17 +2221,19 @@ class VideoProcessor:
                         },
                     )
 
+                    normalization_output = clipped_main_path if direct_without_intro else normalized_main_path
                     if await self.normalize_video(
-                        clipped_main_path,
-                        normalized_main_path,
+                        normalization_input,
+                        normalization_output,
                         profile,
                         video_info['has_audio'],
                         video_info['duration'],
                         video_info.get('rotate_filter'),
                         stage_logger=stage_logger,
                     ):
-                        os.replace(normalized_main_path, clipped_main_path)
-                        self.video_info_cache.pop(clipped_main_path, None)
+                        if not direct_without_intro:
+                            os.replace(normalized_main_path, clipped_main_path)
+                            self.video_info_cache.pop(clipped_main_path, None)
 
                         self._stage_completed(
                             stage_logger,
@@ -2222,6 +2259,8 @@ class VideoProcessor:
                         )
 
                         return False
+                elif direct_without_intro:
+                    shutil.copy2(input_path, clipped_main_path)
 
             if onepass is None:
                 clipped_info = await self.get_video_info(clipped_main_path)
@@ -2248,11 +2287,12 @@ class VideoProcessor:
                 logger.info("🎬 Обнаружено горизонтальное видео -> выбираю горизонтальную заставку")
 
             if onepass is not None:
-                intro_created = True
                 intro_info = onepass["intro_info"]
-                self._stage_completed(stage_logger, "intro", {
-                    "intro_name": selected_intro_name, "mode": "onepass",
-                })
+                intro_created = intro_info is not None
+                if intro_created:
+                    self._stage_completed(stage_logger, "intro", {
+                        "intro_name": selected_intro_name, "mode": "onepass",
+                    })
             elif add_intro and selected_intro_name:
                 intro_source_path = os.path.join(self.intros_dir, selected_intro_name)
 
@@ -2321,7 +2361,9 @@ class VideoProcessor:
             # CONCAT
             if onepass is not None:
                 self._stage_completed(stage_logger, "concat", {
-                    "with_intro": True, "mode": "onepass", "output_path": final_output,
+                    "with_intro": intro_created,
+                    "mode": "onepass" if intro_created else "direct_without_concat",
+                    "output_path": final_output,
                 })
             elif intro_created and os.path.isfile(intro_processed_path) and intro_info:
                 logger.info("🔗 [5/8] Склейка видео...")
@@ -2364,18 +2406,33 @@ class VideoProcessor:
                     },
                 )
             else:
+                # Exhausting the experimental recovery budget must not turn a
+                # requested intro into an apparently successful plain post.
+                if render_deadline.get() is not None and remaining_render_seconds(None) <= 0:
+                    logger.error("VIDEO_RENDER_BUDGET_EXHAUSTED | operation=intro_recovery")
+                    self._stage_failed(
+                        stage_logger, "pipeline",
+                        error_text="Истёк лимит обработки видео с заставкой",
+                    )
+                    return False
                 logger.info("🔗 [5/8] Склейка не требуется")
-                shutil.copy2(clipped_main_path, final_output)
+                if not direct_without_intro:
+                    shutil.copy2(clipped_main_path, final_output)
 
                 self._stage_completed(
                     stage_logger,
                     "concat",
                     {
                         "with_intro": False,
-                        "mode": "copy_without_concat",
+                        "mode": "direct_without_concat" if direct_without_intro else "copy_without_concat",
                         "output_path": final_output,
                     },
                 )
+
+            # Only media rendering/recovery shares the canary budget. Never
+            # carry it into publication or the next invocation.
+            render_deadline.reset(deadline_token)
+            deadline_token = None
 
             # THUMBNAIL
             logger.info("🖼️ [6/8] Создание превью...")
@@ -2555,6 +2612,8 @@ class VideoProcessor:
                 raise
             return False
         finally:
+            if deadline_token is not None:
+                render_deadline.reset(deadline_token)
             if not keep_outputs:
                 self._remove_failed_video_artifacts(
                     files_to_delete, preserve_path=input_path if input_file_path else None,
