@@ -2182,6 +2182,9 @@ class VideoProcessor:
 
                         logger.error("VIDEO_CLIP_CUT_FAILED | start=%s | duration=%s", start_time, main_cut_duration)
                         return False
+                    # A rejected fast cut may have populated this path's
+                    # cache before the accurate encoder overwrote it.
+                    self.video_info_cache.pop(clipped_main_path, None)
             else:
                 logger.info("VIDEO_CLIP_SKIP_SOURCE_SHORTER | source_duration=%s | requested_clip=%s | action=use_full_source", source_duration, requested_clip)
                 if direct_without_intro:
