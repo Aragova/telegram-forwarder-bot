@@ -180,6 +180,13 @@ async def try_onepass_video_intro(
             return _fallback("invalid_main_duration")
         if bool(main_info["has_audio"]) != bool(source_info["has_audio"]):
             return _fallback("fast_cut_audio_changed")
+        audio = bool(main_info["has_audio"])
+        # Preserve configured output channel counts. The optimized concat
+        # graph is qualified for mono/stereo; the ordinary editor owns other
+        # output layouts. Multichannel sources downmixed to <=2 remain eligible.
+        channels = processor._validate_channels(main_info.get("audio_channels")) if audio else None
+        if audio and channels not in (1, 2):
+            return _fallback("multichannel_output_layout")
 
         def start_stage(stage, extra):
             active_stages.append(stage)
@@ -206,13 +213,11 @@ async def try_onepass_video_intro(
             f"[0:v:0]setpts=PTS-STARTPTS,{vf(intro)}{intro_trim},setpts=PTS-STARTPTS[i];"
             f"[1:v:0]setpts=PTS-STARTPTS{main_trim},{vf(main_info)}[m]"
         )
-        audio = bool(main_info["has_audio"])
         if audio:
             # One-frame silence is automatically padded to the actual video
             # segment by concat. Never delay audio by guessed metadata.
             # At least one video frame also covers single-frame intros.
             rate = processor._validate_sample_rate(main_info.get("audio_sample_rate"))
-            channels = processor._validate_channels(main_info.get("audio_channels"))
             layout = "mono" if channels == 1 else "stereo"
             silence_samples = max(1, math.ceil(rate / fps))
             graph += (
