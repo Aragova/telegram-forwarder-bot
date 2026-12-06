@@ -1,14 +1,21 @@
 # One-pass video editor canary
 
-The existing editor remains the default. `VIDEO_ONEPASS_ENABLED=true` opts into a conservative pre-publication route for H.264, 30 fps (nominal and average), yuv420p, square pixels, no rotation, simple stream layout, verified near-zero stream start timestamps, silent video intro and optionally 48 kHz stereo source audio. Missing/nonzero stream start timestamps and audio requiring precise re-encoding after a failed fast cut use the legacy route. A one-pass render has a finite 120–600 second wall-clock timeout, scaled by expected duration. Unsupported combinations (including image intros, no intro, different FPS/rotation/audio layouts) run the original editor. The existing center window, fast packet-copy attempt, precise fallback, orientation/profile selection, silent intro, normalization, concat, thumbnail and final send contracts are preserved. Failure/validation failure removes the attempted output and falls back before any publication; cancellation propagates.
+The flag `VIDEO_ONEPASS_ENABLED=true` opts into planning based on the existing output profile rather than requiring already-normalized inputs. Disabled remains the default. The profile, CRF 26, encoder preset, audio policy, center window and final publication/thumbnail contracts are unchanged.
 
-The optimized route retains veryfast/CRF 26 and AAC settings. CRF 28 is not a production default: synthetic evidence is insufficient to change quality policy.
+- No intro: retain the legacy stream-copy/no-transform path. If normalization or accurate cutting is required, reuse the existing encoder command but write directly to the final artifact, avoiding intermediate file copies. This is already a single encoder pass in legacy, so no multi-pass speedup is promised.
+- Optional image or video intro: normalize and concatenate in one FFmpeg render, with the existing orientation/profile and silent intro policy. Input FPS, SAR, codec, pixel format and common audio rates/channel counts are not eligibility gates. The output is validated.
+- Packet-copy trimming: perform once; reuse its success or failure when falling back. No repeated 300-second packet-copy attempt.
+- Explicit fallback reasons in VIDEO_ONEPASS_FALLBACK, no-transform in VIDEO_ONEPASS_SKIP, render start/result in VIDEO_ONEPASS_START/OK, fast-cut reuse in VIDEO_FAST_CUT_REUSED.
+
+Safety limits remain for ambiguous stream layouts, nonfinite durations, invalid output profiles, source A/V timestamp offsets in the concat route, rotation in concat, and accurate audio cuts combined with concat until their timestamp contract is qualified. Intro images use the existing configured duration; video intros use their video stream duration where available. Intro limit 60s for the optimized route. These cases continue through legacy, not through an independently reset audio clock. Errors fall back before publication; cancellation propagates.
+
+The optimized concat path has a 120–600 second wall-clock timeout. Legacy normalization and accurate cut use their existing deadlines. No changes to queues, transport, DB or UI.
 
 Experiments:
 - Stage 1: https://github.com/Aragova/telegram-forwarder-bot/actions/runs/47528615346
 - Stage 2: https://github.com/Aragova/telegram-forwarder-bot/actions/runs/47529443697
 - Stage 3: https://github.com/Aragova/telegram-forwarder-bot/actions/runs/47532425238
 
-Experimental performance does not equal production throughput. Stage 3 used synthetic short clips, two requested threads and a 4 vCPU/3800 MiB cgroup. The production integration deliberately preserves the fast-copy-first path, so benchmark speedup is not guaranteed. No C++ or PyAV dependency is introduced.
+Synthetic measurements are not production throughput. Production log from 2026-12-06 showed a vertical 23fps clip with SAR 405:404 and no intro, as well as several 30fps no-intro clips. The previous narrow canary never ran on these scenarios. The new integration suite explicitly includes that 23fps/SAR profile, mixed rates/pixel formats/audio and optional intros. Real-server A/B timing is still required. Keep flag disabled until CI/reviews complete. No C++ or PyAV dependency is introduced.
 
-Rollout: run full CI and real editor integration tests; deploy with flag off; enable only in a controlled environment and measure VIDEO_ONEPASS_START/OK/FALLBACK and duration/audio/thumbnail correctness. Disable flag and restart via normal graceful deployment if any regression. Do not change queues, rescan or retry uncertain sends. No migration required.
+Rollout: use a controlled test rule/channel, compare identical inputs, monitor VIDEO_ONEPASS_* and VIDEO_FAST_CUT_REUSED, verify A/V sync, duration, orientation, preview and publication. Disable the flag and restart normally if any regression. No migrations or queue changes.
