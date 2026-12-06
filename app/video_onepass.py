@@ -70,7 +70,7 @@ async def _count_intro_frames(path, fps):
     Bound both decoded frame count and elapsed time. The count is for
     diagnostics/validation; concat itself determines the A/V boundary.
     """
-    limit = 60 * fps + 1
+    limit = math.floor(60 * fps) + 1
     timeout = remaining_render_seconds(30)
     if timeout <= 0:
         return None
@@ -87,9 +87,20 @@ async def _count_intro_frames(path, fps):
     stdout, _ = await communicate_safely(process, timeout_seconds=timeout)
     if process.returncode:
         return None
-    frames = [int(line.split("=", 1)[1]) for line in stdout.decode().splitlines()
-              if line.startswith("frame=")]
-    return frames[-1] if frames and 0 < frames[-1] < limit else None
+    return _parse_intro_frame_count(stdout, limit)
+
+
+def _parse_intro_frame_count(stdout, limit):
+    # Only the final count is authoritative; never reuse an earlier
+    # intermediate frame count after a malformed final progress record.
+    frames = None
+    for line in stdout.decode(errors="replace").splitlines():
+        if line.startswith("frame="):
+            try:
+                frames = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                frames = None
+    return frames if frames is not None and 0 < frames < limit else None
 
 
 async def try_onepass_video_intro(
