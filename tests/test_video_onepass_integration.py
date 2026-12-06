@@ -58,13 +58,38 @@ def test_onepass_preserves_editor_contract(tmp_path, processor, monkeypatch, cut
     monkeypatch.setattr(processor, "cut_video_accurate", unexpected_legacy)
     monkeypatch.setattr(processor, "create_intro_matching_video", unexpected_legacy)
     monkeypatch.setattr(processor, "concat_videos_safe", unexpected_legacy)
+    events = []
+    real_render = processor.run_ffmpeg_with_progress
+    expected_stages = (["trim"] if cut else []) + ["normalize", "intro", "concat"]
+
+    async def track_render(cmd, operation, *args, **kwargs):
+        if operation == "Однопроходная обработка видео":
+            starts = [
+                e["extra"]["stage"] for e in events
+                if e["event_type"] == "video_stage_started"
+                and e["extra"].get("mode") == "onepass"
+            ]
+            assert starts == expected_stages
+            assert not any(
+                e["event_type"] == "video_stage_completed"
+                and e["extra"].get("mode") == "onepass" for e in events
+            )
+        return await real_render(cmd, operation, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track_render)
 
     async def run():
         artifact = await processor.build_processed_video(
             input_file_path=str(source), add_intro=True,
             intro_name_horizontal=intro.name, clip_duration_seconds=10,
+            stage_logger=lambda **event: events.append(event),
         )
         assert artifact
+        onepass_events = [e for e in events if e["extra"].get("mode") == "onepass"]
+        for stage in expected_stages:
+            assert [e["event_type"] for e in onepass_events if e["extra"]["stage"] == stage] == [
+                "video_stage_started", "video_stage_completed",
+            ]
         assert artifact["has_intro"] is True
         assert artifact["trim_applied"] is cut
         assert artifact["processing_diagnostics"]["intro_duration_seconds"] == pytest.approx(2, abs=0.1)
