@@ -1,4 +1,4 @@
-"""Conservative one-pass video+intro route, with the original editor as fallback."""
+"""Opt-in editor plan: reuse fast cut, encode only when needed, optional intro."""
 from __future__ import annotations
 
 import logging
@@ -9,7 +9,6 @@ logger = logging.getLogger(__name__)
 
 
 def _zero_stream_origin(value):
-    """Fail closed for absent, invalid or shifted stream timestamps."""
     try:
         timestamp = float(value)
     except (TypeError, ValueError):
@@ -17,58 +16,104 @@ def _zero_stream_origin(value):
     return math.isfinite(timestamp) and abs(timestamp) <= 0.001
 
 
-def _simple_cfr(info, fps):
-    """Only enable for the initial, deliberately narrow compatibility envelope."""
+def _positive(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number > 0
+
+
+def _simple_streams(info):
     return (
         info
-        and info.get("codec_name") == "h264"
-        and info.get("pix_fmt") == "yuv420p"
-        and info.get("sar") == "1:1"
-        and not info.get("rotate_filter")
-        and info.get("fps_rate_known") is True
-        and info.get("fps") == fps
-        and info.get("fps_avg") == fps
+        and _positive(info.get("duration"))
+        and _positive(info.get("width"))
+        and _positive(info.get("height"))
         and info.get("stream_count") == (2 if info.get("has_audio") else 1)
-        and _zero_stream_origin(info.get("video_start_time"))
-        and (
-            not info.get("has_audio")
-            or (
-                _zero_stream_origin(info.get("audio_start_time"))
-                and str(info.get("audio_sample_rate")) == "48000"
-                and info.get("audio_channels") == 2
-            )
-        )
-        and math.isfinite(float(info.get("duration") or 0))
-        and float(info.get("duration") or 0) > 0
     )
+
+
+def _aligned_audio(info):
+    # Independent PTS resets in concat cannot preserve genuine A/V offsets.
+    return not info.get("has_audio") or (
+        _zero_stream_origin(info.get("video_start_time"))
+        and _zero_stream_origin(info.get("audio_start_time"))
+    )
+
+
+def _simple_cfr(info, fps):
+    """Compatibility alias for tests of the original timestamp guard."""
+    return _simple_streams(info) and _aligned_audio(info)
+
+
+def _needs_normalize(processor, info, profile):
+    # Exactly the existing editor's passthrough policy.
+    return (
+        profile["downscale"]
+        or info["width"] != profile["target_width"]
+        or info["height"] != profile["target_height"]
+        or not processor._matches_target_fps(info, profile["target_fps"])
+        or info.get("sar", "1:1") != "1:1"
+        or info.get("pix_fmt", "yuv420p") != "yuv420p"
+    )
+
+
+def _fallback(reason):
+    logger.info("VIDEO_ONEPASS_FALLBACK | reason=%s | action=legacy_editor", reason)
+    return None
 
 
 async def try_onepass_video_intro(
     processor, *, input_path, clipped_path, output_path, source_info, profile,
-    clip_window, intro_path, stage_logger=None,
+    clip_window, intro_path=None, intro_duration_hint=None, stage_logger=None,
+    fast_cut_state=None,
 ):
-    """Return metadata after a verified render, or None to run legacy unchanged.
+    """Return verified artifact metadata, or let legacy resume before publication.
 
-    The fast-cut-first policy is preserved. If packet copy is not acceptable,
-    the precise center window is used within the single encode. No publication
-    or queue operations occur here; cancellation propagates to the caller.
+    fast_cut_state is owned by the caller. A completed packet-copy attempt
+    (including failure) is reused by legacy, never executed a second time.
     """
-    fps = profile["target_fps"]
-    if fps != 30 or not _simple_cfr(source_info, fps):
-        return None
-    if not intro_path or not os.path.isfile(intro_path):
-        return None
-    if processor._is_intro_image(intro_path):
-        return None
-
     succeeded = False
+    preserve_cut = False
+    active_stages = []
     try:
-        intro = await processor.get_video_info(intro_path, use_cache=False)
-        if not _simple_cfr(intro, fps) or intro["has_audio"]:
-            return None
-        intro_duration = float(intro["duration"])
-        if intro_duration > 60:
-            return None
+        if not _simple_streams(source_info):
+            return _fallback("ambiguous_source_streams_or_duration")
+        w, h, fps = (profile[k] for k in ("target_width", "target_height", "target_fps"))
+        if not _positive(fps) or w <= 0 or h <= 0 or w % 2 or h % 2:
+            return _fallback("invalid_output_profile")
+
+        intro = None
+        image_intro = False
+        intro_duration = 0.0
+        if intro_path:
+            if not os.path.isfile(intro_path):
+                return _fallback("intro_missing")
+            image_intro = processor._is_intro_image(intro_path)
+            if image_intro:
+                if not _positive(intro_duration_hint):
+                    return _fallback("invalid_image_intro_duration")
+                intro_duration = float(intro_duration_hint)
+            else:
+                intro = await processor.get_video_info(intro_path, use_cache=False)
+                if not _simple_streams(intro):
+                    return _fallback("ambiguous_intro_streams_or_duration")
+                if intro.get("rotate_filter"):
+                    return _fallback("intro_rotation_not_qualified")
+                intro_duration = float(intro.get("video_duration") or intro["duration"])
+            if not _positive(intro_duration):
+                return _fallback("invalid_intro_duration")
+            # Match the prepared CFR intro's frame boundary, not the input
+            # container's possibly longer audio track.
+            intro_frames = max(1, math.ceil(intro_duration * fps - 1e-6))
+            intro_duration = intro_frames / fps
+            if intro_duration > 60:
+                return _fallback("intro_duration_limit")
+            if not _aligned_audio(source_info):
+                return _fallback("source_av_offset")
+            if source_info.get("rotate_filter"):
+                return _fallback("concat_rotation_not_qualified")
 
         main_path = input_path
         main_info = source_info
@@ -78,93 +123,115 @@ async def try_onepass_video_intro(
         if clip_window.should_cut:
             requested_duration = float(clip_window.duration)
             start = float(clip_window.start_time)
-            ok, _, actual_duration = await processor.cut_video_fast(
+            outcome = await processor.cut_video_fast(
                 input_path, clipped_path, start, requested_duration,
                 stage_logger=stage_logger,
             )
+            if fast_cut_state is not None:
+                fast_cut_state["outcome"] = outcome
+                preserve_cut = bool(outcome[0])
+            ok, _, actual_duration = outcome
             if ok:
                 main_path = clipped_path
                 main_info = await processor.get_video_info(clipped_path, use_cache=False)
-                if not _simple_cfr(main_info, fps):
-                    return None
+                if not _simple_streams(main_info):
+                    return _fallback("fast_cut_probe")
+                if intro_path and not _aligned_audio(main_info):
+                    return _fallback("fast_cut_av_offset")
                 main_duration = float(actual_duration)
             else:
-                # Seeking each decoded stream can introduce a new relative
-                # offset even for an initially aligned source. Keep the legacy
-                # accurate-cut path for audio until this case is qualified.
-                if source_info["has_audio"]:
-                    return None
+                if intro_path and source_info["has_audio"]:
+                    return _fallback("accurate_audio_concat_not_qualified")
                 seek = start
                 main_duration = requested_duration
 
-        if main_duration <= 0 or main_duration > 600:
+        if not _positive(main_duration):
+            return _fallback("invalid_main_duration")
+        if not intro_path and seek is None and not _needs_normalize(processor, main_info, profile):
+            logger.info("VIDEO_ONEPASS_SKIP | reason=stream_copy_or_no_transform")
             return None
-        w, h = profile["target_width"], profile["target_height"]
-        if w <= 0 or h <= 0 or w % 2 or h % 2:
-            return None
-        def vf(info):
-            return processor._build_video_filter(
-                w, h, fps, original_width=info["width"],
-                original_height=info["height"], original_fps=None,
-                original_pix_fmt=info.get("pix_fmt"),
-            )
-        # Reset each input's timestamps, normalize and concatenate once. Audio
-        # from the intro is intentionally absent, matching the old editor.
-        main_trim = f",trim=duration={main_duration:.9f}" if seek is not None else ""
-        graph = (
-            f"[0:v:0]setpts=PTS-STARTPTS,{vf(intro)}[i];"
-            f"[1:v:0]setpts=PTS-STARTPTS{main_trim},{vf(main_info)}[m];"
-            "[i][m]concat=n=2:v=1:a=0[v]"
+
+        def start_stage(stage, extra):
+            active_stages.append(stage)
+            processor._stage_started(stage_logger, stage, {"mode": "onepass", **extra})
+
+        if clip_window.should_cut:
+            start_stage("trim", {"start_time": float(clip_window.start_time), "duration": requested_duration})
+        start_stage("normalize", {"target_width": w, "target_height": h, "target_fps": fps})
+        expected = main_duration + intro_duration
+        logger.info(
+            "VIDEO_ONEPASS_START | expected_duration=%s | trimmed=%s | intro=%s | target=%sx%s@%s",
+            expected, clip_window.should_cut, bool(intro_path), w, h, fps,
         )
         audio = bool(source_info["has_audio"])
-        if audio:
-            delay_ms = round(intro_duration * 1000)
-            graph += (
-                ";[1:a:0]asetpts=PTS-STARTPTS,"
-                f"aresample={processor.target_sample_rate},"
-                "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"adelay={delay_ms}|{delay_ms}[a]"
+        if not intro_path:
+            # Already one encoder pass in legacy. Reuse its exact command and
+            # audio policy, but write directly to the final artifact.
+            if seek is not None:
+                ok = await processor.cut_video_accurate(
+                    input_path, output_path, seek, requested_duration,
+                    source_info, profile, stage_logger=stage_logger,
+                )
+            else:
+                ok = await processor.normalize_video(
+                    main_path, output_path, profile, audio, main_duration,
+                    source_info.get("rotate_filter"), stage_logger=stage_logger,
+                )
+        else:
+            start_stage("intro", {"intro_name": os.path.basename(intro_path)})
+            start_stage("concat", {"with_intro": True})
+
+            def vf(info):
+                return processor._build_video_filter(
+                    w, h, fps,
+                    original_width=info["width"] if info else None,
+                    original_height=info["height"] if info else None,
+                    original_fps=None,
+                    original_pix_fmt=info.get("pix_fmt") if info else None,
+                )
+
+            main_trim = f",trim=duration={main_duration:.9f}" if seek is not None else ""
+            graph = (
+                f"[0:v:0]setpts=PTS-STARTPTS,{vf(intro)},"
+                f"trim=end_frame={intro_frames},setpts=PTS-STARTPTS[i];"
+                f"[1:v:0]setpts=PTS-STARTPTS{main_trim},{vf(main_info)}[m];"
+                "[i][m]concat=n=2:v=1:a=0[v]"
             )
-        cmd = ["ffmpeg", "-nostdin", "-xerror", "-y", "-threads", "2", "-i", intro_path]
-        if seek is not None:
-            cmd += ["-ss", str(seek)]
-        cmd += ["-threads", "2", "-i", main_path, "-filter_complex_threads", "2",
-                "-filter_complex", graph, "-map", "[v]"]
-        if audio:
-            cmd += ["-map", "[a]"]
-        cmd += [
-            *processor._cfr_output_args(fps),
-            *processor._build_video_encode_args("veryfast", 26),
-            "-threads:v", "2",
-            *processor._build_audio_encode_args(audio, main_info),
-            "-movflags", "+faststart", output_path,
-        ]
-        expected = main_duration + intro_duration
-        logger.info("VIDEO_ONEPASS_START | expected_duration=%s | trimmed=%s", expected, clip_window.should_cut)
-        # These stages share a single render, so their timing intervals
-        # intentionally overlap. Emit starts before FFmpeg, not after it.
-        if clip_window.should_cut:
-            processor._stage_started(stage_logger, "trim", {
-                "mode": "onepass", "start_time": float(clip_window.start_time),
-                "duration": requested_duration,
-            })
-        processor._stage_started(stage_logger, "normalize", {
-            "mode": "onepass", "target_width": w, "target_height": h,
-            "target_fps": fps,
-        })
-        processor._stage_started(stage_logger, "intro", {
-            "mode": "onepass", "intro_name": os.path.basename(intro_path),
-        })
-        processor._stage_started(stage_logger, "concat", {
-            "mode": "onepass", "with_intro": True,
-        })
-        ok = await processor.run_ffmpeg_with_progress(
-            cmd, "Однопроходная обработка видео",
-            timeout=min(600, max(120, math.ceil(expected * 6))),
-            total_duration_estimate=expected, stage_logger=stage_logger,
-        )
+            if audio:
+                delay_ms = round(intro_duration * 1000)
+                graph += (
+                    ";[1:a:0]asetpts=PTS-STARTPTS,"
+                    f"aresample={processor.target_sample_rate},"
+                    "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    f"adelay={delay_ms}|{delay_ms}[a]"
+                )
+            cmd = ["ffmpeg", "-nostdin", "-xerror", "-y", "-threads", "2"]
+            if image_intro:
+                cmd += ["-loop", "1"]
+            cmd += ["-i", intro_path]
+            if seek is not None:
+                cmd += ["-ss", str(seek)]
+            cmd += [
+                "-threads", "2", "-i", main_path,
+                "-filter_complex_threads", "2", "-filter_complex", graph, "-map", "[v]",
+            ]
+            if audio:
+                cmd += ["-map", "[a]"]
+            cmd += [
+                *processor._cfr_output_args(fps),
+                *processor._build_video_encode_args("veryfast", 26),
+                "-threads:v", "2",
+                *processor._build_audio_encode_args(audio, main_info),
+                "-movflags", "+faststart", output_path,
+            ]
+            ok = await processor.run_ffmpeg_with_progress(
+                cmd, "Однопроходная обработка видео",
+                timeout=min(600, max(120, math.ceil(expected * 6))),
+                total_duration_estimate=expected, stage_logger=stage_logger,
+            )
         if not ok:
-            return None
+            return _fallback("render_failed")
+
         result = await processor.get_video_info(output_path, use_cache=False)
         if (
             not result
@@ -174,14 +241,15 @@ async def try_onepass_video_intro(
             or result.get("pix_fmt") != "yuv420p"
             or result.get("codec_name") != "h264"
             or result.get("has_audio") != audio
-            or abs(float(result["duration"]) - expected) > 0.15
+            or not _positive(result.get("duration"))
+            or abs(float(result["duration"]) - expected) > max(0.15, 2 / fps)
         ):
             logger.warning("VIDEO_ONEPASS_VALIDATION_FAILED | expected_duration=%s", expected)
-            return None
+            return _fallback("output_contract")
         succeeded = True
-        logger.info("VIDEO_ONEPASS_OK | duration=%s | size=%s", result["duration"], result["file_size"])
+        logger.info("VIDEO_ONEPASS_OK | duration=%s | size=%s | intro=%s", result["duration"], result["file_size"], bool(intro_path))
         return {
-            "intro_info": intro,
+            "intro_info": {"duration": intro_duration} if intro_path else None,
             "main_cut_duration": requested_duration,
             "main_duration": main_duration,
         }
@@ -190,4 +258,10 @@ async def try_onepass_video_intro(
         return None
     finally:
         if not succeeded:
-            processor._remove_failed_video_artifacts([clipped_path, output_path])
+            for stage in active_stages:
+                processor._stage_failed(
+                    stage_logger, stage, error_text="Переход на резервный видеоредактор",
+                    extra={"mode": "onepass"},
+                )
+            paths = [output_path] if preserve_cut else [clipped_path, output_path]
+            processor._remove_failed_video_artifacts(paths)
