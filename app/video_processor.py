@@ -669,15 +669,20 @@ class VideoProcessor:
                 video_path
             ]
 
+            probe_timeout = remaining_render_seconds(180)
+            if probe_timeout <= 0:
+                logger.warning("VIDEO_RENDER_BUDGET_EXHAUSTED | operation=ffprobe")
+                return None
             process = await asyncio.create_subprocess_exec(
                 *probe_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
 
-            stdout, stderr = await communicate_safely(
-                process, timeout_seconds=remaining_render_seconds(180),
-            )
+            if render_deadline.get() is None:
+                stdout, stderr = await communicate_safely(process)
+            else:
+                stdout, stderr = await communicate_safely(process, timeout_seconds=probe_timeout)
             stderr_text = stderr.decode("utf-8", errors="ignore").strip()
 
             if process.returncode != 0:
