@@ -265,3 +265,55 @@ def test_runner_cancel_drains_stderr_without_newline(tmp_path, monkeypatch):
         assert children[0].returncode is not None
 
     asyncio.run(scenario())
+
+
+
+@pytest.mark.parametrize("stall_first", [True, False])
+def test_shared_deadline_preserves_concat_watchdog(monkeypatch, caplog, stall_first):
+    """Both the stall watchdog and overall deadline remain independently active."""
+    import time
+    from app.video_onepass import render_deadline
+
+    original = video_module.asyncio.create_subprocess_exec
+    launched = []
+
+    async def spawn(*command, **kwargs):
+        proc = await original(
+            sys.executable, "-c", "import time; time.sleep(60)", **kwargs
+        )
+        launched.append(proc)
+        return proc
+
+    monkeypatch.setattr(video_module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(video_module, "FFMPEG_WATCHDOG_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(
+        video_module, "FFMPEG_WATCHDOG_STALL_SECONDS", 0.05 if stall_first else 20,
+    )
+    processor = VideoProcessor.__new__(VideoProcessor)
+
+    async def scenario():
+        token = render_deadline.set(time.monotonic() + (20 if stall_first else 0.2))
+        try:
+            result = await asyncio.wait_for(
+                processor.run_ffmpeg_with_progress(
+                    ["ffmpeg", "-i", "dummy.mp4"], "concat budget regression",
+                    timeout=None,
+                ),
+                timeout=5,
+            )
+            assert result is False
+            assert len(launched) == 1
+            assert launched[0].returncode is not None
+            assert ("WATCHDOG:" in caplog.text) is stall_first
+            assert ("Таймаут concat budget regression" in caplog.text) is (not stall_first)
+            assert not [
+                task for task in asyncio.all_tasks()
+                if not task.done()
+                and getattr(task.get_coro(), "__qualname__", "").endswith(
+                    "run_ffmpeg_with_progress.<locals>.watchdog"
+                )
+            ]
+        finally:
+            render_deadline.reset(token)
+
+    asyncio.run(scenario())
