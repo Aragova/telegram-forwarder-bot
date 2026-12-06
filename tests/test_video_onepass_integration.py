@@ -139,6 +139,14 @@ def test_onepass_legacy_fallback(tmp_path, processor, monkeypatch, reason):
                 return False
         return await real(cmd, operation, *args, **kwargs)
 
+    legacy_calls = []
+    real_concat = processor.concat_videos_safe
+
+    async def track_concat(*args, **kwargs):
+        legacy_calls.append(True)
+        return await real_concat(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "concat_videos_safe", track_concat)
     monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track)
     if reason == "disabled":
         monkeypatch.setattr(config, "video_onepass_enabled", False)
@@ -152,6 +160,7 @@ def test_onepass_legacy_fallback(tmp_path, processor, monkeypatch, reason):
         assert artifact["has_intro"] is (reason != "no_intro")
         assert artifact["duration"] == pytest.approx(3 if reason == "no_intro" else 5, abs=0.2)
         assert len(calls) == (1 if reason in {"render_failed", "different_intro_fps"} else 0)
+        assert legacy_calls == ([True] if reason in {"render_failed", "disabled"} else [])
         assert source.is_file() and intro.is_file()
         assert Path(artifact["processed_video_path"]).stat().st_size > 7
 
@@ -734,5 +743,48 @@ def test_rejected_fast_cut_metadata_is_not_used_after_accurate_cut(
         assert (artifact["width"], artifact["height"]) == (320, 180)
         assert artifact["processing_diagnostics"]["processed_metadata"]["fps"] == 25
         assert source.is_file() and rejected.is_file()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("expire_budget", [False, True])
+def test_intro_recovery_cannot_publish_plain_video_on_budget_exhaustion(
+    tmp_path, processor, monkeypatch, expire_budget,
+):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
+    fixture_video(source)
+    fixture_video(intro, duration=2)
+    real_run = processor.run_ffmpeg_with_progress
+    operations = []
+
+    async def track(cmd, operation, *args, **kwargs):
+        operations.append(operation)
+        if operation == "Однопроходная обработка видео":
+            assert render_deadline.get() is not None
+            return False
+        if operation == "Создание заставки":
+            Path(cmd[-1]).write_bytes(b"partial")
+            if expire_budget:
+                render_deadline.set(time.monotonic() - 1)
+            return False
+        return await real_run(cmd, operation, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=True,
+            intro_name_horizontal=intro.name, clip_duration_seconds=10,
+        )
+        assert operations == ["Однопроходная обработка видео", "Создание заставки"]
+        assert render_deadline.get() is None
+        assert source.is_file() and intro.is_file()
+        if expire_budget:
+            assert artifact is False
+            assert set(tmp_path.iterdir()) == {source, intro}
+        else:
+            # Preserve the old policy for ordinary (non-budget) intro failures.
+            assert artifact and not artifact["has_intro"]
+            assert artifact["duration"] == pytest.approx(3, abs=0.15)
 
     asyncio.run(run())
