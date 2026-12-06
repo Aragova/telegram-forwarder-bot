@@ -32,6 +32,8 @@ from telethon.errors import DocumentInvalidError, FloodWaitError
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+FFMPEG_WATCHDOG_POLL_SECONDS = 30
+FFMPEG_WATCHDOG_STALL_SECONDS = 300
 
 
 class VideoPreSendError(RuntimeError):
@@ -794,6 +796,8 @@ class VideoProcessor:
         total_duration_estimate=None,
         stage_logger=None,
     ):
+        # A wall-clock budget must not disable the existing stall watchdog.
+        use_watchdog = timeout is None
         timeout = remaining_render_seconds(timeout)
         if timeout is not None and timeout <= 0:
             logger.warning("VIDEO_RENDER_BUDGET_EXHAUSTED | operation=%s", operation_name)
@@ -812,7 +816,7 @@ class VideoProcessor:
         )
 
         last_out_time_ms = 0
-        last_progress_update = time.time()
+        last_progress_update = time.monotonic()
         current_fps = "N/A"
         current_speed = "N/A"
         current_size = "N/A"
@@ -833,7 +837,7 @@ class VideoProcessor:
                         try:
                             new_time = int(value)
                             if new_time != last_out_time_ms:
-                                last_progress_update = time.time()
+                                last_progress_update = time.monotonic()
                             last_out_time_ms = new_time
                         except:
                             pass
@@ -893,15 +897,15 @@ class VideoProcessor:
         async def watchdog():
             nonlocal watchdog_triggered
             while not watchdog_triggered:
-                await asyncio.sleep(30)
-                if timeout is None and process.returncode is None:
-                    if time.time() - last_progress_update > 300:
+                await asyncio.sleep(FFMPEG_WATCHDOG_POLL_SECONDS)
+                if process.returncode is None:
+                    if time.monotonic() - last_progress_update > FFMPEG_WATCHDOG_STALL_SECONDS:
                         logger.error(f"   ⚠️ WATCHDOG: Нет прогресса >5 минут! Завершаю процесс.")
                         watchdog_triggered = True
                         await self._terminate_ffmpeg_process(process)
 
         watchdog_task = None
-        if timeout is None:
+        if use_watchdog:
             watchdog_task = asyncio.create_task(watchdog())
 
         interrupted = False
@@ -945,7 +949,7 @@ class VideoProcessor:
             logger.debug(f"   📝 Сохранено {len(stderr_buffer)} строк stderr")
         elapsed_total = time.time() - start_time
 
-        if return_code == 0:
+        if return_code == 0 and not watchdog_triggered:
             logger.info(f"   ✅ {operation_name} завершено за {elapsed_total:.1f} сек")
             return True
         else:
@@ -2402,6 +2406,15 @@ class VideoProcessor:
                     },
                 )
             else:
+                # Exhausting the experimental recovery budget must not turn a
+                # requested intro into an apparently successful plain post.
+                if render_deadline.get() is not None and remaining_render_seconds(None) <= 0:
+                    logger.error("VIDEO_RENDER_BUDGET_EXHAUSTED | operation=intro_recovery")
+                    self._stage_failed(
+                        stage_logger, "pipeline",
+                        error_text="Истёк лимит обработки видео с заставкой",
+                    )
+                    return False
                 logger.info("🔗 [5/8] Склейка не требуется")
                 if not direct_without_intro:
                     shutil.copy2(clipped_main_path, final_output)
