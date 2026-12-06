@@ -421,3 +421,141 @@ def test_vertical_23fps_non_square_sar_no_intro(tmp_path, processor, monkeypatch
         assert source.is_file()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid_duration", [None, "N/A", "0", "nan"])
+def test_unknown_intro_stream_duration_falls_back_before_render(
+    tmp_path, processor, monkeypatch, invalid_duration
+):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
+    fixture_video(source, audio=True)
+    fixture_video(intro, duration=2, audio=True)
+    real_probe = processor.get_video_info
+    real_concat = processor.concat_videos_safe
+    calls = []
+
+    async def probe(path, *args, **kwargs):
+        info = await real_probe(path, *args, **kwargs)
+        if str(path) == str(intro) and info:
+            return dict(info, video_duration=invalid_duration, duration=5.0)
+        return info
+
+    async def track_concat(*args, **kwargs):
+        calls.append("legacy_concat")
+        return await real_concat(*args, **kwargs)
+
+    real_run = processor.run_ffmpeg_with_progress
+
+    async def track_run(cmd, operation, *args, **kwargs):
+        assert operation != "Однопроходная обработка видео"
+        return await real_run(cmd, operation, *args, **kwargs)
+
+    monkeypatch.setattr(processor, "get_video_info", probe)
+    monkeypatch.setattr(processor, "concat_videos_safe", track_concat)
+    monkeypatch.setattr(processor, "run_ffmpeg_with_progress", track_run)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=True,
+            intro_name_horizontal=intro.name, clip_duration_seconds=10,
+        )
+        assert artifact and artifact["has_intro"]
+        assert artifact["duration"] == pytest.approx(5, abs=0.15)
+        assert calls == ["legacy_concat"]
+        assert source.is_file() and intro.is_file()
+
+    asyncio.run(run())
+
+
+def test_fast_cut_exception_is_not_retried(tmp_path, processor, monkeypatch):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
+    fixture_video(source, duration=12, audio=True)
+    fixture_video(intro, duration=2)
+    calls = []
+
+    async def broken_fast(_src, dest, *_args, **_kwargs):
+        calls.append("fast")
+        Path(dest).write_bytes(b"partial")
+        raise OSError("probe failed after packet copy")
+
+    real_accurate = processor.cut_video_accurate
+
+    async def track_accurate(*args, **kwargs):
+        calls.append("accurate")
+        return await real_accurate(*args, **kwargs)
+
+    monkeypatch.setattr(processor, "cut_video_fast", broken_fast)
+    monkeypatch.setattr(processor, "cut_video_accurate", track_accurate)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=True,
+            intro_name_horizontal=intro.name, clip_duration_seconds=10,
+        )
+        assert artifact and artifact["trim_applied"] and artifact["has_intro"]
+        assert calls == ["fast", "accurate"]
+        assert source.is_file() and intro.is_file()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cut", [False, True])
+@pytest.mark.parametrize("failure", ["false", "exception", "invalid_output"])
+def test_direct_encode_failure_does_not_repeat(tmp_path, processor, monkeypatch, cut, failure):
+    source = tmp_path / "source.mp4"
+    fixture_video(source, duration=12 if cut else 3, sar="4/3", audio=True)
+    calls = []
+
+    async def fast(*args, **kwargs):
+        calls.append("fast")
+        return False, 0, 0
+
+    async def encode(_src, dest, *_args, **_kwargs):
+        calls.append("encode")
+        Path(dest).write_bytes(b"partial")
+        if failure == "exception":
+            raise OSError("encoder launch failed")
+        return failure == "invalid_output"
+
+    monkeypatch.setattr(processor, "cut_video_fast", fast)
+    monkeypatch.setattr(processor, "normalize_video", encode)
+    monkeypatch.setattr(processor, "cut_video_accurate", encode)
+
+    async def run():
+        artifact = await processor.build_processed_video(
+            input_file_path=str(source), add_intro=False, clip_duration_seconds=10,
+        )
+        assert artifact is False
+        assert calls == (["fast", "encode"] if cut else ["encode"])
+        assert set(tmp_path.iterdir()) == {source}
+
+    asyncio.run(run())
+
+
+def test_fast_cut_cancellation_does_not_fallback(tmp_path, processor, monkeypatch):
+    source, intro = tmp_path / "source.mp4", tmp_path / "intro.mp4"
+    fixture_video(source, duration=12)
+    fixture_video(intro, duration=2)
+    calls = []
+
+    async def cancelled(_src, dest, *_args, **_kwargs):
+        calls.append("fast")
+        Path(dest).write_bytes(b"partial")
+        raise asyncio.CancelledError
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("cancellation entered legacy encoder")
+
+    monkeypatch.setattr(processor, "cut_video_fast", cancelled)
+    monkeypatch.setattr(processor, "cut_video_accurate", forbidden)
+
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await processor.build_processed_video(
+                input_file_path=str(source), add_intro=True,
+                intro_name_horizontal=intro.name, clip_duration_seconds=10,
+            )
+        assert calls == ["fast"]
+        assert set(tmp_path.iterdir()) == {source, intro}
+
+    asyncio.run(run())
